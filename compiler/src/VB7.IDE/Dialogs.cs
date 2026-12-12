@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using VB7.Compiler;
 using VB7.Designer;
 
 namespace VB7.Ide;
@@ -297,6 +298,7 @@ internal sealed class ProjectPropertiesDialog : Form
     private readonly TextBox _name = new();
     private readonly TextBox _exeName = new();
     private readonly ComboBox _startup = new();
+    private readonly ComboBox _deployment = new();
     private const string FirstFormChoice = "(First form)";
     private const string SubMainChoice = "Sub Main";
 
@@ -305,8 +307,8 @@ internal sealed class ProjectPropertiesDialog : Form
         Text = "Project Properties";
         Font = Theme.Ui;
         BackColor = Theme.Surface;
-        Size = new Size(440, 300);
-        MinimumSize = new Size(440, 300);
+        Size = new Size(520, 362);
+        MinimumSize = new Size(520, 362);
         StartPosition = FormStartPosition.CenterParent;
         AutoScaleMode = AutoScaleMode.Dpi;
 
@@ -315,7 +317,7 @@ internal sealed class ProjectPropertiesDialog : Form
         _name.Text = session.Project.Name;
         _name.Font = Theme.Ui;
         _name.Location = new Point(20, 42);
-        _name.Width = 380;
+        _name.Width = 460;
 
         var exeLabel = DialogHelpers.MakeLabel(
             "Executable name (blank = project name)");
@@ -323,14 +325,14 @@ internal sealed class ProjectPropertiesDialog : Form
         _exeName.Text = session.Project.ExeName ?? "";
         _exeName.Font = Theme.Ui;
         _exeName.Location = new Point(20, 104);
-        _exeName.Width = 380;
+        _exeName.Width = 460;
 
         var startupLabel = DialogHelpers.MakeLabel("Startup object");
         startupLabel.Location = new Point(20, 142);
         _startup.DropDownStyle = ComboBoxStyle.DropDownList;
         _startup.Font = Theme.Ui;
         _startup.Location = new Point(20, 166);
-        _startup.Width = 380;
+        _startup.Width = 460;
         _startup.Items.Add(FirstFormChoice);
         _startup.Items.Add(SubMainChoice);
         foreach (var doc in session.Documents.Where(
@@ -338,6 +340,18 @@ internal sealed class ProjectPropertiesDialog : Form
             _startup.Items.Add(doc.Item.Name);
         _startup.SelectedItem = session.Project.Startup ?? FirstFormChoice;
         if (_startup.SelectedIndex < 0) _startup.SelectedIndex = 0;
+
+        var deploymentLabel = DialogHelpers.MakeLabel(
+            "Deployment (Make output form)");
+        deploymentLabel.Location = new Point(20, 204);
+        _deployment.DropDownStyle = ComboBoxStyle.DropDownList;
+        _deployment.Font = Theme.Ui;
+        _deployment.Location = new Point(20, 228);
+        _deployment.Width = 460;
+        foreach (var mode in DeploymentModes.All)
+            _deployment.Items.Add(mode.Label());
+        _deployment.SelectedIndex =
+            DeploymentModes.All.ToList().IndexOf(session.Project.Deployment);
 
         var ok = DialogHelpers.MakeButton("OK", primary: true);
         ok.DialogResult = DialogResult.OK;
@@ -348,6 +362,7 @@ internal sealed class ProjectPropertiesDialog : Form
         {
             nameLabel, _name, exeLabel, _exeName,
             startupLabel, _startup,
+            deploymentLabel, _deployment,
         });
         AcceptButton = ok;
         CancelButton = cancel;
@@ -360,6 +375,8 @@ internal sealed class ProjectPropertiesDialog : Form
         _startup.SelectedItem as string == FirstFormChoice
             ? null
             : _startup.SelectedItem as string;
+    public DeploymentMode Deployment =>
+        DeploymentModes.All[Math.Max(0, _deployment.SelectedIndex)];
 }
 
 /// <summary>

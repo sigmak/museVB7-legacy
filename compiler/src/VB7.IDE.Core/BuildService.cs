@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.RegularExpressions;
+using VB7.Compiler;
 using VB7.Designer;
 
 namespace VB7.Ide;
@@ -135,12 +136,20 @@ public sealed class BuildService
         var outDir = outputDirectory ?? project.DefaultOutputDirectory;
         var expectedExe = Path.Combine(
             outDir, project.Project.Name + ".exe");
+        // Deployment form (phase 5): the framework-dependent
+        // default passes no flag, keeping the plain Make command.
+        var deployArgs = project.Project.Deployment ==
+            DeploymentMode.FrameworkDependent
+            ? Array.Empty<string>()
+            : new[] { "--deploy", project.Project.Deployment.CliName() };
         if (vb7cPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
             return new CompileCommand("dotnet",
-                new[] { vb7cPath, project.ProjectPath, outDir },
+                new[] { vb7cPath, project.ProjectPath, outDir }
+                    .Concat(deployArgs).ToArray(),
                 project.ProjectPath, outDir, expectedExe);
         return new CompileCommand(vb7cPath,
-            new[] { project.ProjectPath, outDir },
+            new[] { project.ProjectPath, outDir }
+                .Concat(deployArgs).ToArray(),
             project.ProjectPath, outDir, expectedExe);
     }
 

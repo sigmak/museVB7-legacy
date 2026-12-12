@@ -951,6 +951,7 @@ internal sealed class MainForm : Form
             _project.SetProjectName(dialog.ProjectName);
             _project.SetExeName(dialog.ExeName);
             _project.SetStartup(dialog.Startup);
+            _project.SetDeployment(dialog.Deployment);
             SetStatus("Project properties updated " +
                       "(Save All writes the .vbp).");
         }

@@ -385,6 +385,15 @@ public sealed class ProjectSession
         RaiseChanged();
     }
 
+    /// <summary>Deployment form for Make (roadmap phase 5). Stored
+    /// in the .vbp as VB7Deploy=; the framework-dependent default
+    /// writes no key.</summary>
+    public void SetDeployment(DeploymentMode mode)
+    {
+        Project.Deployment = mode;
+        RaiseChanged();
+    }
+
     // ---- saving -------------------------------------------------------------
 
     public void SaveProject()

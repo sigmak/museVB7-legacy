@@ -16,6 +16,9 @@ using VB7.Ide;
 //     generated-C# error, file resolution) incl. the real
 //     module-prefixed parse error from VbCompiler.
 //  6. Recent projects, build-command construction + run capture.
+//  7. Deployment modes (phase 5): name parsing, publish arguments,
+//     temp project xml, VB7Deploy= .vbp key round-trip, --deploy
+//     build-command plumbing.
 // Exit code = number of failures.
 
 var examplesDir = args.Length > 0
@@ -561,6 +564,105 @@ Check("build service RunAsync captures output and exit code", () =>
             .GetAwaiter().GetResult();
         Assert(exitCode == 0, "dotnet --version exits 0");
         Assert(output.Trim().Length > 0, "output captured");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("deployment: mode names parse, publish args, project xml", () =>
+{
+    foreach (var mode in DeploymentModes.All)
+    {
+        Assert(DeploymentModes.TryParse(mode.CliName(), out var parsed) &&
+               parsed == mode, $"round-trip {mode.CliName()}");
+        Assert(mode.Label().Length > 0, "label present");
+    }
+    Assert(!DeploymentModes.TryParse("trimmed", out _),
+        "trimmed is not a mode (NETSDK1175 for WinForms)");
+    AssertThrows<CompileException>(
+        () => DeploymentModes.Parse("aot"), "unknown mode rejected");
+
+    var single = DeploymentPublish.PublishArguments(
+        DeploymentMode.SingleFile, "App.csproj", "out");
+    Assert(single.Contains("-p:PublishSingleFile=true") &&
+           single.Contains("--self-contained") &&
+           single.Contains("false"), "single-file stays framework-dependent");
+    var compressed = DeploymentPublish.PublishArguments(
+        DeploymentMode.SelfContainedCompressed, "App.csproj", "out");
+    Assert(compressed.Contains("-p:EnableCompressionInSingleFile=true") &&
+           compressed.Contains("true"), "compressed is self-contained");
+    AssertThrows<CompileException>(() =>
+        DeploymentPublish.PublishArguments(
+            DeploymentMode.FrameworkDependent, "App.csproj", "out"),
+        "framework mode never publishes");
+
+    var xml = DeploymentPublish.ProjectXml(
+        "My App", @"C:\libs\VB7.Runtime.dll", @"C:\libs\VB7.WinForms.dll");
+    Assert(xml.Contains("<AssemblyName>My App</AssemblyName>") &&
+           xml.Contains("VB7.WinForms.dll") &&
+           xml.Contains("<WarningLevel>0</WarningLevel>"),
+        "temp project shape");
+});
+
+Check("deployment: VB7Deploy .vbp key round-trip + build command", () =>
+{
+    // Default mode writes no key: plain VB6 .vbp stays byte-identical.
+    var plain = "Type=Exe\nForm=Form1.frm\nName=\"Project1\"\n" +
+                "Startup=\"Form1\"\n";
+    var project = VbpProject.Parse(plain);
+    Assert(project.Deployment == DeploymentMode.FrameworkDependent,
+        "absent key = framework default");
+    Assert(project.Serialize() == plain, "default round-trip identical");
+
+    // Setting a mode appends the key; parsing it back restores it.
+    project.Deployment = DeploymentMode.SelfContainedCompressed;
+    var withKey = project.Serialize();
+    Assert(withKey.Contains("VB7Deploy=self-contained-compressed"),
+        "key written");
+    var reparsed = VbpProject.Parse(withKey);
+    Assert(reparsed.Deployment ==
+           DeploymentMode.SelfContainedCompressed, "key parsed back");
+    Assert(reparsed.Serialize() == withKey, "key round-trip identical");
+
+    // Back to default drops the key again.
+    reparsed.Deployment = DeploymentMode.FrameworkDependent;
+    Assert(!reparsed.Serialize().Contains("VB7Deploy"),
+        "default drops the key");
+
+    // Unknown value: preserved verbatim, mode stays default, and a
+    // later explicit choice still wins on reparse.
+    var unknown = VbpProject.Parse(plain + "VB7Deploy=trimmed\n");
+    Assert(unknown.Deployment == DeploymentMode.FrameworkDependent,
+        "unknown value = default mode");
+    Assert(unknown.Serialize().Contains("VB7Deploy=trimmed"),
+        "unknown value preserved");
+    unknown.Deployment = DeploymentMode.SingleFile;
+    var reparsedUnknown = VbpProject.Parse(unknown.Serialize());
+    Assert(reparsedUnknown.Deployment == DeploymentMode.SingleFile,
+        "explicit choice wins over unknown line");
+
+    // Build command: default passes no flag, other modes pass
+    // --deploy <name> (both vb7c.dll and vb7c.exe forms).
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "DeployApp");
+        var service = new BuildService();
+        var plainCommand = service.BuildCommand(session, "/tools/vb7c.dll");
+        Assert(!plainCommand.Arguments.Contains("--deploy"),
+            "default Make command has no --deploy");
+        session.SetDeployment(DeploymentMode.SingleFile);
+        var deployCommand = service.BuildCommand(session, "/tools/vb7c.dll");
+        Assert(deployCommand.Arguments.TakeLast(2).SequenceEqual(
+                   new[] { "--deploy", "single-file" }),
+            "dll form carries --deploy");
+        var exeCommand = service.BuildCommand(session, @"C:\tools\vb7c.exe");
+        Assert(exeCommand.Arguments.TakeLast(2).SequenceEqual(
+                   new[] { "--deploy", "single-file" }),
+            "exe form carries --deploy");
+        session.SaveAll();
+        var reopened = ProjectSession.Open(session.ProjectPath);
+        Assert(reopened.Project.Deployment == DeploymentMode.SingleFile,
+            "deployment persists through SaveAll/reopen");
     }
     finally { Directory.Delete(dir, recursive: true); }
 });

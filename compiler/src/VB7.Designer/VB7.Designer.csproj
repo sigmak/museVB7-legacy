@@ -28,7 +28,7 @@
   <Target Name="BuildVb7c" BeforeTargets="Build">
     <MSBuild Projects="..\vb7c\vb7c.csproj" Targets="Build"
              Properties="Configuration=$(Configuration)"
-             RemoveProperties="RuntimeIdentifier;SelfContained" />
+             RemoveProperties="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishTrimmed;PublishAot;EnableCompressionInSingleFile" />
   </Target>
   <Target Name="CopyVb7c" AfterTargets="Build">
     <Copy SourceFiles="..\vb7c\bin\$(Configuration)\net10.0\vb7c.dll"
@@ -38,6 +38,23 @@
     <Copy SourceFiles="..\vb7c\bin\$(Configuration)\net10.0\vb7c.deps.json"
           DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
           Condition="Exists('..\vb7c\bin\$(Configuration)\net10.0\vb7c.deps.json')" />
+  </Target>
+  <!-- vb7c (a separate process) looks for VB7.WinForms.dll and
+       VB7.Runtime.dll next to itself. In a single-file publish those
+       are bundled inside the shell exe, so copy them next to vb7c
+       explicitly; in a framework-dependent publish this overwrites
+       identical files. -->
+  <!-- Only single-file needs this, and it must run after
+       bundling: copying a bundled dll name into PublishDir
+       before GenerateSingleFileBundle breaks the bundler
+       (duplicate manifest entry). -->
+  <Target Name="CopyVb7RuntimeToPublish"
+          AfterTargets="GenerateSingleFileBundle"
+          Condition="'$(PublishSingleFile)' == 'true'">
+    <Copy SourceFiles="..\VB7.WinForms\bin\$(Configuration)\net10.0-windows\VB7.WinForms.dll"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="..\VB7.Runtime\bin\$(Configuration)\net10.0\VB7.Runtime.dll"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
   </Target>
   <Target Name="CopyVb7cToPublish" AfterTargets="Publish">
     <Copy SourceFiles="..\vb7c\bin\$(Configuration)\net10.0\vb7c.dll"

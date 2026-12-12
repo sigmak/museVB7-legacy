@@ -1,3 +1,5 @@
+using VB7.Compiler;
+
 namespace VB7.Ide;
 
 // ---------------------------------------------------------------------
@@ -87,6 +89,14 @@ public sealed class VbpProject
     /// differing ExeName is the IDE Make step's rename/copy job.</summary>
     public string? ExeName { get; set; }
 
+    /// <summary>Deployment form for Make (roadmap phase 5), stored
+    /// as the VB7 extension key VB7Deploy=&lt;mode&gt;. The default
+    /// (FrameworkDependent) writes no key, so a default project's
+    /// .vbp stays plain VB6. An unrecognized VB7Deploy value is
+    /// preserved as an unknown line and the mode stays default.</summary>
+    public DeploymentMode Deployment { get; set; } =
+        DeploymentMode.FrameworkDependent;
+
     public List<ProjectItem> Items { get; } = new();
 
     public static VbpProject Parse(string text)
@@ -109,6 +119,14 @@ public sealed class VbpProject
             var unquoted = value.Trim('"');
             switch (key.ToLowerInvariant())
             {
+                case "vb7deploy" when !seenKeys.Contains(key) &&
+                    DeploymentModes.TryParse(unquoted, out var deployMode):
+                    seenKeys.Add(key);
+                    line.Key = "VB7Deploy";
+                    line.OriginalValue = unquoted;
+                    line.Quoted = value.StartsWith('"');
+                    project.Deployment = deployMode;
+                    break;
                 case "name" or "startup" or "exename32"
                     when seenKeys.Add(key):
                     line.Key = key.Equals("exename32",
@@ -238,6 +256,10 @@ public sealed class VbpProject
                 {
                     "Name" => Name,
                     "Startup" => Startup,
+                    "VB7Deploy" => Deployment ==
+                        DeploymentMode.FrameworkDependent
+                        ? null
+                        : Deployment.CliName(),
                     _ => ExeName,
                 };
                 if (current is not null)
@@ -263,6 +285,10 @@ public sealed class VbpProject
         if (ExeName is not null && !emittedKeys.Contains("ExeName32") &&
             !_lines.Any(l => l.Key == "ExeName32"))
             output.Add("ExeName32=" + FormatValue(ExeName, quoted: true));
+        if (Deployment != DeploymentMode.FrameworkDependent &&
+            !emittedKeys.Contains("VB7Deploy") &&
+            !_lines.Any(l => l.Key == "VB7Deploy"))
+            output.Add("VB7Deploy=" + Deployment.CliName());
 
         var text = string.Join(_newline, output);
         if (_trailingNewline && output.Count > 0) text += _newline;

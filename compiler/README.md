@@ -1,8 +1,11 @@
-# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 4단계 완료)
+# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0)
 
 VB6 소스를 C#으로 생성하고 Roslyn으로 컴파일해, 프레임워크 종속
 작은 exe/dll을 만드는 커맨드 라인 컴파일러다. 전체 계획은
 `../VB7-ROADMAP.md`, 설계 배경은 `../VB7-COMPILER-DESIGN.md` 참조.
+배포 옵션과 크기표는 `DEPLOYMENT.md`, Windows 검증 항목은
+`WINDOWS-CHECKLIST.md` 참조. 버전은 v0.2.0이다 (인터프리터
+방식이 v0.1).
 
 ## 구조
 
@@ -16,6 +19,7 @@ src/VB7.Compiler.Core/  파서(기존 ANTLR 재사용) → AST → 의미 분석
                         + FrmModel.cs (.frm 디자이너 모델/파서/직렬화,
                           폼 디자이너 3단계 B와 공유)
                         + WinFormsCodeGen.cs (.frm → WinForms 폼 생성)
+                        + Deployment.cs (배포 형태 5종, publish 배관)
 src/vb7c/               커맨드 라인 도구 (.bas/.cls/.frm/.vbp)
 src/VB7.Designer.Core/  디자이너 코어 (헤드리스, WinForms 의존 없음:
                         세션/선택/팔레트/스냅/속성 편집/핸들러 스텁/
@@ -39,6 +43,10 @@ tests/VB7.DesignerCheck/ 디자이너 코어 검사 (샘플 .frm 왕복, 편집 
 tests/VB7.IdeCheck/     IDE 코어 검사 (.vbp 왕복, 프로젝트 연산,
                         템플릿 컴파일, 토크나이저/스캐너, 빌드 파싱)
 samples/Hello.bas       샘플
+DEPLOYMENT.md           배포 옵션 크기표와 기본값 결정 지점
+WINDOWS-CHECKLIST.md    Windows 검증 체크리스트 (통합본)
+package-release.sh/.ps1 릴리스 zip 만들기 (IDE+vb7c+샘플+문서)
+Directory.Build.props   버전 0.2.0, Release PDB 제거
 ```
 
 기존 인터프리터 포크(`../fork/`)는 건드리지 않는다. 파서만 링크
@@ -70,6 +78,12 @@ dotnet publish src/VB7.IDE -c Release -r win-x64 --self-contained false -o publi
 publish\ide\VB7.IDE.exe ..\fork\examples\01-Calculator\Calculator.vbp
 # 인자 없이 실행하면 새 프로젝트 대화상자가 뜬다. IDE 안에서
 # 새 프로젝트 → 디자인 → 코드 → Make → 실행까지 명령줄 없이 된다.
+# 배포 형태 바꾸기 (기본 framework; 나머지는 빌드 시 SDK 필요):
+dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../fork/examples/01-Calculator/Calculator.vbp /tmp/vb7out --deploy single-file
+dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../fork/examples/01-Calculator/Calculator.vbp /tmp/vb7out --deploy self-contained-compressed
+# IDE 프로젝트 속성에서 고르면 .vbp에 VB7Deploy=<모드>로 저장된다.
+# 릴리스 패키지:
+./package-release.sh        # release/VB7-v0.2.0-win-x64.zip
 ```
 
 생성된 C#이 출력 폴더에 남는다. 읽을 수 있는 코드가 나오는지
@@ -94,26 +108,51 @@ publish\ide\VB7.IDE.exe ..\fork\examples\01-Calculator\Calculator.vbp
   핸들러 스텁 생성(컨트롤 배열 Index 포함), vb7c 명령 구성.
 - 크기 (프레임워크 종속): exe(apphost) 160,768 bytes, 샘플 dll
   4,608–6,656 bytes, `VB7.Runtime.dll` 53,760 bytes,
-  `VB7.WinForms.dll` 42,496 bytes. 합쳐서 약 260KB.
+  `VB7.WinForms.dll` 41,984 bytes. Calculator 전체 264,199 bytes
+  (6개 파일). 배포 옵션별 크기표는 `DEPLOYMENT.md`.
   인터프리터 AOT exe 35MB와 비교하면 1% 미만이다.
 - 디자이너 크기 (win-x64 프레임워크 종속 퍼블리시): exe(apphost)
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
-  코어 참조 때문)이다. 배포 다듬기는 5단계.
-- IdeCheck 16/16: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+  코어 참조 때문)이다.
+- IdeCheck 18/18: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
   프로시저 스캐너(개체/이벤트 분리), 찾기/바꾸기, 빌드 출력 파싱
   (파서 오류/단일 오류/생성 C# 오류 + 프로젝트 파일 해석), 최근
-  프로젝트, 빌드 명령 구성.
-- IDE 크기 (win-x64 프레임워크 종속 퍼블리시): `VB7.IDE.exe`
-  162,304 + `VB7.IDE.dll` 78,848 + `VB7.IDE.Core.dll` 43,520 +
-  `VB7.Designer.UI.dll` 40,448 bytes. 폴더 전체 약 11.6MB로 대부분
-  Roslyn이다 (5단계 배포 다듬기).
+  프로젝트, 빌드 명령 구성, 배포 모드 이름/publish 인자/임시
+  프로젝트 생성, `VB7Deploy=` .vbp 키 왕복과 `--deploy` 빌드 명령.
+- IDE 크기 (win-x64 프레임워크 종속 퍼블리시): 폴더 전체
+  11,224,979 bytes/16개 파일, 대부분 Roslyn(9,727,568 bytes).
+  5단계에서 Release PDB를 제거했다 (11,600,519/23개에서 감소).
 - Linux에서는 컴파일+크기+헤드리스 코어까지만 검증된다. 실제 창 실행
   확인(샘플 exe, 디자이너/IDE GUI)은 Windows에서 해야 한다
   (3·4단계 합격 기준의 남은 부분).
+
+## 5단계 범위 (배포와 다듬기)
+
+- **배포 형태 5종**: `framework`(기본, 264KB, .NET 10 Desktop
+  Runtime 필요, SDK 불필요), `single-file`(277KB, 파일 하나),
+  `self-contained`(114MB/220개 파일), `self-contained-single-file`
+  (107MB), `self-contained-compressed`(49MB). Calculator 기준
+  실측값이며 전체 표와 성격 비교는 `DEPLOYMENT.md`. 기본값 아닌
+  형태는 vb7c가 임시 SDK 프로젝트로 `dotnet publish`를 돌리므로
+  빌드 시 SDK가 필요하다.
+- **트리밍/NativeAOT 불가**: WinForms는 SDK가 NETSDK1175로
+  publish 자체를 막는다 (샘플과 IDE 양쪽에서 확인).
+- **IDE에서 선택**: 프로젝트 속성 대화상자의 Deployment 콤보.
+  `.vbp`에 `VB7Deploy=<모드>` 확장 키로 저장되고, 기본값이면
+  키를 쓰지 않아 .vbp가 순수 VB6 형식을 유지한다. vb7c도
+  `--deploy` 플래그와 .vbp 키를 모두 읽는다.
+- **IDE 다듬기**: Release PDB 제거, 단일 파일 publish 시 vb7c 옆
+  런타임 dll 복사, `PublishSingleFile` 속성이 vb7c 하위 빌드로
+  새는 문제 수정.
+- **릴리스 패키지**: `package-release.sh`/`.ps1`이 IDE+vb7c+
+  샘플 10개+문서를 `VB7-v0.2.0-win-x64.zip`으로 묶는다.
+- **결정 지점 (사용자 몫)**: 기본 배포 형태. 현재 기본값은
+  framework이며, 추천과 근거는 `DEPLOYMENT.md` 마지막 절.
+- Windows 실행 검증은 `WINDOWS-CHECKLIST.md`로 통합했다.
 
 ## 4단계 범위 (통합 IDE)
 

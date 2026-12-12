@@ -7,7 +7,8 @@
 # designer session, edit operations, handler stubs, compile command),
 # and the phase-4A IDE-core check (.vbp round-trip, project editing,
 # template compile, tokenizer/procedures/find-replace, build output
-# parsing, recent projects, build command).
+# parsing, recent projects, build command, deployment
+# mode plumbing).
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.dotnet:$PATH"
