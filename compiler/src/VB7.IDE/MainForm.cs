@@ -1,0 +1,1390 @@
+using System.Diagnostics;
+using VB7.Compiler;
+using VB7.Designer;
+
+namespace VB7.Ide;
+
+// ---------------------------------------------------------------------
+// VB7 integrated IDE main window (roadmap phase 4): modern flat
+// WinForms shell (shared Theme from VB7.Designer.UI), Delphi ideas
+// welcome, not a VB6 replica.
+//
+//   Left    Project Explorer (Forms/Modules/Classes, dirty *,
+//           startup ▶, context menu)
+//   Center  Document tabs; a form has Design + Code tabs
+//           (F7 / Shift+F7), modules/classes Code only
+//   Right   Component palette + Object Inspector (VB7.Designer.UI,
+//           shared with the standalone designer), shown while a
+//           Design tab is active
+//   Bottom  Output + Error List (double-click an error to jump)
+//
+// All project/build logic lives in VB7.IDE.Core (ProjectSession,
+// BuildService, …); this form is view + gestures only. Build/Make/
+// Run go straight through vb7c — there are no Standalone/publish
+// steps anywhere in this flow.
+// ---------------------------------------------------------------------
+
+internal sealed class MainForm : Form
+{
+    private ProjectSession? _project;
+    private readonly Dictionary<ProjectDocument, DocumentView> _views =
+        new();
+    private DocumentView? _activeView;
+    private string _explorerSignature = "";
+    private bool _building;
+    private FindReplaceDialog? _findDialog;
+
+    private readonly TabControl _docs = new();
+    private readonly TreeView _explorer = new();
+    private readonly ComponentPalette _palette = new();
+    private readonly ObjectInspector _inspector = new();
+    private readonly Panel _rightPanel = new();
+    private readonly Splitter _rightSplitter = new();
+    private readonly Panel _outputPanel = new();
+    private readonly Splitter _outputSplitter = new();
+    private readonly TabControl _outputTabs = new();
+    private readonly TextBox _output = new();
+    private readonly ListView _errors = new();
+    private readonly ToolStripStatusLabel _status = new();
+    private readonly ToolStripStatusLabel _caretStatus = new();
+    private readonly ToolStripMenuItem _recentMenu = new("Recent Projects");
+    private readonly ContextMenuStrip _explorerMenu = new();
+    private ToolStripButton? _buildButton;
+    private ToolStripButton? _runButton;
+    private ToolStripMenuItem? _outputMenuItem;
+    private ToolStripMenuItem? _snapMenuItem;
+
+    private readonly BuildService _buildService = new();
+    private readonly RecentProjects _recent =
+        new(RecentProjects.DefaultPath());
+
+    public MainForm(ProjectSession? project)
+    {
+        Text = "VB7 IDE";
+        Font = Theme.Ui;
+        BackColor = Theme.Background;
+        Size = new Size(1440, 900);
+        MinimumSize = new Size(1024, 640);
+        KeyPreview = true;
+        AutoScaleMode = AutoScaleMode.Dpi;
+
+        _palette.AddRequested += OnPaletteAddRequested;
+        _inspector.HandlerRequested += (control, eventName) =>
+            _activeView?.EnsureHandlerAndJump(control, eventName);
+
+        Controls.Add(BuildLayout());
+        Controls.Add(BuildMenuStrip());
+        FormClosing += OnFormClosing;
+
+        if (project is not null)
+            SetProject(project);
+        else
+            RefreshAll();
+    }
+
+    // ---- layout -----------------------------------------------------------
+
+    private Control BuildLayout()
+    {
+        var root = new Panel { Dock = DockStyle.Fill };
+
+        var toolbar = BuildToolbar();
+        toolbar.Dock = DockStyle.Top;
+
+        var statusStrip = new StatusStrip
+        {
+            BackColor = Theme.Surface,
+            Font = Theme.UiSmall,
+        };
+        _status.Spring = true;
+        _status.TextAlign = ContentAlignment.MiddleLeft;
+        statusStrip.Items.Add(_status);
+        statusStrip.Items.Add(_caretStatus);
+
+        // Left: Project Explorer.
+        var leftPanel = new Panel
+        {
+            Dock = DockStyle.Left,
+            Width = 260,
+            BackColor = Theme.Surface,
+        };
+        var explorerTitle = new Label
+        {
+            Text = "Project Explorer",
+            Font = Theme.UiBold,
+            ForeColor = Theme.Text,
+            Dock = DockStyle.Top,
+            Height = 26,
+            Padding = new Padding(10, 5, 0, 0),
+        };
+        _explorer.Dock = DockStyle.Fill;
+        _explorer.Font = Theme.Ui;
+        _explorer.BorderStyle = BorderStyle.None;
+        _explorer.HideSelection = false;
+        _explorer.ShowNodeToolTips = true;
+        _explorer.NodeMouseDoubleClick += OnExplorerDoubleClick;
+        _explorer.MouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right)
+                _explorer.SelectedNode = _explorer.GetNodeAt(e.Location);
+        };
+        _explorerMenu.Opening += (_, _) => BuildExplorerMenu();
+        _explorer.ContextMenuStrip = _explorerMenu;
+        leftPanel.Controls.Add(_explorer);
+        leftPanel.Controls.Add(explorerTitle);
+        var leftSplitter = new Splitter
+        {
+            Dock = DockStyle.Left, Width = 4, BackColor = Theme.Border,
+        };
+
+        // Right: palette + inspector (design tabs only).
+        _rightPanel.Dock = DockStyle.Right;
+        _rightPanel.Width = 300;
+        _rightPanel.BackColor = Theme.Surface;
+        var paletteHost = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 368,
+            BackColor = Theme.Surface,
+        };
+        var paletteTitle = new Label
+        {
+            Text = "Components",
+            Font = Theme.UiBold,
+            ForeColor = Theme.Text,
+            Dock = DockStyle.Top,
+            Height = 26,
+            Padding = new Padding(10, 5, 0, 0),
+        };
+        _palette.Dock = DockStyle.Fill;
+        paletteHost.Controls.Add(_palette);
+        paletteHost.Controls.Add(paletteTitle);
+        var paletteSplitter = new Splitter
+        {
+            Dock = DockStyle.Top, Height = 4, BackColor = Theme.Border,
+        };
+        _inspector.Dock = DockStyle.Fill;
+        _rightPanel.Controls.Add(_inspector);
+        _rightPanel.Controls.Add(paletteSplitter);
+        _rightPanel.Controls.Add(paletteHost);
+        _rightSplitter.Dock = DockStyle.Right;
+        _rightSplitter.Width = 4;
+        _rightSplitter.BackColor = Theme.Border;
+
+        // Center: document tabs.
+        _docs.Dock = DockStyle.Fill;
+        _docs.Font = Theme.Ui;
+        _docs.SelectedIndexChanged += (_, _) => OnActiveDocumentChanged();
+        _docs.MouseDown += OnDocsMouseDown;
+
+        // Bottom: Output / Error List.
+        _outputPanel.Dock = DockStyle.Bottom;
+        _outputPanel.Height = 190;
+        _outputPanel.Visible = false;
+        _outputPanel.BackColor = Theme.Surface;
+        _outputTabs.Dock = DockStyle.Fill;
+        _outputTabs.Font = Theme.Ui;
+        var outputPage = new TabPage("Output");
+        _output.Multiline = true;
+        _output.ReadOnly = true;
+        _output.ScrollBars = ScrollBars.Both;
+        _output.WordWrap = false;
+        _output.Font = Theme.Mono;
+        _output.BorderStyle = BorderStyle.None;
+        _output.Dock = DockStyle.Fill;
+        outputPage.Controls.Add(_output);
+        var errorsPage = new TabPage("Error List");
+        _errors.Dock = DockStyle.Fill;
+        _errors.View = View.Details;
+        _errors.FullRowSelect = true;
+        _errors.Font = Theme.Ui;
+        _errors.BorderStyle = BorderStyle.None;
+        _errors.Columns.Add("File", 220);
+        _errors.Columns.Add("Line", 56);
+        _errors.Columns.Add("Col", 48);
+        _errors.Columns.Add("Message", 640);
+        _errors.DoubleClick += (_, _) => JumpToSelectedError();
+        errorsPage.Controls.Add(_errors);
+        _outputTabs.TabPages.Add(outputPage);
+        _outputTabs.TabPages.Add(errorsPage);
+        _outputPanel.Controls.Add(_outputTabs);
+        _outputSplitter.Dock = DockStyle.Bottom;
+        _outputSplitter.Height = 4;
+        _outputSplitter.BackColor = Theme.Border;
+        _outputSplitter.Visible = false;
+
+        // Dock order: fill first, then edges (last added = outermost).
+        root.Controls.Add(_docs);
+        root.Controls.Add(_outputSplitter);
+        root.Controls.Add(_outputPanel);
+        root.Controls.Add(_rightSplitter);
+        root.Controls.Add(_rightPanel);
+        root.Controls.Add(leftSplitter);
+        root.Controls.Add(leftPanel);
+        root.Controls.Add(statusStrip);
+        root.Controls.Add(toolbar);
+        return root;
+    }
+
+    private ToolStrip BuildToolbar()
+    {
+        var strip = new ToolStrip
+        {
+            BackColor = Theme.Surface,
+            GripStyle = ToolStripGripStyle.Hidden,
+            Font = Theme.Ui,
+            Padding = new Padding(6, 3, 6, 3),
+        };
+        ToolStripButton Button(string text, EventHandler onClick, string tip)
+        {
+            var button = new ToolStripButton(text)
+            {
+                ToolTipText = tip,
+                DisplayStyle = ToolStripItemDisplayStyle.Text,
+            };
+            button.Click += onClick;
+            strip.Items.Add(button);
+            return button;
+        }
+        void Separator() => strip.Items.Add(new ToolStripSeparator());
+
+        Button("New", (_, _) => NewProject(), "New project");
+        Button("Open", (_, _) => OpenProject(), "Open project (Ctrl+O)");
+        Button("Save", (_, _) => SaveCurrent(), "Save current (Ctrl+S)");
+        Button("Save All", (_, _) => SaveAll(),
+            "Save all (Ctrl+Shift+S)");
+        Separator();
+        Button("Add Form", (_, _) => AddItem(ProjectItemKind.Form),
+            "Add a form to the project");
+        Separator();
+        _buildButton = Button("Build",
+            async (_, _) => await BuildAsync(null, runAfter: false),
+            "Build (Ctrl+Shift+B)");
+        _buildButton.ForeColor = Theme.Accent;
+        _buildButton.Font = Theme.UiBold;
+        _runButton = Button("▶ Run",
+            async (_, _) => await BuildAsync(null, runAfter: true),
+            "Build and run (F5)");
+        _runButton.ForeColor = Theme.Accent;
+        _runButton.Font = Theme.UiBold;
+        return strip;
+    }
+
+    private MenuStrip BuildMenuStrip()
+    {
+        var menu = new MenuStrip
+        {
+            BackColor = Theme.Surface,
+            Font = Theme.Ui,
+        };
+        ToolStripMenuItem Item(string text, EventHandler onClick,
+            string? shortcut = null)
+        {
+            var item = new ToolStripMenuItem(text)
+            {
+                ShortcutKeyDisplayString = shortcut,
+            };
+            item.Click += onClick;
+            return item;
+        }
+
+        var file = new ToolStripMenuItem("File");
+        _recentMenu.DropDownOpening += (_, _) => RebuildRecentMenu();
+        file.DropDownItems.AddRange(new ToolStripItem[]
+        {
+            Item("New Project…", (_, _) => NewProject()),
+            Item("Open Project…", (_, _) => OpenProject(), "Ctrl+O"),
+            _recentMenu,
+            new ToolStripSeparator(),
+            Item("Save", (_, _) => SaveCurrent(), "Ctrl+S"),
+            Item("Save All", (_, _) => SaveAll(), "Ctrl+Shift+S"),
+            new ToolStripSeparator(),
+            Item("Exit", (_, _) => Close()),
+        });
+
+        var edit = new ToolStripMenuItem("Edit");
+        var align = new ToolStripMenuItem("Align");
+        foreach (var (text, mode) in new[]
+        {
+            ("Lefts", DesignerSession.Alignment.Left),
+            ("Rights", DesignerSession.Alignment.Right),
+            ("Tops", DesignerSession.Alignment.Top),
+            ("Bottoms", DesignerSession.Alignment.Bottom),
+            ("Centers (horizontal)",
+                DesignerSession.Alignment.CenterHorizontal),
+            ("Centers (vertical)",
+                DesignerSession.Alignment.CenterVertical),
+        })
+        {
+            var captured = mode;
+            align.DropDownItems.Add(Item(text, (_, _) =>
+                ActiveDesigner?.AlignSelection(captured)));
+        }
+        edit.DropDownItems.AddRange(new ToolStripItem[]
+        {
+            Item("Undo", (_, _) => EditUndo(), "Ctrl+Z"),
+            Item("Redo", (_, _) => EditRedo(), "Ctrl+Y"),
+            new ToolStripSeparator(),
+            Item("Find…", (_, _) => ShowFind(replace: false), "Ctrl+F"),
+            Item("Replace…", (_, _) => ShowFind(replace: true), "Ctrl+H"),
+            Item("Go to Line…", (_, _) => GoToLine(), "Ctrl+G"),
+            new ToolStripSeparator(),
+            Item("Duplicate", (_, _) =>
+                ActiveDesigner?.DuplicateSelection(), "Ctrl+D"),
+            Item("Delete", (_, _) =>
+                ActiveDesigner?.DeleteSelection(), "Del"),
+            Item("Select All", (_, _) =>
+                ActiveDesigner?.SelectAll(), "Ctrl+A"),
+            Item("Bring to Front", (_, _) =>
+            {
+                if (ActiveDesigner?.PrimarySelection is { } c)
+                    ActiveDesigner.BringToFront(c);
+            }),
+            Item("Send to Back", (_, _) =>
+            {
+                if (ActiveDesigner?.PrimarySelection is { } c)
+                    ActiveDesigner.SendToBack(c);
+            }),
+            align,
+        });
+
+        var view = new ToolStripMenuItem("View");
+        _outputMenuItem = new ToolStripMenuItem("Output")
+        {
+            CheckOnClick = true,
+        };
+        _outputMenuItem.CheckedChanged += (_, _) =>
+            ShowOutputPanel(_outputMenuItem.Checked);
+        _snapMenuItem = new ToolStripMenuItem("Snap to Grid")
+        {
+            CheckOnClick = true,
+            Checked = true,
+        };
+        _snapMenuItem.CheckedChanged += (_, _) =>
+        {
+            if (ActiveDesigner is { } designer)
+            {
+                designer.SnapEnabled = _snapMenuItem.Checked;
+                _activeView?.Canvas?.Rebuild();
+            }
+        };
+        var zoom = new ToolStripMenuItem("Zoom");
+        foreach (var (text, factor) in new[]
+        {
+            ("50%", 0.5), ("75%", 0.75), ("100%", 1.0),
+            ("125%", 1.25), ("150%", 1.5), ("200%", 2.0),
+        })
+        {
+            var captured = factor;
+            zoom.DropDownItems.Add(Item(text, (_, _) =>
+            {
+                if (_activeView?.Canvas is { } canvas)
+                    canvas.Zoom = captured;
+            }));
+        }
+        view.DropDownItems.AddRange(new ToolStripItem[]
+        {
+            Item("Code", (_, _) => ShowCodeView(), "F7"),
+            Item("Design", (_, _) => ShowDesignView(), "Shift+F7"),
+            new ToolStripSeparator(),
+            _outputMenuItem,
+            _snapMenuItem,
+            zoom,
+        });
+
+        var project = new ToolStripMenuItem("Project");
+        project.DropDownItems.AddRange(new ToolStripItem[]
+        {
+            Item("Add Form…", (_, _) => AddItem(ProjectItemKind.Form)),
+            Item("Add Module…", (_, _) => AddItem(ProjectItemKind.Module)),
+            Item("Add Class…", (_, _) => AddItem(ProjectItemKind.Class)),
+            new ToolStripSeparator(),
+            Item("Remove Item", (_, _) =>
+            {
+                if (SelectedDocument() is { } doc) RemoveItem(doc);
+            }),
+            Item("Rename Item…", (_, _) =>
+            {
+                if (SelectedDocument() is { } doc) RenameItem(doc);
+            }),
+            Item("Set as Startup", (_, _) =>
+            {
+                if (SelectedDocument() is { } doc) SetAsStartup(doc);
+            }),
+            new ToolStripSeparator(),
+            Item("Project Properties…", (_, _) => ProjectProperties()),
+        });
+
+        var build = new ToolStripMenuItem("Build");
+        build.DropDownItems.AddRange(new ToolStripItem[]
+        {
+            Item("Build", async (_, _) =>
+                await BuildAsync(null, runAfter: false), "Ctrl+Shift+B"),
+            Item("Make…", async (_, _) => await MakeAsync()),
+            Item("Run", async (_, _) =>
+                await BuildAsync(null, runAfter: true), "F5"),
+        });
+
+        menu.Items.AddRange(new ToolStripItem[]
+            { file, edit, view, project, build });
+        MainMenuStrip = menu;
+        return menu;
+    }
+
+    // ---- project open / create ----------------------------------------------
+
+    private void SetProject(ProjectSession session)
+    {
+        if (_project is not null) _project.Changed -= RefreshAll;
+        CloseAllViews();
+        _project = session;
+        _project.Changed += RefreshAll;
+        _explorerSignature = "";
+        try
+        {
+            _recent.Add(session.ProjectPath);
+        }
+        catch (Exception ex) when (ex is IOException or
+                                       UnauthorizedAccessException)
+        {
+            // The MRU must never block opening a project.
+        }
+        RefreshAll();
+        // Open the startup form (or first form/document) for editing.
+        var startup = session.Project.Startup is { } name
+            ? session.FindDocument(name)
+            : null;
+        var first = startup
+            ?? session.Documents.FirstOrDefault(
+                d => d.Item.Kind == ProjectItemKind.Form)
+            ?? session.Documents.FirstOrDefault();
+        if (first is not null)
+            OpenDocument(first, design: first.Designer is not null);
+        SetStatus(session.ProjectPath);
+    }
+
+    private void NewProject()
+    {
+        if (!ConfirmDiscardIfDirty()) return;
+        using var dialog = new NewProjectDialog();
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            SetProject(ProjectSession.CreateNew(
+                dialog.ProjectDirectory, dialog.ProjectName));
+        }
+        catch (Exception ex)
+        {
+            ShowError(ex.Message);
+        }
+    }
+
+    private void OpenProject()
+    {
+        if (!ConfirmDiscardIfDirty()) return;
+        using var dialog = new OpenFileDialog
+        {
+            Filter = "VB6 project (*.vbp)|*.vbp|All files (*.*)|*.*",
+            Title = "Open project",
+        };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            OpenProjectPath(dialog.FileName);
+    }
+
+    private void OpenProjectPath(string path)
+    {
+        try
+        {
+            SetProject(ProjectSession.Open(path));
+        }
+        catch (Exception ex)
+        {
+            ShowError($"Could not open {path}:\n{ex.Message}");
+        }
+    }
+
+    private void RebuildRecentMenu()
+    {
+        _recentMenu.DropDownItems.Clear();
+        if (_recent.Items.Count == 0)
+        {
+            _recentMenu.DropDownItems.Add(new ToolStripMenuItem(
+                "(No recent projects)") { Enabled = false });
+            return;
+        }
+        foreach (var path in _recent.Items)
+        {
+            var captured = path;
+            var item = new ToolStripMenuItem(path);
+            item.Click += (_, _) =>
+            {
+                if (!ConfirmDiscardIfDirty()) return;
+                if (!File.Exists(captured))
+                {
+                    ShowError($"Project file not found:\n{captured}");
+                    return;
+                }
+                OpenProjectPath(captured);
+            };
+            _recentMenu.DropDownItems.Add(item);
+        }
+    }
+
+    private bool ConfirmDiscardIfDirty()
+    {
+        FlushAllViews();
+        if (_project is null || !_project.IsDirty) return true;
+        var answer = MessageBox.Show(this,
+            "The project has unsaved changes. Save them first?",
+            "VB7 IDE", MessageBoxButtons.YesNoCancel,
+            MessageBoxIcon.Question);
+        return answer switch
+        {
+            DialogResult.Yes => SaveAll(),
+            DialogResult.No => true,
+            _ => false,
+        };
+    }
+
+    private void OnFormClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (!ConfirmDiscardIfDirty())
+        {
+            e.Cancel = true;
+            return;
+        }
+        _findDialog?.Dispose();
+    }
+
+    // ---- documents -------------------------------------------------------------
+
+    private DocumentView OpenDocument(ProjectDocument document,
+        bool design)
+    {
+        if (!_views.TryGetValue(document, out var view))
+        {
+            view = new DocumentView(document);
+            view.CodeEdited += _ => RefreshAll();
+            view.CaretMoved += _ => UpdateCaretStatus();
+            view.ViewChanged += _ => UpdateRightPanel();
+            view.HandlerRequested += (v, control, eventName) =>
+                v.EnsureHandlerAndJump(control, eventName);
+            _views[document] = view;
+            _docs.TabPages.Add(view.Page);
+        }
+        _docs.SelectedTab = view.Page;
+        if (view.IsForm)
+        {
+            if (design) view.ShowDesign();
+            else view.ShowCode();
+        }
+        UpdateRightPanel();
+        RefreshExplorer();
+        return view;
+    }
+
+    private void CloseView(DocumentView view)
+    {
+        view.FlushCode();
+        _views.Remove(view.Document);
+        _docs.TabPages.Remove(view.Page);
+        view.Page.Dispose();
+        if (_activeView == view) _activeView = null;
+        UpdateRightPanel();
+    }
+
+    private void CloseAllViews()
+    {
+        foreach (var view in _views.Values.ToList())
+        {
+            _docs.TabPages.Remove(view.Page);
+            view.Page.Dispose();
+        }
+        _views.Clear();
+        _activeView = null;
+        UpdateRightPanel();
+    }
+
+    private void OnActiveDocumentChanged()
+    {
+        var next = _docs.SelectedTab?.Tag as DocumentView;
+        if (_activeView is not null && _activeView != next)
+            _activeView.FlushCode();
+        _activeView = next;
+        UpdateRightPanel();
+        UpdateCaretStatus();
+        RefreshExplorer();
+    }
+
+    private void OnDocsMouseDown(object? sender, MouseEventArgs e)
+    {
+        for (var i = 0; i < _docs.TabPages.Count; i++)
+        {
+            if (!_docs.GetTabRect(i).Contains(e.Location)) continue;
+            if (e.Button == MouseButtons.Middle &&
+                _docs.TabPages[i].Tag is DocumentView view)
+            {
+                CloseView(view);
+            }
+            else if (e.Button == MouseButtons.Right)
+            {
+                _docs.SelectedIndex = i;
+                var menu = new ContextMenuStrip { Font = Theme.Ui };
+                var close = new ToolStripMenuItem("Close");
+                close.Click += (_, _) =>
+                {
+                    if (_activeView is { } active) CloseView(active);
+                };
+                menu.Items.Add(close);
+                menu.Show(_docs, e.Location);
+            }
+            return;
+        }
+    }
+
+    private DesignerSession? ActiveDesigner =>
+        _activeView is { IsDesignActive: true }
+            ? _activeView.Document.Designer
+            : null;
+
+    private void ShowCodeView()
+    {
+        if (_activeView is { IsForm: true } view)
+        {
+            view.ShowCode();
+            view.Editor.Focus();
+            UpdateRightPanel();
+        }
+    }
+
+    private void ShowDesignView()
+    {
+        if (_activeView is { IsForm: true } view)
+        {
+            view.ShowDesign();
+            UpdateRightPanel();
+        }
+    }
+
+    private void UpdateRightPanel()
+    {
+        var designActive = _activeView is { IsDesignActive: true };
+        _rightPanel.Visible = designActive;
+        _rightSplitter.Visible = designActive;
+        _inspector.SetSession(designActive
+            ? _activeView!.Document.Designer
+            : null);
+        if (_snapMenuItem is not null &&
+            _activeView?.Document.Designer is { } designer)
+            _snapMenuItem.Checked = designer.SnapEnabled;
+        UpdateCaretStatus();
+    }
+
+    private void OnPaletteAddRequested(PaletteItem item)
+    {
+        if (ActiveDesigner is { } designer)
+            designer.AddControl(item);
+        else
+            SetStatus("Open a form in Design view to add controls.");
+    }
+
+    private void FlushAllViews()
+    {
+        foreach (var view in _views.Values) view.FlushCode();
+    }
+
+    // ---- Project Explorer -------------------------------------------------------
+
+    private void RefreshExplorer()
+    {
+        if (_project is null)
+        {
+            if (_explorerSignature != "none")
+            {
+                _explorerSignature = "none";
+                _explorer.Nodes.Clear();
+                _explorer.Nodes.Add(
+                    "(No project — File ▸ New Project)");
+            }
+            return;
+        }
+        var signature = _project.Project.Name + "|" +
+            _project.Project.Startup + "|" +
+            string.Join("|", _project.Documents.Select(d =>
+                $"{d.Item.Kind}:{d.Item.Name}:" +
+                $"{(d.IsDirty || ViewDirty(d) ? "*" : "")}"));
+        if (signature == _explorerSignature)
+        {
+            SelectExplorerNode(_activeView?.Document);
+            return;
+        }
+        _explorerSignature = signature;
+        _explorer.BeginUpdate();
+        try
+        {
+            _explorer.Nodes.Clear();
+            var root = new TreeNode(
+                _project.Project.Name +
+                (_project.IsDirty ? " *" : ""))
+            {
+                Tag = "project",
+                ToolTipText = _project.ProjectPath,
+            };
+            _explorer.Nodes.Add(root);
+            foreach (var (kind, label) in new[]
+            {
+                (ProjectItemKind.Form, "Forms"),
+                (ProjectItemKind.Module, "Modules"),
+                (ProjectItemKind.Class, "Classes"),
+            })
+            {
+                var group = new TreeNode(label) { Tag = kind };
+                foreach (var doc in _project.Documents.Where(
+                             d => d.Item.Kind == kind))
+                {
+                    var isStartup = kind == ProjectItemKind.Form &&
+                        _project.Project.Startup is { } startup &&
+                        startup.Equals(doc.Item.Name,
+                            StringComparison.OrdinalIgnoreCase);
+                    group.Nodes.Add(new TreeNode(
+                        doc.Item.Name +
+                        (isStartup ? "  ▶" : "") +
+                        (doc.IsDirty || ViewDirty(doc) ? " *" : ""))
+                    {
+                        Tag = doc,
+                        ToolTipText = doc.Item.RelativePath,
+                    });
+                }
+                root.Nodes.Add(group);
+            }
+            _explorer.ExpandAll();
+        }
+        finally
+        {
+            _explorer.EndUpdate();
+        }
+        SelectExplorerNode(_activeView?.Document);
+    }
+
+    private bool ViewDirty(ProjectDocument doc) =>
+        _views.TryGetValue(doc, out var view) && view.HasUnflushedCode;
+
+    private void SelectExplorerNode(ProjectDocument? document)
+    {
+        if (document is null) return;
+        foreach (TreeNode root in _explorer.Nodes)
+        foreach (TreeNode group in root.Nodes)
+        foreach (TreeNode node in group.Nodes)
+            if (node.Tag == document)
+            {
+                _explorer.SelectedNode = node;
+                return;
+            }
+    }
+
+    private ProjectDocument? SelectedDocument() =>
+        _explorer.SelectedNode?.Tag as ProjectDocument
+        ?? _activeView?.Document;
+
+    private void OnExplorerDoubleClick(object? sender,
+        TreeNodeMouseClickEventArgs e)
+    {
+        if (e.Node?.Tag is ProjectDocument doc)
+            OpenDocument(doc, design: doc.Designer is not null);
+    }
+
+    private void BuildExplorerMenu()
+    {
+        _explorerMenu.Items.Clear();
+        ToolStripMenuItem Item(string text, EventHandler onClick)
+        {
+            var item = new ToolStripMenuItem(text);
+            item.Click += onClick;
+            return item;
+        }
+        switch (_explorer.SelectedNode?.Tag)
+        {
+            case ProjectDocument doc:
+                if (doc.Designer is not null)
+                    _explorerMenu.Items.Add(Item("Open Design",
+                        (_, _) => OpenDocument(doc, design: true)));
+                _explorerMenu.Items.Add(Item("Open Code",
+                    (_, _) => OpenDocument(doc, design: false)));
+                _explorerMenu.Items.Add(new ToolStripSeparator());
+                if (doc.Item.Kind == ProjectItemKind.Form)
+                {
+                    var startup = new ToolStripMenuItem("Set as Startup")
+                    {
+                        Checked = _project?.Project.Startup?.Equals(
+                            doc.Item.Name,
+                            StringComparison.OrdinalIgnoreCase) == true,
+                    };
+                    startup.Click += (_, _) => SetAsStartup(doc);
+                    _explorerMenu.Items.Add(startup);
+                }
+                _explorerMenu.Items.Add(Item("Rename…",
+                    (_, _) => RenameItem(doc)));
+                _explorerMenu.Items.Add(Item("Remove",
+                    (_, _) => RemoveItem(doc)));
+                break;
+            case ProjectItemKind kind:
+                _explorerMenu.Items.Add(Item($"Add {kind}…",
+                    (_, _) => AddItem(kind)));
+                break;
+            default:
+                _explorerMenu.Items.Add(Item("Add Form…",
+                    (_, _) => AddItem(ProjectItemKind.Form)));
+                _explorerMenu.Items.Add(Item("Add Module…",
+                    (_, _) => AddItem(ProjectItemKind.Module)));
+                _explorerMenu.Items.Add(Item("Add Class…",
+                    (_, _) => AddItem(ProjectItemKind.Class)));
+                _explorerMenu.Items.Add(new ToolStripSeparator());
+                _explorerMenu.Items.Add(Item("Project Properties…",
+                    (_, _) => ProjectProperties()));
+                break;
+        }
+    }
+
+    // ---- project item operations --------------------------------------------------
+
+    private void AddItem(ProjectItemKind kind)
+    {
+        if (_project is null)
+        {
+            SetStatus("Open or create a project first.");
+            return;
+        }
+        var baseName = kind switch
+        {
+            ProjectItemKind.Form => "Form",
+            ProjectItemKind.Module => "Module",
+            _ => "Class",
+        };
+        var n = 1;
+        while (_project.FindDocument(baseName + n) is not null) n++;
+        var name = InputDialog.Show(this, $"Add {kind}",
+            $"{kind} name:", baseName + n);
+        if (string.IsNullOrEmpty(name)) return;
+        try
+        {
+            var doc = kind switch
+            {
+                ProjectItemKind.Form => _project.AddForm(name),
+                ProjectItemKind.Module => _project.AddModule(name),
+                _ => _project.AddClass(name),
+            };
+            OpenDocument(doc, design: doc.Designer is not null);
+            SetStatus($"Added {doc.Item.RelativePath} " +
+                      "(Save All writes the .vbp entry).");
+        }
+        catch (Exception ex)
+        {
+            ShowError(ex.Message);
+        }
+        RefreshAll();
+    }
+
+    private void RemoveItem(ProjectDocument doc)
+    {
+        if (_project is null) return;
+        if (_views.TryGetValue(doc, out var view)) view.FlushCode();
+        var (confirmed, deleteFile) = RemoveItemDialog.Show(
+            this, doc.Item.Name, Path.GetFileName(doc.FullPath));
+        if (!confirmed) return;
+        try
+        {
+            _project.RemoveItem(doc, deleteFile);
+            if (_views.TryGetValue(doc, out var open)) CloseView(open);
+            SetStatus($"Removed {doc.Item.Name} from the project.");
+        }
+        catch (Exception ex)
+        {
+            ShowError(ex.Message);
+        }
+        RefreshAll();
+    }
+
+    private void RenameItem(ProjectDocument doc)
+    {
+        if (_project is null) return;
+        if (_views.TryGetValue(doc, out var view)) view.FlushCode();
+        var name = InputDialog.Show(this, "Rename Item",
+            $"New name for '{doc.Item.Name}':", doc.Item.Name);
+        if (string.IsNullOrEmpty(name) || name == doc.Item.Name) return;
+        try
+        {
+            _project.RenameItem(doc, name);
+            if (_views.TryGetValue(doc, out var open))
+            {
+                open.ReloadCodeIfNeeded();
+                open.RefreshTitle();
+            }
+            SetStatus($"Renamed to {name}.");
+        }
+        catch (Exception ex)
+        {
+            ShowError(ex.Message);
+        }
+        RefreshAll();
+    }
+
+    private void SetAsStartup(ProjectDocument doc)
+    {
+        if (_project is null || doc.Item.Kind != ProjectItemKind.Form)
+            return;
+        _project.SetStartup(doc.Item.Name);
+        SetStatus($"Startup form: {doc.Item.Name}");
+        RefreshAll();
+    }
+
+    private void ProjectProperties()
+    {
+        if (_project is null)
+        {
+            SetStatus("Open or create a project first.");
+            return;
+        }
+        using var dialog = new ProjectPropertiesDialog(_project);
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            _project.SetProjectName(dialog.ProjectName);
+            _project.SetExeName(dialog.ExeName);
+            _project.SetStartup(dialog.Startup);
+            _project.SetDeployment(dialog.Deployment);
+            SetStatus("Project properties updated " +
+                      "(Save All writes the .vbp).");
+        }
+        catch (Exception ex)
+        {
+            ShowError(ex.Message);
+        }
+        RefreshAll();
+    }
+
+    // ---- save ------------------------------------------------------------------------
+
+    private void SaveCurrent()
+    {
+        if (_activeView is not { } view)
+        {
+            SaveAll();
+            return;
+        }
+        try
+        {
+            view.FlushCode();
+            view.Document.Save();
+            SetStatus($"Saved {view.Document.FullPath}");
+        }
+        catch (Exception ex)
+        {
+            ShowError(ex.Message);
+        }
+        RefreshAll();
+    }
+
+    private bool SaveAll()
+    {
+        if (_project is null) return true;
+        try
+        {
+            FlushAllViews();
+            _project.SaveAll();
+            SetStatus($"Saved all — {_project.ProjectPath}");
+            RefreshAll();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ShowError(ex.Message);
+            return false;
+        }
+    }
+
+    // ---- build / make / run --------------------------------------------------------------
+
+    private async Task MakeAsync()
+    {
+        if (_project is null)
+        {
+            SetStatus("Open or create a project first.");
+            return;
+        }
+        using var picker = new FolderBrowserDialog
+        {
+            Description = "Make: choose the output folder for the exe",
+            SelectedPath = Directory.Exists(
+                    _project.DefaultOutputDirectory)
+                ? _project.DefaultOutputDirectory
+                : _project.ProjectDirectory,
+        };
+        if (picker.ShowDialog(this) != DialogResult.OK) return;
+        await BuildAsync(picker.SelectedPath, runAfter: false);
+    }
+
+    /// <summary>
+    /// Save All, run vb7c through BuildService, show Output/Error
+    /// List. When ExeName differs from the project name, vb7c still
+    /// writes Name.exe; Make copies it to the ExeName destination
+    /// (ProjectSession.ExpectedExePath) and reports that path/size.
+    /// </summary>
+    private async Task<bool> BuildAsync(string? outputDirectory,
+        bool runAfter)
+    {
+        if (_project is null)
+        {
+            SetStatus("Open or create a project first.");
+            return false;
+        }
+        if (_building) return false;
+        var project = _project;
+        if (!SaveAll()) return false;
+
+        var vb7c = BuildService.ResolveVb7c();
+        if (vb7c is null)
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Filter = "vb7c (vb7c.dll;vb7c.exe)|vb7c.dll;vb7c.exe",
+                Title = "Locate vb7c",
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK) return false;
+            vb7c = dialog.FileName;
+            Environment.SetEnvironmentVariable("VB7C", vb7c);
+        }
+
+        var command = _buildService.BuildCommand(
+            project, vb7c, outputDirectory);
+        var outDir = outputDirectory ?? project.DefaultOutputDirectory;
+        ShowOutputPanel(true);
+        _outputTabs.SelectedIndex = 0;
+        _output.Text = $"> {command.DisplayText}\r\n";
+        _errors.Items.Clear();
+        SetStatus("Building…");
+        _building = true;
+        SetBuildButtonsEnabled(false);
+        try
+        {
+            var (exitCode, output) = await _buildService.RunAsync(command);
+            _output.AppendText(output.Replace("\n", "\r\n"));
+            var errors = BuildOutputParser.Parse(output, project);
+            foreach (var error in errors)
+            {
+                var item = new ListViewItem(
+                    error.File is null
+                        ? ""
+                        : Path.GetFileName(error.File));
+                item.SubItems.Add(error.Line?.ToString() ?? "");
+                item.SubItems.Add(error.Column?.ToString() ?? "");
+                item.SubItems.Add(error.Message);
+                item.Tag = error;
+                _errors.Items.Add(item);
+            }
+            if (exitCode != 0)
+            {
+                if (errors.Count > 0) _outputTabs.SelectedIndex = 1;
+                SetStatus($"Build failed (exit {exitCode})" +
+                          (errors.Count > 0
+                              ? $" — {errors.Count} error(s), " +
+                                "double-click to jump."
+                              : ". See Output."));
+                return false;
+            }
+
+            var finalExe = FinalizeExe(project, command, outDir);
+            if (finalExe is not null && File.Exists(finalExe))
+            {
+                var size = new FileInfo(finalExe).Length;
+                _output.AppendText(
+                    $"Output: {finalExe} ({size:N0} bytes)\r\n");
+                SetStatus($"Built {finalExe} ({size:N0} bytes)");
+            }
+            else
+            {
+                SetStatus("Build succeeded.");
+            }
+            _output.SelectionStart = _output.TextLength;
+            _output.ScrollToCaret();
+
+            if (runAfter && finalExe is not null && File.Exists(finalExe))
+            {
+                Process.Start(new ProcessStartInfo(finalExe)
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = outDir,
+                });
+                SetStatus($"Running {Path.GetFileName(finalExe)}");
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _output.AppendText(ex.Message + "\r\n");
+            SetStatus("Build error: " + ex.Message);
+            return false;
+        }
+        finally
+        {
+            _building = false;
+            SetBuildButtonsEnabled(true);
+            RefreshAll();
+        }
+    }
+
+    private string? FinalizeExe(ProjectSession project,
+        CompileCommand command, string outDir)
+    {
+        var produced = command.ExpectedExePath;
+        var final = project.ExpectedExePath(outDir);
+        if (produced is not null &&
+            !produced.Equals(final, StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(produced))
+        {
+            Directory.CreateDirectory(outDir);
+            File.Copy(produced, final, overwrite: true);
+            _output.AppendText(
+                $"ExeName: copied {Path.GetFileName(produced)} → " +
+                $"{Path.GetFileName(final)}\r\n");
+        }
+        return File.Exists(final) ? final : produced;
+    }
+
+    private void SetBuildButtonsEnabled(bool enabled)
+    {
+        if (_buildButton is not null) _buildButton.Enabled = enabled;
+        if (_runButton is not null) _runButton.Enabled = enabled;
+    }
+
+    private void ShowOutputPanel(bool show)
+    {
+        _outputPanel.Visible = show;
+        _outputSplitter.Visible = show;
+        if (_outputMenuItem is not null &&
+            _outputMenuItem.Checked != show)
+            _outputMenuItem.Checked = show;
+    }
+
+    /// <summary>
+    /// Error List double-click. Line semantics (from vb7c): module-
+    /// prefixed parse errors carry code-section lines, so they jump
+    /// straight into the editor; bare "line L" errors are .frm
+    /// designer-section lines (no document to jump into — the form
+    /// design is the place to look); generated-.cs errors point at
+    /// compiler output, shown in the Output tab.
+    /// </summary>
+    private void JumpToSelectedError()
+    {
+        if (_errors.SelectedItems.Count == 0 || _project is null) return;
+        if (_errors.SelectedItems[0].Tag is not BuildError error) return;
+        if (error.File is null)
+        {
+            SetStatus(error.Line is { } line
+                ? $"Designer-section error at .frm line {line}: " +
+                  error.Message
+                : error.Message);
+            _outputTabs.SelectedIndex = 0;
+            return;
+        }
+        if (error.File.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+        {
+            SetStatus("Generated C# error — see Output: " + error.Raw);
+            _outputTabs.SelectedIndex = 0;
+            return;
+        }
+        var doc = _project.FindDocument(
+                      Path.GetFileNameWithoutExtension(error.File))
+                  ?? _project.FindDocument(error.File);
+        if (doc is null)
+        {
+            SetStatus($"Cannot find document for {error.File}");
+            return;
+        }
+        var view = OpenDocument(doc, design: false);
+        // vb7c columns come from ANTLR (0-based); the editor's
+        // JumpToCodeLine column is 1-based.
+        view.JumpToCodeLine(error.Line ?? 1, (error.Column ?? 0) + 1);
+    }
+
+    // ---- find / replace / go to line ---------------------------------------------------
+
+    private void ShowFind(bool replace)
+    {
+        if (_activeView is null)
+        {
+            SetStatus("Open a document first.");
+            return;
+        }
+        _findDialog ??= new FindReplaceDialog(
+            () => _activeView, SetStatus);
+        _findDialog.ShowFor(replace, this);
+    }
+
+    private void GoToLine()
+    {
+        if (_activeView is not { } view)
+        {
+            SetStatus("Open a document first.");
+            return;
+        }
+        view.ShowCode();
+        UpdateRightPanel();
+        var line = GoToLineDialog.Show(
+            this, view.Editor.CaretLine, view.Editor.LineCount);
+        if (line is { } target)
+        {
+            view.Editor.JumpToLine(target);
+            view.Editor.Focus();
+        }
+    }
+
+    // ---- edit dispatch ---------------------------------------------------------------------
+
+    private void EditUndo()
+    {
+        if (_activeView is { IsDesignActive: true } design)
+            design.Document.Designer?.Undo();
+        else if (_activeView is { } code && code.Editor.Inner.CanUndo)
+            code.Editor.Inner.Undo();
+    }
+
+    private void EditRedo()
+    {
+        if (_activeView is { IsDesignActive: true } design)
+            design.Document.Designer?.Redo();
+        else if (_activeView is { } code && code.Editor.Inner.CanRedo)
+            code.Editor.Inner.Redo();
+    }
+
+    // ---- refresh / status ---------------------------------------------------------------------
+
+    private void RefreshAll()
+    {
+        // Close views whose document left the project (Remove).
+        if (_project is not null)
+        {
+            foreach (var view in _views.Values
+                         .Where(v => !_project.Documents.Contains(
+                             v.Document))
+                         .ToList())
+                CloseView(view);
+        }
+        foreach (var view in _views.Values) view.RefreshTitle();
+        RefreshExplorer();
+        Text = _project is null
+            ? "VB7 IDE"
+            : $"VB7 IDE — {_project.Project.Name}" +
+              $"{(_project.IsDirty || _views.Values.Any(
+                  v => v.HasUnflushedCode) ? " *" : "")}" +
+              $"  ({_project.ProjectPath})";
+        UpdateCaretStatus();
+    }
+
+    private void UpdateCaretStatus()
+    {
+        if (_activeView is null)
+        {
+            _caretStatus.Text = "";
+            return;
+        }
+        if (_activeView.IsDesignActive &&
+            _activeView.Document.Designer is { } designer)
+        {
+            var primary = designer.PrimarySelection;
+            _caretStatus.Text = primary is null ? "" :
+                $"{primary.Name} ({primary.ShortType})" +
+                (designer.Selection.Count > 1
+                    ? $"  ·  {designer.Selection.Count} selected"
+                    : "");
+        }
+        else
+        {
+            _caretStatus.Text =
+                $"Ln {_activeView.Editor.CaretLine}, " +
+                $"Col {_activeView.Editor.CaretColumn}";
+        }
+    }
+
+    private void SetStatus(string text) => _status.Text = text;
+
+    private void ShowError(string message) =>
+        MessageBox.Show(this, message, "VB7 IDE",
+            MessageBoxButtons.OK, MessageBoxIcon.Error);
+
+    // ---- keyboard --------------------------------------------------------------------------------
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        switch (keyData)
+        {
+            case Keys.F5:
+                _ = BuildAsync(null, runAfter: true);
+                return true;
+            case Keys.Control | Keys.Shift | Keys.B:
+                _ = BuildAsync(null, runAfter: false);
+                return true;
+            case Keys.Control | Keys.S: SaveCurrent(); return true;
+            case Keys.Control | Keys.Shift | Keys.S:
+                SaveAll(); return true;
+            case Keys.Control | Keys.O: OpenProject(); return true;
+            case Keys.Control | Keys.F:
+                ShowFind(replace: false); return true;
+            case Keys.Control | Keys.H:
+                ShowFind(replace: true); return true;
+            case Keys.Control | Keys.G: GoToLine(); return true;
+            case Keys.F7: ShowCodeView(); return true;
+            case Keys.Shift | Keys.F7: ShowDesignView(); return true;
+            case Keys.Control | Keys.W:
+                if (_activeView is { } view) CloseView(view);
+                return true;
+        }
+
+        // Designer shortcuts only while a Design tab is active and
+        // the user is not typing in a text/combo/inspector cell.
+        var editingText = ActiveControl is TextBoxBase or ComboBox ||
+                          _inspector.IsEditing;
+        if (!editingText && FocusInDesignSurface() &&
+            ActiveDesigner is { } designer)
+        {
+            switch (keyData)
+            {
+                case Keys.Delete:
+                    designer.DeleteSelection(); return true;
+                case Keys.Control | Keys.D:
+                    designer.DuplicateSelection(); return true;
+                case Keys.Control | Keys.A:
+                    designer.SelectAll(); return true;
+                case Keys.Control | Keys.Z:
+                    designer.Undo(); return true;
+                case Keys.Control | Keys.Y:
+                    designer.Redo(); return true;
+                case Keys.Left: Nudge(designer, -1, 0); return true;
+                case Keys.Right: Nudge(designer, 1, 0); return true;
+                case Keys.Up: Nudge(designer, 0, -1); return true;
+                case Keys.Down: Nudge(designer, 0, 1); return true;
+            }
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    /// <summary>True when keyboard focus is on the design canvas
+    /// (or the document tabs / form itself), so designer shortcuts
+    /// do not steal arrows/Delete from the explorer, palette or
+    /// inspector grids.</summary>
+    private bool FocusInDesignSurface()
+    {
+        for (var control = ActiveControl; control is not null;
+             control = control.Parent)
+        {
+            if (control is DesignCanvas or TabControl) return true;
+            if (control == this) return true;
+        }
+        return ActiveControl is null;
+    }
+
+    private static void Nudge(DesignerSession designer, int dx, int dy)
+    {
+        var step = designer.SnapEnabled ? designer.GridTwips : 15;
+        designer.MoveSelection(dx * step, dy * step);
+    }
+}

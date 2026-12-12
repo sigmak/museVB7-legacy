@@ -31,7 +31,7 @@ public static class VbParser
         var errors = new List<string>();
         lexer.RemoveErrorListeners();
         parser.RemoveErrorListeners();
-        var listener = new ErrorCollector(errors);
+        var listener = new ErrorCollector(errors, moduleName);
         lexer.AddErrorListener(listener);
         parser.AddErrorListener(listener);
         var tree = parser.startRule();
@@ -40,16 +40,19 @@ public static class VbParser
         return new Builder(moduleName, kindHint, designer).Build(tree);
     }
 
-    private sealed class ErrorCollector(List<string> errors)
+    // Errors are module-prefixed ("{module}: line {l}:{c} {msg}") so
+    // the IDE error list can resolve each one to its source file
+    // (VB7.Ide.BuildOutputParser parses exactly this shape).
+    private sealed class ErrorCollector(List<string> errors, string moduleName)
         : BaseErrorListener, IAntlrErrorListener<int>
     {
         void IAntlrErrorListener<int>.SyntaxError(TextWriter output, IRecognizer recognizer, int offendingSymbol,
             int line, int charPositionInLine, string msg, RecognitionException e)
-            => errors.Add($"line {line}:{charPositionInLine} {msg}");
+            => errors.Add($"{moduleName}: line {line}:{charPositionInLine} {msg}");
 
         public override void SyntaxError(TextWriter output, IRecognizer recognizer, IToken offendingSymbol,
             int line, int charPositionInLine, string msg, RecognitionException e)
-            => errors.Add($"line {line}:{charPositionInLine} {msg}");
+            => errors.Add($"{moduleName}: line {line}:{charPositionInLine} {msg}");
     }
 
     // ---- tree helpers --------------------------------------------------

@@ -1,0 +1,18 @@
+<Project>
+  <!-- VB7 v0.2.0: the compiler-based tool (the interpreter fork was
+       v0.1). AssemblyVersion stays 1.0.0.0 so app-local binding and
+       vb7c's generated deps.json never see a version change. -->
+  <PropertyGroup>
+    <Version>0.2.0</Version>
+    <FileVersion>0.2.0.0</FileVersion>
+    <InformationalVersion>0.2.0</InformationalVersion>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+  </PropertyGroup>
+  <!-- Release publish folders carry no PDBs (roadmap phase 5 trim:
+       ~386KB of PDBs in the IDE publish folder). Debug builds keep
+       symbols for development. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+</Project>

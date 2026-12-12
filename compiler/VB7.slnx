@@ -5,12 +5,16 @@
     <Project Path="src/VB7.WinForms/VB7.WinForms.csproj" />
     <Project Path="src/vb7c/vb7c.csproj" />
     <Project Path="src/VB7.Designer.Core/VB7.Designer.Core.csproj" />
+    <Project Path="src/VB7.Designer.UI/VB7.Designer.UI.csproj" />
     <Project Path="src/VB7.Designer/VB7.Designer.csproj" />
+    <Project Path="src/VB7.IDE.Core/VB7.IDE.Core.csproj" />
+    <Project Path="src/VB7.IDE/VB7.IDE.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/VB7.Conformance/VB7.Conformance.csproj" />
     <Project Path="tests/VB7.Samples/VB7.Samples.csproj" />
     <Project Path="tests/VB7.WinFormsCheck/VB7.WinFormsCheck.csproj" />
     <Project Path="tests/VB7.DesignerCheck/VB7.DesignerCheck.csproj" />
+    <Project Path="tests/VB7.IdeCheck/VB7.IdeCheck.csproj" />
   </Folder>
 </Solution>

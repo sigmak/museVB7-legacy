@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>VB7.IdeCheck</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\VB7.IDE.Core\VB7.IDE.Core.csproj" />
+  </ItemGroup>
+  <!-- Build VB7.WinForms (net10.0-windows) alongside without
+       referencing it: the Standard EXE template is compiled in
+       WinForms mode to prove IDE-created projects build. -->
+  <Target Name="BuildVb7WinForms" BeforeTargets="Build">
+    <MSBuild Projects="..\..\src\VB7.WinForms\VB7.WinForms.csproj" Targets="Build"
+             Properties="Configuration=$(Configuration)" />
+  </Target>
+  <Target Name="CopyVb7WinForms" AfterTargets="Build">
+    <Copy SourceFiles="..\..\src\VB7.WinForms\bin\$(Configuration)\net10.0-windows\VB7.WinForms.dll"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

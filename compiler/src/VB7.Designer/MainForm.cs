@@ -4,33 +4,32 @@ using VB7.Compiler;
 namespace VB7.Designer;
 
 // ---------------------------------------------------------------------
-// Designer main window (phase 3B shell): Delphi-style grouped
-// component palette (left), design canvas (center), Object Inspector
-// with searchable Properties + Events tabs (right), flat toolbar with
-// open/save/compile/run/zoom, output pane for vb7c. All state lives
-// in DesignerSession; this form is view + gestures only.
+// Designer main window (phase 3B shell; phase 4 extraction): the
+// palette, canvas and Object Inspector now live in VB7.Designer.UI
+// (shared with the integrated IDE); this form is layout, menus,
+// toolbar, file ops and the vb7c output pane. All state lives in
+// DesignerSession.
 // ---------------------------------------------------------------------
 
 internal sealed class MainForm : Form
 {
     private DesignerSession _session;
     private readonly DesignCanvas _canvas;
-    private readonly ComboBox _objectSelector = new();
-    private readonly TextBox _propertySearch = new();
-    private readonly DataGridView _propertyGrid = new();
-    private readonly DataGridView _eventGrid = new();
+    private readonly ComponentPalette _palette = new();
+    private readonly ObjectInspector _inspector = new();
     private readonly TextBox _output = new();
     private readonly Panel _outputPanel = new();
     private readonly ToolStripStatusLabel _status = new();
     private readonly ToolStripStatusLabel _selectionStatus = new();
-    private string _objectListKey = "";
-    private bool _refreshingInspector;
 
     public MainForm(DesignerSession session)
     {
         _session = session;
         _canvas = new DesignCanvas(session);
         _canvas.HandlerRequested += OnHandlerRequested;
+        _palette.AddRequested += item => _session.AddControl(item);
+        _inspector.HandlerRequested += OnHandlerRequested;
+        _inspector.SetSession(session);
 
         Text = "VB7 Designer";
         Font = Theme.Ui;
@@ -66,14 +65,14 @@ internal sealed class MainForm : Form
         statusStrip.Items.Add(_status);
         statusStrip.Items.Add(_selectionStatus);
 
-        var palette = BuildPalette();
+        var palette = _palette;
         palette.Dock = DockStyle.Left;
         var paletteSplitter = new Splitter
         {
             Dock = DockStyle.Left, Width = 4, BackColor = Theme.Border,
         };
 
-        var inspector = BuildInspector();
+        var inspector = _inspector;
         inspector.Dock = DockStyle.Right;
         var inspectorSplitter = new Splitter
         {
@@ -270,196 +269,6 @@ internal sealed class MainForm : Form
         return menu;
     }
 
-    // ---- palette -------------------------------------------------------------
-
-    private Control BuildPalette()
-    {
-        var panel = new Panel
-        {
-            Width = 188,
-            BackColor = Theme.Surface,
-            AutoScroll = true,
-            Padding = new Padding(8),
-        };
-        var y = 8;
-        foreach (var group in ControlCatalog.Palette
-                     .GroupBy(p => p.Group))
-        {
-            var header = new Label
-            {
-                Text = group.Key.ToUpperInvariant(),
-                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
-                ForeColor = Theme.Muted,
-                Location = new Point(10, y),
-                AutoSize = true,
-            };
-            panel.Controls.Add(header);
-            y += 22;
-            foreach (var item in group)
-            {
-                var button = new Button
-                {
-                    Text = "  " + item.DisplayName,
-                    TextAlign = ContentAlignment.MiddleLeft,
-                    FlatStyle = FlatStyle.Flat,
-                    Font = Theme.Ui,
-                    ForeColor = Theme.Text,
-                    BackColor = Theme.Surface,
-                    Location = new Point(8, y),
-                    Size = new Size(164, 28),
-                    Tag = item,
-                    Cursor = Cursors.Hand,
-                };
-                button.FlatAppearance.BorderSize = 0;
-                button.FlatAppearance.MouseOverBackColor = Theme.AccentSoft;
-                var dragStart = Point.Empty;
-                var dragged = false;
-                button.MouseDown += (_, e) =>
-                {
-                    dragStart = e.Location;
-                    dragged = false;
-                };
-                button.MouseMove += (_, e) =>
-                {
-                    if (e.Button != MouseButtons.Left || dragged) return;
-                    if (Math.Abs(e.X - dragStart.X) +
-                        Math.Abs(e.Y - dragStart.Y) < 6) return;
-                    dragged = true;
-                    button.DoDragDrop(item, DragDropEffects.Copy);
-                };
-                button.Click += (_, _) =>
-                {
-                    if (dragged) { dragged = false; return; }
-                    _session.AddControl(item);
-                };
-                panel.Controls.Add(button);
-                y += 30;
-            }
-            y += 10;
-        }
-        var hint = new Label
-        {
-            Text = "Click to add, or drag\nonto the form.",
-            Font = Theme.UiSmall,
-            ForeColor = Theme.Muted,
-            Location = new Point(10, y),
-            AutoSize = true,
-        };
-        panel.Controls.Add(hint);
-        return panel;
-    }
-
-    // ---- Object Inspector ------------------------------------------------------
-
-    private Control BuildInspector()
-    {
-        var panel = new Panel
-        {
-            Width = 300,
-            BackColor = Theme.Surface,
-            Padding = new Padding(8),
-        };
-        var title = new Label
-        {
-            Text = "Object Inspector",
-            Font = Theme.UiBold,
-            ForeColor = Theme.Text,
-            Dock = DockStyle.Top,
-            Height = 22,
-        };
-        _objectSelector.DropDownStyle = ComboBoxStyle.DropDownList;
-        _objectSelector.Font = Theme.Ui;
-        _objectSelector.Dock = DockStyle.Top;
-        _objectSelector.SelectedIndexChanged += (_, _) =>
-        {
-            if (_refreshingInspector) return;
-            if (_objectSelector.SelectedItem is ControlChoice choice)
-                _session.Select(choice.Control);
-        };
-        _propertySearch.PlaceholderText = "Search properties…";
-        _propertySearch.Font = Theme.Ui;
-        _propertySearch.Dock = DockStyle.Top;
-        _propertySearch.TextChanged += (_, _) => RefreshPropertyGrid();
-
-        var tabs = new TabControl
-        {
-            Dock = DockStyle.Fill,
-            Font = Theme.Ui,
-        };
-        var propertiesTab = new TabPage("Properties");
-        var eventsTab = new TabPage("Events");
-        StyleGrid(_propertyGrid);
-        StyleGrid(_eventGrid);
-        _propertyGrid.Columns.Add(new DataGridViewTextBoxColumn
-        {
-            Name = "Name", HeaderText = "Property", Width = 118,
-            ReadOnly = true,
-        });
-        _propertyGrid.Columns.Add(new DataGridViewTextBoxColumn
-        {
-            Name = "Value", HeaderText = "Value",
-            AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
-        });
-        _propertyGrid.CellEndEdit += OnPropertyEdited;
-        _propertyGrid.CellDoubleClick += OnPropertyDoubleClick;
-        propertiesTab.Controls.Add(_propertyGrid);
-
-        _eventGrid.Columns.Add(new DataGridViewTextBoxColumn
-        {
-            Name = "Event", HeaderText = "Event", Width = 104,
-            ReadOnly = true,
-        });
-        _eventGrid.Columns.Add(new DataGridViewTextBoxColumn
-        {
-            Name = "Handler", HeaderText = "Handler",
-            AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
-            ReadOnly = true,
-        });
-        _eventGrid.Columns.Add(new DataGridViewTextBoxColumn
-        {
-            Name = "Exists", HeaderText = "", Width = 28, ReadOnly = true,
-        });
-        _eventGrid.CellDoubleClick += (_, e) =>
-        {
-            if (e.RowIndex < 0) return;
-            if (_eventGrid.Rows[e.RowIndex].Tag is EventRow row &&
-                _session.PrimarySelection is { } control)
-                OnHandlerRequested(control, row.Descriptor.Name);
-        };
-        eventsTab.Controls.Add(_eventGrid);
-        tabs.TabPages.Add(propertiesTab);
-        tabs.TabPages.Add(eventsTab);
-
-        panel.Controls.Add(tabs);
-        panel.Controls.Add(_propertySearch);
-        panel.Controls.Add(_objectSelector);
-        panel.Controls.Add(title);
-        return panel;
-    }
-
-    private static void StyleGrid(DataGridView grid)
-    {
-        grid.Dock = DockStyle.Fill;
-        grid.Font = Theme.Ui;
-        grid.BackgroundColor = Theme.Surface;
-        grid.BorderStyle = BorderStyle.None;
-        grid.RowHeadersVisible = false;
-        grid.AllowUserToAddRows = false;
-        grid.AllowUserToDeleteRows = false;
-        grid.AllowUserToResizeRows = false;
-        grid.SelectionMode = DataGridViewSelectionMode.CellSelect;
-        grid.ColumnHeadersDefaultCellStyle.BackColor = Theme.Background;
-        grid.ColumnHeadersDefaultCellStyle.Font = Theme.UiBold;
-        grid.EnableHeadersVisualStyles = false;
-        grid.RowTemplate.Height = 22;
-    }
-
-    private sealed record ControlChoice(FrmControl Control)
-    {
-        public override string ToString() =>
-            $"{Control.Name}  ({Control.ShortType})";
-    }
-
     private void RefreshAll()
     {
         var file = _session.FilePath is null
@@ -473,10 +282,8 @@ internal sealed class MainForm : Form
             BoundsText(primary) +
             (_session.Selection.Count > 1
                 ? $"  ·  {_session.Selection.Count} selected" : "");
-        RefreshObjectSelector();
-        if (!_propertyGrid.IsCurrentCellInEditMode)
-            RefreshPropertyGrid();
-        RefreshEventGrid();
+        // Palette/inspector/canvas refresh themselves from the
+        // session (VB7.Designer.UI controls subscribe to Changed).
     }
 
     private string BoundsText(FrmControl control)
@@ -485,148 +292,6 @@ internal sealed class MainForm : Form
         return control.IsForm
             ? $"{b.Width}×{b.Height} twips"
             : $"L{b.Left} T{b.Top} {b.Width}×{b.Height} twips";
-    }
-
-    private void RefreshObjectSelector()
-    {
-        var controls = new[] { _session.Document.Root }
-            .Concat(_session.Document.AllControls()).ToList();
-        var key = string.Join("|", controls.Select(c => c.Name));
-        _refreshingInspector = true;
-        try
-        {
-            if (key != _objectListKey)
-            {
-                _objectListKey = key;
-                _objectSelector.Items.Clear();
-                foreach (var control in controls)
-                    _objectSelector.Items.Add(new ControlChoice(control));
-            }
-            var primary = _session.PrimarySelection;
-            for (var i = 0; i < _objectSelector.Items.Count; i++)
-                if (_objectSelector.Items[i] is ControlChoice choice &&
-                    choice.Control == primary)
-                    _objectSelector.SelectedIndex = i;
-        }
-        finally
-        {
-            _refreshingInspector = false;
-        }
-    }
-
-    private void RefreshPropertyGrid()
-    {
-        var control = _session.PrimarySelection;
-        _propertyGrid.Rows.Clear();
-        if (control is null) return;
-        var filter = _propertySearch.Text.Trim();
-        bool Matches(string name) => filter.Length == 0 ||
-            name.Contains(filter, StringComparison.OrdinalIgnoreCase);
-
-        if (Matches("Name"))
-        {
-            var row = _propertyGrid.Rows[_propertyGrid.Rows.Add(
-                "Name", control.Name)];
-            row.Tag = "Name";
-            row.Cells[0].Style.Font = Theme.UiBold;
-        }
-        foreach (var property in _session.GetPropertyRows(control))
-        {
-            if (!Matches(property.Descriptor.Name)) continue;
-            var index = _propertyGrid.Rows.Add();
-            var row = _propertyGrid.Rows[index];
-            row.Tag = property.Descriptor.Name;
-            row.Cells[0].Value = property.Descriptor.Name;
-            if (!property.IsSet)
-                row.Cells[0].Style.ForeColor = Theme.Muted;
-            row.Cells[1] = ValueCell(property);
-        }
-    }
-
-    private static DataGridViewCell ValueCell(PropertyRow property)
-    {
-        var descriptor = property.Descriptor;
-        if (descriptor.Kind is PropertyKind.Boolean or PropertyKind.Enum)
-        {
-            var cell = new DataGridViewComboBoxCell
-            {
-                FlatStyle = FlatStyle.Flat,
-            };
-            cell.Items.Add("");
-            if (descriptor.Kind == PropertyKind.Boolean)
-            {
-                cell.Items.Add("True");
-                cell.Items.Add("False");
-            }
-            else if (descriptor.Choices is not null)
-            {
-                for (var i = 0; i < descriptor.Choices.Length; i++)
-                    cell.Items.Add(descriptor.ChoiceText(i));
-            }
-            if (!cell.Items.Contains(property.Text))
-                cell.Items.Add(property.Text);
-            cell.Value = property.Text;
-            return cell;
-        }
-        return new DataGridViewTextBoxCell { Value = property.Text };
-    }
-
-    private void OnPropertyEdited(object? sender, DataGridViewCellEventArgs e)
-    {
-        if (e.RowIndex < 0 || e.ColumnIndex != 1) return;
-        var control = _session.PrimarySelection;
-        if (control is null) return;
-        var row = _propertyGrid.Rows[e.RowIndex];
-        if (row.Tag is not string name) return;
-        var text = row.Cells[1].Value?.ToString() ?? "";
-        try
-        {
-            _session.SetPropertyFromText(control, name, text);
-        }
-        catch (Exception ex) when (ex is FormatException or ArgumentException)
-        {
-            MessageBox.Show(this, ex.Message, "VB7 Designer",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            RefreshPropertyGrid();
-        }
-    }
-
-    private void OnPropertyDoubleClick(object? sender,
-        DataGridViewCellEventArgs e)
-    {
-        if (e.RowIndex < 0) return;
-        var control = _session.PrimarySelection;
-        if (control is null) return;
-        var row = _propertyGrid.Rows[e.RowIndex];
-        if (row.Tag is not string name) return;
-        var descriptor = ControlCatalog.FindProperty(control.ShortType, name);
-        if (descriptor?.Kind != PropertyKind.Color) return;
-        using var dialog = new ColorDialog { FullOpen = true };
-        if (control.GetInt(name) is { } ole)
-            dialog.Color = VB7.WinForms.VbConvert.FromOle(ole);
-        if (dialog.ShowDialog(this) == DialogResult.OK)
-        {
-            var color = dialog.Color;
-            _session.SetPropertyFromText(control, name,
-                $"#{color.R:X2}{color.G:X2}{color.B:X2}");
-        }
-    }
-
-    private void RefreshEventGrid()
-    {
-        var control = _session.PrimarySelection;
-        _eventGrid.Rows.Clear();
-        if (control is null) return;
-        foreach (var row in _session.GetEventRows(control))
-        {
-            var index = _eventGrid.Rows.Add(
-                row.Descriptor.Name + (row.Descriptor.IsDefault ? " ★" : ""),
-                row.HandlerName,
-                row.Exists ? "●" : "");
-            _eventGrid.Rows[index].Tag = row;
-            if (row.Exists)
-                _eventGrid.Rows[index].Cells[2].Style.ForeColor = Theme.Accent;
-        }
     }
 
     // ---- handler stubs / code viewer -------------------------------------------
@@ -716,8 +381,8 @@ internal sealed class MainForm : Form
         _session.Changed -= RefreshAll;
         _session = session;
         _session.Changed += RefreshAll;
-        _objectListKey = "";
         _canvas.SetSession(session);
+        _inspector.SetSession(session);
         RefreshAll();
     }
 
@@ -833,7 +498,7 @@ internal sealed class MainForm : Form
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         var editingText = ActiveControl is TextBoxBase or ComboBox ||
-            _propertyGrid.IsCurrentCellInEditMode;
+            _inspector.IsEditing;
         switch (keyData)
         {
             case Keys.Control | Keys.N: NewForm(); return true;

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Shared WinForms designer UI (roadmap phase 4): Theme,
+         DesignCanvas, ComponentPalette and ObjectInspector, used by
+         both the standalone VB7.Designer and the integrated VB7.IDE.
+         Windows-only; EnableWindowsTargeting lets it compile on the
+         Linux VM (running it needs Windows + .NET 10 Desktop). -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>VB7.Designer.UI</AssemblyName>
+    <RootNamespace>VB7.Designer</RootNamespace>
+    <NoWarn>$(NoWarn);WFO1000</NoWarn>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\VB7.Designer.Core\VB7.Designer.Core.csproj" />
+    <ProjectReference Include="..\VB7.WinForms\VB7.WinForms.csproj" />
+  </ItemGroup>
+</Project>

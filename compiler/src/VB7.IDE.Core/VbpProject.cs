@@ -1,0 +1,300 @@
+using VB7.Compiler;
+
+namespace VB7.Ide;
+
+// ---------------------------------------------------------------------
+// .vbp project file model (roadmap phase 4, headless IDE core).
+//
+// A .vbp is a flat key=value file. VB6 writes many keys we do not
+// model (Reference=, Object=, IconForm=, MajorVer=, ...), so parsing
+// keeps every line: known keys (Name/Startup/ExeName32 and the
+// Form/Module/Class item lines) are updated in place on Serialize,
+// unknown lines round-trip verbatim, in their original position and
+// with the original line endings. An unmodified sample .vbp therefore
+// serializes byte-for-byte identically.
+// ---------------------------------------------------------------------
+
+public enum ProjectItemKind
+{
+    Form,
+    Module,
+    Class,
+}
+
+/// <summary>One Form=/Module=/Class= entry of a .vbp.</summary>
+public sealed class ProjectItem
+{
+    public ProjectItem(ProjectItemKind kind, string name, string relativePath)
+    {
+        Kind = kind;
+        Name = name;
+        RelativePath = relativePath;
+    }
+
+    public ProjectItemKind Kind { get; set; }
+
+    /// <summary>Module/class name from the .vbp; for forms the file
+    /// stem until the session opens the .frm and learns the real
+    /// form (root control) name.</summary>
+    public string Name { get; set; }
+
+    /// <summary>Path as written in the .vbp, relative to the project
+    /// directory (may contain subdirectories, either slash style).</summary>
+    public string RelativePath { get; set; }
+
+    /// <summary>The .vbp line for this item, VB6 style:
+    /// Form=Form1.frm / Module=Nav; Nav.bas / Class=X; X.cls.</summary>
+    internal string ToLine() => Kind switch
+    {
+        ProjectItemKind.Form => "Form=" + RelativePath,
+        ProjectItemKind.Module => $"Module={Name}; {RelativePath}",
+        _ => $"Class={Name}; {RelativePath}",
+    };
+}
+
+public sealed class VbpProject
+{
+    // One physical line of the file. Exactly one of Raw / Key / Item
+    // describes it; Original is the verbatim line, emitted unchanged
+    // while the modeled value still matches what was parsed.
+    private sealed class Line
+    {
+        public string Original = "";
+        public string? Raw;          // unknown line, verbatim
+        public string? Key;          // "Name" / "Startup" / "ExeName32"
+        public string? OriginalValue;
+        public bool Quoted;
+        public ProjectItem? Item;    // Form=/Module=/Class= line
+        public string? ItemOriginalName;
+        public string? ItemOriginalPath;
+    }
+
+    private readonly List<Line> _lines = new();
+    private string _newline = "\n";
+    private bool _trailingNewline = true;
+
+    public VbpProject()
+    {
+    }
+
+    /// <summary>Project name (Name=). vb7c names the exe/dll after it.</summary>
+    public string Name { get; set; } = "Project1";
+
+    /// <summary>Startup= value: a form name, or "Sub Main", or null
+    /// when the key is absent (vb7c then uses the first form).</summary>
+    public string? Startup { get; set; }
+
+    /// <summary>ExeName32= value (the Make output file name), or null
+    /// when absent. Note vb7c itself always emits Name.exe; honoring a
+    /// differing ExeName is the IDE Make step's rename/copy job.</summary>
+    public string? ExeName { get; set; }
+
+    /// <summary>Deployment form for Make (roadmap phase 5), stored
+    /// as the VB7 extension key VB7Deploy=&lt;mode&gt;. The default
+    /// (FrameworkDependent) writes no key, so a default project's
+    /// .vbp stays plain VB6. An unrecognized VB7Deploy value is
+    /// preserved as an unknown line and the mode stays default.</summary>
+    public DeploymentMode Deployment { get; set; } =
+        DeploymentMode.FrameworkDependent;
+
+    public List<ProjectItem> Items { get; } = new();
+
+    public static VbpProject Parse(string text)
+    {
+        var project = new VbpProject();
+        project._newline = text.Contains("\r\n") ? "\r\n" : "\n";
+        project._trailingNewline = text.EndsWith('\n');
+        var rawLines = text.Replace("\r\n", "\n").Split('\n');
+        var count = rawLines.Length;
+        if (project._trailingNewline && count > 0 && rawLines[^1] == "")
+            count--; // the split artifact after the final newline
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < count; i++)
+        {
+            var raw = rawLines[i];
+            var line = new Line { Original = raw };
+            var eq = raw.IndexOf('=');
+            var key = eq > 0 ? raw[..eq].Trim() : "";
+            var value = eq > 0 ? raw[(eq + 1)..].Trim() : "";
+            var unquoted = value.Trim('"');
+            switch (key.ToLowerInvariant())
+            {
+                case "vb7deploy" when !seenKeys.Contains(key) &&
+                    DeploymentModes.TryParse(unquoted, out var deployMode):
+                    seenKeys.Add(key);
+                    line.Key = "VB7Deploy";
+                    line.OriginalValue = unquoted;
+                    line.Quoted = value.StartsWith('"');
+                    project.Deployment = deployMode;
+                    break;
+                case "name" or "startup" or "exename32"
+                    when seenKeys.Add(key):
+                    line.Key = key.Equals("exename32",
+                        StringComparison.OrdinalIgnoreCase)
+                        ? "ExeName32"
+                        : char.ToUpperInvariant(key[0]) + key[1..].ToLowerInvariant();
+                    line.OriginalValue = unquoted;
+                    line.Quoted = value.StartsWith('"');
+                    switch (line.Key)
+                    {
+                        case "Name": project.Name = unquoted; break;
+                        case "Startup": project.Startup = unquoted; break;
+                        case "ExeName32": project.ExeName = unquoted; break;
+                    }
+                    break;
+                case "form" or "module" or "class":
+                {
+                    var kind = key.ToLowerInvariant() switch
+                    {
+                        "form" => ProjectItemKind.Form,
+                        "module" => ProjectItemKind.Module,
+                        _ => ProjectItemKind.Class,
+                    };
+                    string name, path;
+                    if (kind == ProjectItemKind.Form)
+                    {
+                        path = unquoted;
+                        name = FileStem(path);
+                    }
+                    else
+                    {
+                        var parts = unquoted.Split(';');
+                        name = parts[0].Trim();
+                        path = parts.Length > 1 ? parts[1].Trim() : name;
+                    }
+                    var item = new ProjectItem(kind, name, path);
+                    project.Items.Add(item);
+                    line.Item = item;
+                    line.ItemOriginalName = name;
+                    line.ItemOriginalPath = path;
+                    break;
+                }
+                default:
+                    line.Raw = raw;
+                    break;
+            }
+            project._lines.Add(line);
+        }
+        return project;
+    }
+
+    private static string FileStem(string path)
+    {
+        var file = path[(path.LastIndexOfAny(new[] { '/', '\\' }) + 1)..];
+        var dot = file.LastIndexOf('.');
+        return dot > 0 ? file[..dot] : file;
+    }
+
+    /// <summary>
+    /// Serialize back to .vbp text. Unknown lines are preserved
+    /// verbatim; known keys/items are updated in place (original line
+    /// reused while unchanged, so an unmodified project round-trips
+    /// byte-for-byte). Items added since parsing are inserted after
+    /// the last existing item line (or before Startup=, else at the
+    /// end); removed items' lines are dropped; a Startup/ExeName set
+    /// to null drops its line, and a newly set one is appended.
+    /// </summary>
+    public string Serialize()
+    {
+        var output = new List<string>();
+        var emittedItems = new HashSet<ProjectItem>();
+        var emittedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var newItems = Items.Where(i =>
+            !_lines.Any(l => l.Item == i)).ToList();
+        // Insertion point for new items: after the last item line.
+        var insertAfter = _lines.FindLastIndex(l => l.Item is not null);
+        if (insertAfter < 0)
+        {
+            var startupIndex = _lines.FindIndex(l => l.Key == "Startup");
+            insertAfter = startupIndex >= 0
+                ? startupIndex - 1
+                : _lines.Count - 1;
+        }
+
+        void EmitNewItems()
+        {
+            foreach (var item in newItems)
+            {
+                output.Add(item.ToLine());
+                emittedItems.Add(item);
+            }
+            newItems.Clear();
+        }
+
+        if (insertAfter < 0 && _lines.All(l => l.Key != "Name"))
+            output.Add("Name=" + FormatValue(Name, quoted: false));
+        if (insertAfter < 0) EmitNewItems();
+
+        for (var i = 0; i < _lines.Count; i++)
+        {
+            var line = _lines[i];
+            if (line.Raw is not null)
+            {
+                output.Add(line.Raw);
+            }
+            else if (line.Item is not null)
+            {
+                if (Items.Contains(line.Item))
+                {
+                    emittedItems.Add(line.Item);
+                    var unchanged =
+                        line.Item.Name == line.ItemOriginalName &&
+                        line.Item.RelativePath == line.ItemOriginalPath;
+                    // A form's Name is not stored in the .vbp (only
+                    // its file), so a session syncing the real form
+                    // name into Item.Name must not rewrite the line.
+                    if (line.Item.Kind == ProjectItemKind.Form)
+                        unchanged = line.Item.RelativePath ==
+                                    line.ItemOriginalPath;
+                    output.Add(unchanged ? line.Original : line.Item.ToLine());
+                }
+                // Removed item: its line disappears.
+            }
+            else if (line.Key is not null)
+            {
+                var current = line.Key switch
+                {
+                    "Name" => Name,
+                    "Startup" => Startup,
+                    "VB7Deploy" => Deployment ==
+                        DeploymentMode.FrameworkDependent
+                        ? null
+                        : Deployment.CliName(),
+                    _ => ExeName,
+                };
+                if (current is not null)
+                {
+                    emittedKeys.Add(line.Key);
+                    output.Add(current == line.OriginalValue
+                        ? line.Original
+                        : line.Key + "=" + FormatValue(current, line.Quoted));
+                }
+                // Cleared key: its line disappears.
+            }
+            if (i == insertAfter) EmitNewItems();
+        }
+        EmitNewItems(); // safety net; normally already emitted
+
+        // Known keys that were absent from the file but are set now.
+        if (!_lines.Any(l => l.Key == "Name") &&
+            !output.Any(l => l.StartsWith("Name=", StringComparison.Ordinal)))
+            output.Insert(0, "Name=" + FormatValue(Name, quoted: false));
+        if (Startup is not null && !emittedKeys.Contains("Startup") &&
+            !_lines.Any(l => l.Key == "Startup"))
+            output.Add("Startup=" + FormatValue(Startup, quoted: false));
+        if (ExeName is not null && !emittedKeys.Contains("ExeName32") &&
+            !_lines.Any(l => l.Key == "ExeName32"))
+            output.Add("ExeName32=" + FormatValue(ExeName, quoted: true));
+        if (Deployment != DeploymentMode.FrameworkDependent &&
+            !emittedKeys.Contains("VB7Deploy") &&
+            !_lines.Any(l => l.Key == "VB7Deploy"))
+            output.Add("VB7Deploy=" + Deployment.CliName());
+
+        var text = string.Join(_newline, output);
+        if (_trailingNewline && output.Count > 0) text += _newline;
+        return text;
+    }
+
+    private static string FormatValue(string value, bool quoted) =>
+        quoted || value.Contains(' ') ? $"\"{value}\"" : value;
+}

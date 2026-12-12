@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Headless IDE core: plain net10.0, NO WinForms dependency.
+         The WinForms IDE shell (VB7.IDE) is a thin layer over this;
+         tests run it on Linux (tests/VB7.IdeCheck). -->
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>VB7.IDE.Core</AssemblyName>
+    <RootNamespace>VB7.Ide</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\VB7.Designer.Core\VB7.Designer.Core.csproj" />
+  </ItemGroup>
+</Project>

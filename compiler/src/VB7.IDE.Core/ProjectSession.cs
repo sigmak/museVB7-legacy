@@ -1,0 +1,519 @@
+using System.Text.RegularExpressions;
+using VB7.Compiler;
+using VB7.Designer;
+
+namespace VB7.Ide;
+
+// ---------------------------------------------------------------------
+// Project session (roadmap phase 4): one open .vbp plus its documents.
+// Forms are edited through DesignerSession (designer tree + code
+// section); modules/classes are plain text. The session owns the
+// project-level operations the IDE shell drives: add/remove/rename
+// items, startup/project-name/exe-name settings, save, dirty state.
+//
+// File-system policy (kept consistent on disk at every step):
+//   Add*      creates the file immediately; the .vbp entry is only
+//             in memory (project dirty) until SaveProject/SaveAll.
+//             An unsaved add leaves a harmless orphan file.
+//   Rename    moves the file immediately, so it also saves the .vbp
+//             immediately — the on-disk .vbp never points at a
+//             missing file. The renamed document is saved too.
+//   Remove    drops the entry in memory (project dirty); with
+//             deleteFile the file goes too and the .vbp is saved
+//             immediately, for the same reason as Rename.
+// ---------------------------------------------------------------------
+
+/// <summary>One open project file (form/module/class).</summary>
+public sealed class ProjectDocument
+{
+    private string _text;       // module/class full text
+    private string _savedText;  // module/class text at last save
+
+    internal ProjectDocument(ProjectItem item, string fullPath,
+        DesignerSession? designer, string? text)
+    {
+        Item = item;
+        FullPath = fullPath;
+        Designer = designer;
+        _text = text ?? "";
+        _savedText = _text;
+        if (designer is not null)
+            designer.Changed += () => ChangedCallback?.Invoke();
+    }
+
+    public ProjectItem Item { get; }
+    public string FullPath { get; internal set; }
+
+    /// <summary>Convenience: the item's current name.</summary>
+    public string Name => Item.Name;
+
+    /// <summary>Non-null for forms: the designer session editing it.</summary>
+    public DesignerSession? Designer { get; }
+
+    public bool IsDirty =>
+        Designer is not null ? Designer.IsDirty : _text != _savedText;
+
+    /// <summary>Raised (via the session) after edits; wired by
+    /// ProjectSession so the shell can refresh dirty markers.</summary>
+    internal Action? ChangedCallback { get; set; }
+
+    /// <summary>The code the editor shows: a form's code section
+    /// (Attribute/Option/handlers), or a module/class's full text.</summary>
+    public string GetCodeText() =>
+        Designer is not null ? Designer.Document.Code : _text;
+
+    public void SetCodeText(string text)
+    {
+        if (Designer is not null)
+        {
+            Designer.ReplaceCode(text); // raises Designer.Changed
+            return;
+        }
+        if (text == _text) return;
+        _text = text;
+        ChangedCallback?.Invoke();
+    }
+
+    /// <summary>The complete file text as it would be saved
+    /// (designer section + code for forms).</summary>
+    public string GetFullText() =>
+        Designer is not null ? Designer.SaveToString() : _text;
+
+    public void Save()
+    {
+        if (Designer is not null)
+        {
+            Designer.Save(FullPath);
+            return;
+        }
+        File.WriteAllText(FullPath, _text);
+        _savedText = _text;
+        ChangedCallback?.Invoke();
+    }
+
+    /// <summary>Replace the module/class text and mark it saved
+    /// (rename writes the file itself).</summary>
+    internal void SetTextSaved(string text)
+    {
+        _text = text;
+        _savedText = text;
+    }
+}
+
+public sealed class ProjectSession
+{
+    private readonly List<ProjectDocument> _documents = new();
+    private string _savedProjectText;
+
+    private ProjectSession(string projectPath, VbpProject project)
+    {
+        ProjectPath = Path.GetFullPath(projectPath);
+        Project = project;
+        _savedProjectText = project.Serialize();
+    }
+
+    public string ProjectPath { get; }
+    public string ProjectDirectory =>
+        Path.GetDirectoryName(ProjectPath)!;
+    public VbpProject Project { get; }
+    public IReadOnlyList<ProjectDocument> Documents => _documents;
+
+    /// <summary>Project file or any document has unsaved changes.</summary>
+    public bool IsDirty =>
+        Project.Serialize() != _savedProjectText ||
+        _documents.Any(d => d.IsDirty);
+
+    /// <summary>Raised after any project/document mutation
+    /// (including designer edits inside a form).</summary>
+    public event Action? Changed;
+
+    // ---- opening / creating -------------------------------------------
+
+    public static ProjectSession Open(string vbpPath)
+    {
+        var fullPath = Path.GetFullPath(vbpPath);
+        var project = VbpProject.Parse(File.ReadAllText(fullPath));
+        var session = new ProjectSession(fullPath, project);
+        foreach (var item in project.Items)
+            session._documents.Add(session.LoadDocument(item));
+        // Syncing a form's real name into Item.Name (LoadDocument)
+        // must not dirty the project: the .vbp stores only the file.
+        session._savedProjectText = project.Serialize();
+        return session;
+    }
+
+    /// <summary>Create a Standard EXE project on disk (see
+    /// ProjectTemplate) and open it. Throws IOException when the
+    /// project file already exists — never overwrites.</summary>
+    public static ProjectSession CreateNew(string directory, string projectName)
+    {
+        ProjectTemplate.CreateStandardExe(directory, projectName);
+        return Open(Path.Combine(directory, projectName + ".vbp"));
+    }
+
+    private ProjectDocument LoadDocument(ProjectItem item)
+    {
+        var fullPath = ResolveItemPath(item);
+        ProjectDocument document;
+        if (item.Kind == ProjectItemKind.Form)
+        {
+            var designer = DesignerSession.Open(fullPath);
+            item.Name = designer.Document.Root.Name;
+            document = new ProjectDocument(item, fullPath, designer, null);
+        }
+        else
+        {
+            document = new ProjectDocument(item, fullPath, null,
+                File.ReadAllText(fullPath));
+        }
+        document.ChangedCallback = RaiseChanged;
+        return document;
+    }
+
+    private string ResolveItemPath(ProjectItem item) => Path.GetFullPath(
+        Path.Combine(ProjectDirectory,
+            item.RelativePath.Replace('\\', Path.DirectorySeparatorChar)));
+
+    // ---- add / remove / rename ------------------------------------------
+
+    public ProjectDocument AddForm(string name) =>
+        AddItem(ProjectItemKind.Form, name);
+
+    public ProjectDocument AddModule(string name) =>
+        AddItem(ProjectItemKind.Module, name);
+
+    public ProjectDocument AddClass(string name) =>
+        AddItem(ProjectItemKind.Class, name);
+
+    private ProjectDocument AddItem(ProjectItemKind kind, string name)
+    {
+        name = name.Trim();
+        ValidateNewName(name);
+        var extension = kind switch
+        {
+            ProjectItemKind.Form => ".frm",
+            ProjectItemKind.Module => ".bas",
+            _ => ".cls",
+        };
+        var relativePath = name + extension;
+        var fullPath = Path.Combine(ProjectDirectory, relativePath);
+        if (File.Exists(fullPath))
+            throw new InvalidOperationException(
+                $"File already exists: {relativePath}");
+        var item = new ProjectItem(kind, name, relativePath);
+        ProjectDocument document;
+        if (kind == ProjectItemKind.Form)
+        {
+            var designer = DesignerSession.NewForm(name);
+            designer.Save(fullPath);
+            document = new ProjectDocument(item, fullPath, designer, null);
+        }
+        else
+        {
+            var text = kind == ProjectItemKind.Module
+                ? ModuleTemplate(name)
+                : ClassTemplate(name);
+            File.WriteAllText(fullPath, text);
+            document = new ProjectDocument(item, fullPath, null, text);
+        }
+        document.ChangedCallback = RaiseChanged;
+        Project.Items.Add(item);
+        _documents.Add(document);
+        RaiseChanged();
+        return document;
+    }
+
+    internal static string ModuleTemplate(string name) =>
+        $"Attribute VB_Name = \"{name}\"\nOption Explicit\n";
+
+    internal static string ClassTemplate(string name) =>
+        "VERSION 1.0 CLASS\n" +
+        "BEGIN\n" +
+        "  MultiUse = -1  'True\n" +
+        "END\n" +
+        $"Attribute VB_Name = \"{name}\"\n" +
+        "Attribute VB_GlobalNameSpace = False\n" +
+        "Attribute VB_Creatable = True\n" +
+        "Attribute VB_PredeclaredId = False\n" +
+        "Attribute VB_Exposed = False\n" +
+        "Option Explicit\n";
+
+    public void RemoveItem(ProjectDocument doc, bool deleteFile = false)
+    {
+        if (!_documents.Remove(doc))
+            throw new ArgumentException(
+                "Document is not part of this project", nameof(doc));
+        Project.Items.Remove(doc.Item);
+        if (Project.Startup is not null &&
+            Project.Startup.Equals(doc.Item.Name,
+                StringComparison.OrdinalIgnoreCase))
+            Project.Startup = null; // vb7c falls back to first form
+        if (deleteFile)
+        {
+            if (File.Exists(doc.FullPath)) File.Delete(doc.FullPath);
+            SaveProject(); // keep on-disk .vbp consistent (see header)
+        }
+        RaiseChanged();
+    }
+
+    /// <summary>
+    /// Rename an item: file moved on disk (same extension and folder),
+    /// .vbp entry updated and saved, form root name + Attribute
+    /// VB_Name updated (DesignerSession.Rename, which also rewrites
+    /// code references/handlers), module/class Attribute VB_Name
+    /// updated, Startup followed when it pointed at the item.
+    /// Throws ArgumentException on an invalid/duplicate name.
+    /// </summary>
+    public void RenameItem(ProjectDocument doc, string newName)
+    {
+        if (!_documents.Contains(doc))
+            throw new ArgumentException(
+                "Document is not part of this project", nameof(doc));
+        newName = newName.Trim();
+        ValidateName(newName);
+        if (newName == doc.Item.Name) return;
+        if (_documents.Any(d => d != doc && d.Item.Name.Equals(
+                newName, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException(
+                $"Name '{newName}' is already in use in this project");
+
+        var oldName = doc.Item.Name;
+        var oldFullPath = doc.FullPath;
+        var extension = Path.GetExtension(doc.Item.RelativePath);
+        var directoryPart = DirectoryPartOf(doc.Item.RelativePath);
+        var newRelativePath = directoryPart + newName + extension;
+        var newFullPath = Path.GetFullPath(Path.Combine(
+            ProjectDirectory,
+            newRelativePath.Replace('\\', Path.DirectorySeparatorChar)));
+        var caseOnly = newFullPath.Equals(oldFullPath,
+            StringComparison.OrdinalIgnoreCase);
+        if (!caseOnly && File.Exists(newFullPath))
+            throw new InvalidOperationException(
+                $"File already exists: {newRelativePath}");
+
+        // Move the file first (via a temp name for case-only renames,
+        // which Windows filesystems otherwise treat as no-ops).
+        if (caseOnly && newFullPath != oldFullPath)
+        {
+            var temp = oldFullPath + ".vb7rename";
+            File.Move(oldFullPath, temp);
+            File.Move(temp, newFullPath);
+        }
+        else if (!caseOnly)
+        {
+            File.Move(oldFullPath, newFullPath);
+        }
+
+        doc.FullPath = newFullPath;
+        doc.Item.RelativePath = newRelativePath;
+        doc.Item.Name = newName;
+
+        if (doc.Designer is not null)
+        {
+            doc.Designer.Rename(doc.Designer.Document.Root, newName);
+            doc.Designer.Save(newFullPath);
+        }
+        else
+        {
+            var text = SetAttributeVbName(
+                doc.GetCodeText(), newName, doc.Item.Kind);
+            File.WriteAllText(newFullPath, text);
+            doc.SetTextSaved(text);
+        }
+
+        if (Project.Startup is not null &&
+            Project.Startup.Equals(oldName,
+                StringComparison.OrdinalIgnoreCase))
+            Project.Startup = newName;
+        SaveProject(); // file already moved; keep .vbp consistent
+        RaiseChanged();
+    }
+
+    private static string DirectoryPartOf(string relativePath)
+    {
+        var slash = relativePath.LastIndexOfAny(new[] { '/', '\\' });
+        return slash >= 0 ? relativePath[..(slash + 1)] : "";
+    }
+
+    /// <summary>Set/replace Attribute VB_Name in module/class text.
+    /// When absent it is inserted at the top — except in a class,
+    /// where it must follow the VERSION/BEGIN/END header block.</summary>
+    internal static string SetAttributeVbName(
+        string text, string name, ProjectItemKind kind)
+    {
+        var attribute = $"Attribute VB_Name = \"{name}\"";
+        var replaced = Regex.Replace(text,
+            @"(?im)^[ \t]*Attribute\s+VB_Name\s*=\s*""[^""]*""",
+            attribute.Replace("$", "$$"));
+        if (replaced != text) return replaced;
+        if (kind == ProjectItemKind.Class)
+        {
+            var header = Regex.Match(text,
+                @"(?is)\AVERSION\s+1\.0\s+CLASS.*?^END[ \t]*\r?\n",
+                RegexOptions.Multiline);
+            if (header.Success)
+                return text[..header.Length] + attribute + "\n" +
+                       text[header.Length..];
+        }
+        return attribute + "\n" + text;
+    }
+
+    // ---- project settings -------------------------------------------------
+
+    /// <summary>Startup form name, "Sub Main", or null (first form).</summary>
+    public void SetStartup(string? startup)
+    {
+        Project.Startup = string.IsNullOrWhiteSpace(startup)
+            ? null
+            : startup.Trim();
+        RaiseChanged();
+    }
+
+    public void SetProjectName(string name)
+    {
+        ValidateName(name.Trim());
+        Project.Name = name.Trim();
+        RaiseChanged();
+    }
+
+    /// <summary>ExeName32 value, or null/empty to clear it.</summary>
+    public void SetExeName(string? exeName)
+    {
+        Project.ExeName = string.IsNullOrWhiteSpace(exeName)
+            ? null
+            : exeName.Trim();
+        RaiseChanged();
+    }
+
+    /// <summary>Deployment form for Make (roadmap phase 5). Stored
+    /// in the .vbp as VB7Deploy=; the framework-dependent default
+    /// writes no key.</summary>
+    public void SetDeployment(DeploymentMode mode)
+    {
+        Project.Deployment = mode;
+        RaiseChanged();
+    }
+
+    // ---- saving -------------------------------------------------------------
+
+    public void SaveProject()
+    {
+        var text = Project.Serialize();
+        File.WriteAllText(ProjectPath, text);
+        _savedProjectText = text;
+        RaiseChanged();
+    }
+
+    public void SaveAll()
+    {
+        foreach (var document in _documents)
+            if (document.IsDirty) document.Save();
+        SaveProject();
+    }
+
+    // ---- output / lookup ------------------------------------------------------
+
+    /// <summary>Default Make output: &lt;projectdir&gt;/bin.</summary>
+    public string DefaultOutputDirectory =>
+        Path.Combine(ProjectDirectory, "bin");
+
+    /// <summary>Where Make's exe ends up: ExeName when set (a missing
+    /// .exe extension is appended), else Name + ".exe". Note vb7c
+    /// itself always writes Name.exe — see BuildService.</summary>
+    public string ExpectedExePath(string outputDirectory)
+    {
+        var fileName = Project.ExeName ?? Project.Name + ".exe";
+        if (!fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            fileName += ".exe";
+        return Path.Combine(outputDirectory, fileName);
+    }
+
+    /// <summary>Find a document by item name or by file stem
+    /// (case-insensitive) — compiler diagnostics name modules either
+    /// way, so the error list resolves through this.</summary>
+    public ProjectDocument? FindDocument(string nameOrFileStem) =>
+        _documents.FirstOrDefault(d =>
+            d.Item.Name.Equals(nameOrFileStem,
+                StringComparison.OrdinalIgnoreCase) ||
+            Path.GetFileNameWithoutExtension(d.FullPath).Equals(
+                nameOrFileStem, StringComparison.OrdinalIgnoreCase));
+
+    // ---- validation -------------------------------------------------------------
+
+    private static readonly Regex IdentifierPattern =
+        new(@"^[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.Compiled);
+
+    private static void ValidateName(string name)
+    {
+        if (!IdentifierPattern.IsMatch(name))
+            throw new ArgumentException(
+                $"'{name}' is not a valid VB6 name");
+    }
+
+    private void ValidateNewName(string name)
+    {
+        ValidateName(name.Trim());
+        if (_documents.Any(d => d.Item.Name.Equals(name.Trim(),
+                StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException(
+                $"Name '{name.Trim()}' is already in use in this project");
+    }
+
+    private void RaiseChanged() => Changed?.Invoke();
+}
+
+/// <summary>The VB6 "Standard EXE" new-project template.</summary>
+public static class ProjectTemplate
+{
+    /// <summary>
+    /// Write &lt;projectName&gt;.vbp + Form1.frm into directory
+    /// (created when missing): Name/Type=EXE/Form=Form1.frm/
+    /// Startup=Form1, and a form captioned with the project name
+    /// holding a Label and a CommandButton whose Click handler shows
+    /// a MsgBox. Compiles with vb7c WinForms mode as-is. Throws
+    /// ArgumentException on an invalid project name and IOException
+    /// when the project file already exists (never overwrites).
+    /// </summary>
+    public static void CreateStandardExe(string directory, string projectName)
+    {
+        projectName = projectName.Trim();
+        if (!Regex.IsMatch(projectName, @"^[A-Za-z_][A-Za-z0-9_]*$"))
+            throw new ArgumentException(
+                $"'{projectName}' is not a valid VB6 project name");
+        Directory.CreateDirectory(directory);
+        var vbpPath = Path.Combine(directory, projectName + ".vbp");
+        var frmPath = Path.Combine(directory, "Form1.frm");
+        if (File.Exists(vbpPath))
+            throw new IOException($"Project already exists: {vbpPath}");
+        if (File.Exists(frmPath))
+            throw new IOException($"File already exists: {frmPath}");
+
+        var form = DesignerSession.NewForm("Form1");
+        form.SetProperty(form.Document.Root, "Caption",
+            new FrmValue.String(projectName));
+        var label = form.AddControl(
+            ControlCatalog.FindPaletteItem("Label")!,
+            left: 240, top: 240);
+        form.SetBounds(label, 240, 240, 3600, 360, snap: false);
+        form.SetProperty(label, "Caption",
+            new FrmValue.String("Hello, VB7!"));
+        var button = form.AddControl(
+            ControlCatalog.FindPaletteItem("CommandButton")!,
+            left: 240, top: 840);
+        form.SetBounds(button, 240, 840, 1800, 480, snap: false);
+        form.SetProperty(button, "Caption",
+            new FrmValue.String("Click Me"));
+        var handler = form.EnsureHandler(button, "Click");
+        form.ReplaceCode(form.Document.Code.Replace(
+            $"Private Sub {handler}()\nEnd Sub",
+            $"Private Sub {handler}()\n" +
+            $"    MsgBox \"Hello from {projectName}!\"\nEnd Sub"));
+        form.Save(frmPath);
+
+        File.WriteAllText(vbpPath,
+            $"Name={projectName}\n" +
+            "Type=EXE\n" +
+            "Form=Form1.frm\n" +
+            "Startup=Form1\n");
+    }
+}
