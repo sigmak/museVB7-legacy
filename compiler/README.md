@@ -1,4 +1,4 @@
-# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1)
+# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1 + .NET 도구상자/Object Inspector 현대화)
 
 VB6 소스를 C#으로 생성하고 Roslyn으로 컴파일해, 프레임워크 종속
 작은 exe/dll을 만드는 커맨드 라인 컴파일러다. 전체 계획은
@@ -113,7 +113,7 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
 - WinFormsCheck 26/26: 샘플 .frm 11개 + 합성 폼의 파싱→직렬화→재파싱
   왕복 (디자이너 구간 바이트 수준 일치), 샘플 10/10 WinForms 컴파일,
   전 컨트롤 합성 폼 컴파일, apphost 패치 검증.
-- DesignerCheck 20/20: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+- DesignerCheck 26/26: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
@@ -127,7 +127,7 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다.
-- IdeCheck 27/27: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+- IdeCheck 32/32: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
@@ -190,6 +190,18 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   vb7c가 bin에 남긴 생성 .cs는 다음 빌드 때 정리된다 (손으로 쓴
   .cs는 지우지 않는다). ExeName이 다르면 exe를 복사하지 않고
   이름을 바꿔 중복 exe가 남지 않는다.
+- **버전 정보** (VB6 Make 탭): 프로젝트 속성에서 파일 설명/회사/
+  제품 이름/저작권/상표/코멘트, 파일 버전(Major.Minor.Revision),
+  제품 버전을 편집한다. .vbp에는 VB6 키(MajorVer/MinorVer/
+  RevisionVer, VersionCompanyName 등)로 저장돼 VB6 프로젝트 값을
+  그대로 이어받는다. 제품 버전은 VB7ProductVersion 확장 키.
+  "빌드할 때마다 자동 증가"를 켜면(VB7AutoIncrementVersion=1)
+  성공한 Make/Build마다 Revision이 1씩 올라 exe에 반영되고
+  .vbp가 갱신된다 (1.0.0 → 1.0.1 → …; 실패한 빌드는 올리지
+  않는다). 버전 정보는 어셈블리 속성으로 생성 C#에 들어가
+  framework/single-file 등 모든 배포 형태의 dll/exe 파일 속성에
+  표시된다 (framework 모드의 apphost exe 자체는 범용 스텁이라
+  버전 리소스가 없고, 옆의 dll이 가진다).
 - **Git 연동 v1**: 시스템 git CLI 사용 (무거운 라이브러리 없음).
   프로젝트 폴더가 저장소 안이면 상태 표시줄에 브랜치+변경 수,
   탐색기 파일에 `[M]`/`[?]`/`[A]` 마커가 뜬다. Source Control
@@ -247,22 +259,41 @@ Object Inspector를 빌려 왔다.
   정렬, z-order, 스냅샷 실행 취소/다시 실행, 더티 추적, 이름 변경 시
   코드 참조와 `<이름>_이벤트` 핸들러 동시 변경, 이벤트 핸들러 스텁
   생성, vb7c 컴파일 명령 구성·실행. WinForms 의존이 없어 Linux에서
-  전부 테스트된다 (DesignerCheck 20/20).
+  전부 테스트된다 (DesignerCheck 26/26).
 - **팔레트**: Standard(Label/TextBox/CommandButton/CheckBox/
   OptionButton/ComboBox/ListBox/Frame/PictureBox/Timer/HScrollBar/
-  VScrollBar) + Additional(Menu/DataGrid/Shape/Line/Image). 클릭으로
-  추가하거나 캔버스로 드래그. 코드생성이 매핑하는 컨트롤만 제공하므로
+  VScrollBar) + Additional(Menu/DataGrid/Shape/Line/Image) +
+  .NET(TreeView/ListView/TabControl/TabPage/DateTimePicker/
+  NumericUpDown/RichTextBox/ProgressBar/TrackBar/MonthCalendar/
+  SplitContainer/ToolStrip/ToolStripButton/StatusStrip/StatusLabel/
+  NotifyIcon) + Dialogs(OpenFileDialog/SaveFileDialog/
+  FolderBrowserDialog/ColorDialog/FontDialog). 클릭으로 추가하거나
+  캔버스로 드래그. 코드생성이 매핑하는 컨트롤만 제공하므로
   디자이너가 만든 폼은 항상 컴파일된다.
+- **.NET 컨트롤 저장 형식**: `Begin VB7.TreeView …` 같은 VB7 확장
+  타입으로 .frm에 저장되고 바이트 단위로 왕복한다 (순수 VB6는 이
+  블록을 열 수 없고, 나머지 파일은 VB6 형식 그대로다). TabControl은
+  TabPage 2개, SplitContainer는 SplitterPanel 2개와 함께 생기고,
+  ToolStripButton/StatusLabel은 스트립 블록 안에 중첩된다.
+  NotifyIcon과 대화상자는 비주얼 컴포넌트로 폼 아래 컴포넌트
+  트레이에 표시되고 Left/Top은 트레이 좌표다. 코드에서는
+  `TreeView1.Nodes.Add "root"`, `dlg.ShowDialog() = 1`(1=OK)처럼
+  .NET API를 그대로 쓴다. 이벤트 핸들러 이름은 WinForms 이벤트
+  이름 그대로다 (`TreeView1_AfterSelect`).
 - **캔버스**: 폼과 컨트롤을 실제 `VB7.WinForms` 래퍼 컨트롤로 그려
   디자인 화면 ≈ 실행 화면. 선택 프레임+8방향 핸들, 드래그 이동/크기
   조절, 그리드 점 + 정렬 가이드선, 고무줄 다중 선택, 줌(50–200%),
   메뉴는 메뉴바 스트립, 타이머는 자리표시자. 더블클릭하면 기본 이벤트
   핸들러 스텁을 만들고 코드 뷰어를 연다.
-- **Object Inspector**: 개체 선택 콤보, 검색 가능한 속성 그리드
-  (이름/값, 불리언·열거형은 콤보, 색상은 더블클릭 색상 대화상자,
-  값 형식은 VB6 그대로: True/False, `&H00BBGGRR&`, `#RRGGBB`,
-  `vbRed`, 열거형 이름), Events 탭(핸들러 존재 표시, 더블클릭으로
-  스텁 생성).
+- **Object Inspector** (델파이/VS식 현대 디자인): 헤더에 선택한
+  컴포넌트 이름+타입, 개체 선택 콤보, 속성·이벤트 검색, Properties/
+  Events 탭. 속성은 Layout/Appearance/Behavior/Data/Misc 카테고리로
+  묶여 접을 수 있고, 명시적으로 설정된 값은 굵게 표시된다.
+  편집기: 불리언·열거형 콤보, 숫자 스핀, 색상 스와치+더블클릭
+  색상 대화상자, Font 행 더블클릭 폰트 대화상자. 값 형식은 VB6
+  그대로: True/False, `&H00BBGGRR&`, `#RRGGBB`, `vbRed`, 열거형
+  이름, 폰트는 `Segoe UI, 9, Bold` 형식 텍스트로도 편집된다.
+  Events 탭(핸들러 존재 표시, 더블클릭으로 스텁 생성).
 - **툴바/메뉴**: New/Open/Save, Undo/Redo, Duplicate/Delete,
   Bring to Front/Send to Back, Compile(Ctrl+Shift+B)/Run(F5),
   Snap 토글, Zoom. 컴파일 출력은 하단 출력 창에 표시되고, Run은

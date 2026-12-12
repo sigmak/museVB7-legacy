@@ -19,7 +19,8 @@ public sealed record ModuleInput(string Source, string ModuleName, ModuleKind Ki
 public sealed record CompileOptions(
     bool WinForms = false,
     string? StartupForm = null,
-    string? WinFormsAssemblyPath = null);
+    string? WinFormsAssemblyPath = null,
+    VersionInfo? Version = null);
 
 /// <summary>
 /// VB6 source -> AST -> C# -> Roslyn -> framework-dependent dll/exe.
@@ -51,6 +52,20 @@ public static class VbCompiler
             .ToList();
         var csharp = new CodeGen(asts,
             new CodeGenOptions(options.WinForms, options.StartupForm)).Generate();
+        if (options.Version is { } version)
+        {
+            // Assembly attributes must follow the using clauses.
+            var lines = csharp.Split('\n');
+            var insertAt = 0;
+            while (insertAt < lines.Length &&
+                   (lines[insertAt].StartsWith("using ") ||
+                    lines[insertAt].StartsWith("//") ||
+                    lines[insertAt].Trim().Length == 0))
+                insertAt++;
+            csharp = string.Join("\n", lines.Take(insertAt)) + "\n" +
+                     version.ToAssemblyAttributes(assemblyName) +
+                     string.Join("\n", lines.Skip(insertAt));
+        }
 
         var tree = CSharpSyntaxTree.ParseText(csharp, path: assemblyName + ".cs");
         var references = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)

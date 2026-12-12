@@ -1159,5 +1159,110 @@ Check("active document tracker: open activates without tab event", () =>
     Assert(tracker.Active is null, "cleared on project switch");
 });
 
+
+// ---- version information (VB6 Make tab) ---------------------------------
+Check("version info: .vbp VB6 keys round-trip + defaults write none", () =>
+{
+    var plain = VbpProject.Parse(
+        "Type=Exe\nForm=Form1.frm\nName=\"Project1\"\n");
+    Assert(plain.Version.FileVersionText == "1.0.0" &&
+           !plain.AutoIncrementVersion, "defaults 1.0.0, no auto-inc");
+    Assert(!plain.Serialize().Contains("MajorVer"),
+        "default version writes no keys (plain VB6 .vbp)");
+
+    var vb6 = VbpProject.Parse(
+        "Type=Exe\nForm=Form1.frm\nName=\"Project1\"\n" +
+        "MajorVer=2\nMinorVer=3\nRevisionVer=4\n" +
+        "VersionCompanyName=\"Acme\"\n" +
+        "VersionFileDescription=\"My App\"\n" +
+        "VersionLegalCopyright=\"Copyright 2026 Acme\"\n" +
+        "VersionProductName=\"MyApp\"\n" +
+        "VB7ProductVersion=\"2.3.4-beta\"\n" +
+        "VB7AutoIncrementVersion=1\n");
+    Assert(vb6.Version.FileVersionText == "2.3.4", "VB6 version parsed");
+    Assert(vb6.Version.Company == "Acme" &&
+           vb6.Version.FileDescription == "My App" &&
+           vb6.Version.EffectiveProductVersion == "2.3.4-beta",
+        "VB6 Version* strings parsed");
+    Assert(vb6.AutoIncrementVersion, "auto-increment flag parsed");
+    var roundTrip = VbpProject.Parse(vb6.Serialize());
+    Assert(roundTrip.Version == vb6.Version &&
+           roundTrip.AutoIncrementVersion,
+        "version keys round-trip");
+
+    vb6.SetVersion(vb6.Version with { Company = "NewCo" },
+        autoIncrement: false);
+    var edited = vb6.Serialize();
+    Assert(edited.Contains("VersionCompanyName=\"NewCo\"") &&
+           !edited.Contains("VB7AutoIncrementVersion"),
+        "edited company written, auto-inc key removed when off");
+
+    Assert(VersionInfo.ParseVersionText("1.0.0") == (1, 0, 0),
+        "parse 1.0.0");
+    Assert(VersionInfo.ParseVersionText("2.3") == (2, 3, 0),
+        "parse 2.3");
+    Assert(VersionInfo.ParseVersionText("x.y") is null,
+        "bad version rejected");
+});
+
+Check("version info: auto-increment logic", () =>
+{
+    var project = VbpProject.Parse(
+        "Name=\"P\"\nMajorVer=1\nMinorVer=0\nRevisionVer=0\n" +
+        "VB7AutoIncrementVersion=1\n");
+    project.IncrementRevision();
+    Assert(project.Version.FileVersionText == "1.0.1",
+        "revision increments 1.0.0 -> 1.0.1");
+    Assert(project.Serialize().Contains("RevisionVer=1"),
+        "incremented revision serialized");
+    project.IncrementRevision();
+    Assert(project.Version.FileVersionText == "1.0.2",
+        "and again -> 1.0.2");
+});
+
+Check("version info: embedded in compiled dll metadata", () =>
+{
+    var version = new VersionInfo(2, 3, 4,
+        Company: "Acme", FileDescription: "My App",
+        Copyright: "Copyright 2026 Acme", ProductName: "MyApp",
+        ProductVersion: "2.3.4-beta");
+    var result = VbCompiler.CompileProject(
+        new[]
+        {
+            new ModuleInput(
+                "Public Function Answer() As Long\n    Answer = 42\nEnd Function\n", "Mod1",
+                ModuleKind.Standard),
+        },
+        "VersionCheck", new CompileOptions(Version: version));
+    Assert(result.GeneratedCSharp.Contains("AssemblyFileVersion(\"2.3.4.0\")"),
+        "generated C# carries version attributes (publish path too)");
+    var dllPath = Path.Combine(Path.GetTempPath(),
+        "vb7-versioncheck-" + Guid.NewGuid().ToString("N") + ".dll");
+    try
+    {
+        File.WriteAllBytes(dllPath, result.Dll);
+        var info = System.Diagnostics.FileVersionInfo
+            .GetVersionInfo(dllPath);
+        Assert(info.FileVersion == "2.3.4.0",
+            $"FileVersion in PE version resource (got '{info.FileVersion}')");
+        Assert(info.CompanyName == "Acme",
+            $"CompanyName (got '{info.CompanyName}')");
+        Assert(info.ProductName == "MyApp",
+            $"ProductName (got '{info.ProductName}')");
+        Assert(info.FileDescription == "My App",
+            $"FileDescription (got '{info.FileDescription}')");
+        Assert(info.LegalCopyright == "Copyright 2026 Acme",
+            $"LegalCopyright (got '{info.LegalCopyright}')");
+    }
+    finally
+    {
+        try { File.Delete(dllPath); } catch { /* best effort */ }
+    }
+    // Publish project must not duplicate the attributes.
+    Assert(DeploymentPublish.ProjectXml("X", "r.dll", "w.dll")
+            .Contains("<GenerateAssemblyInfo>false</GenerateAssemblyInfo>"),
+        "publish project disables SDK assembly-info generation");
+});
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;

@@ -580,6 +580,160 @@ Check("inspector binding: rows, edit applies + dirty, events", () =>
         "event row shows handler after double-click");
 });
 
+
+// ---- 7. .NET toolbox controls (2026-12-13 expansion) ---------------------
+Check("catalog: .NET + Dialogs palette groups", () =>
+{
+    var net = ControlCatalog.Palette
+        .Where(p => p.Group == ControlCatalog.NetGroup)
+        .Select(p => p.DisplayName).ToList();
+    foreach (var name in new[]
+    {
+        "TreeView", "ListView", "TabControl", "TabPage",
+        "DateTimePicker", "NumericUpDown", "RichTextBox",
+        "ProgressBar", "TrackBar", "MonthCalendar", "SplitContainer",
+        "ToolStrip", "ToolStripButton", "StatusStrip", "StatusLabel",
+        "NotifyIcon",
+    })
+        Assert(net.Contains(name), $".NET palette has {name}");
+    var dialogs = ControlCatalog.Palette
+        .Where(p => p.Group == ControlCatalog.DialogsGroup)
+        .Select(p => p.DisplayName).ToList();
+    foreach (var name in new[]
+    {
+        "OpenFileDialog", "SaveFileDialog", "FolderBrowserDialog",
+        "ColorDialog", "FontDialog",
+    })
+        Assert(dialogs.Contains(name), $"Dialogs palette has {name}");
+    Assert(ControlCatalog.Palette.All(p =>
+        p.Group == ControlCatalog.NetGroup ||
+        p.Group == ControlCatalog.DialogsGroup
+            ? p.TypeName.StartsWith("VB7.")
+            : !p.TypeName.StartsWith("VB7.")),
+        ".NET controls use VB7.* designer types, VB6 controls do not");
+});
+
+Check(".NET controls: palette add, round-trip, WinForms compile", () =>
+{
+    var session = DesignerSession.NewForm();
+    FrmControl Add(string name) =>
+        session.AddControl(ControlCatalog.FindPaletteItem(name)!);
+
+    var tree = Add("TreeView");
+    session.SetPropertyFromText(tree, "CheckBoxes", "True");
+    var list = Add("ListView");
+    session.SetPropertyFromText(list, "View", "1 - Details");
+    session.SetPropertyFromText(list, "GridLines", "True");
+    var tabs = Add("TabControl");
+    Assert(tabs.Children.Count(c => c.ShortType == "TabPage") == 2,
+        "TabControl comes with two TabPages");
+    var page = tabs.Children.First(c => c.ShortType == "TabPage");
+    session.Select(page);
+    var inPage = Add("CommandButton");
+    Assert(inPage.Parent == page, "control added into selected TabPage");
+    var picker = Add("DateTimePicker");
+    session.SetPropertyFromText(picker, "Format", "1 - Short");
+    var numeric = Add("NumericUpDown");
+    session.SetPropertyFromText(numeric, "Maximum", "50");
+    session.SetPropertyFromText(numeric, "Value", "5");
+    var rich = Add("RichTextBox");
+    session.SetPropertyFromText(rich, "Text", "hello");
+    var progress = Add("ProgressBar");
+    session.SetPropertyFromText(progress, "Value", "40");
+    var track = Add("TrackBar");
+    session.SetPropertyFromText(track, "TickFrequency", "5");
+    Add("MonthCalendar");
+    var split = Add("SplitContainer");
+    Assert(split.Children.Count(c => c.ShortType == "SplitterPanel") == 2,
+        "SplitContainer comes with Panel1/Panel2");
+    var panel1 = split.Children.First();
+    session.Select(panel1);
+    var inPanel = Add("Label");
+    Assert(inPanel.Parent == panel1,
+        "control added into selected SplitterPanel");
+    var strip = Add("ToolStrip");
+    var stripButton = Add("ToolStripButton");
+    Assert(stripButton.Parent == strip,
+        "ToolStripButton nests in the ToolStrip");
+    var status = Add("StatusStrip");
+    var statusLabel = Add("ToolStripStatusLabel");
+    Assert(statusLabel.Parent == status,
+        "StatusLabel nests in the StatusStrip");
+    var notify = Add("NotifyIcon");
+    Assert(ControlCatalog.IsNonVisual(notify) &&
+           notify.Parent == session.Document.Root,
+        "NotifyIcon is a tray component on the form");
+    var open = Add("OpenFileDialog");
+    session.SetPropertyFromText(open, "Filter", "Text|*.txt");
+    Add("SaveFileDialog");
+    Add("FolderBrowserDialog");
+    var color = Add("ColorDialog");
+    session.SetPropertyFromText(color, "Color", "#FF0000");
+    Add("FontDialog");
+
+    // Event stubs for .NET events + code using .NET members.
+    session.EnsureHandler(tree, "AfterSelect");
+    session.EnsureHandler(numeric, "ValueChanged");
+    session.EnsureHandler(stripButton, "Click");
+    session.ReplaceCode(session.Document.Code + $"""
+
+        Private Sub Form_Load()
+            {tree.Name}.Nodes.Add "root"
+            {list.Name}.Items.Add "item"
+            {tabs.Name}.SelectedIndex = 1
+            {progress.Name}.Value = 40
+            {notify.Name}.Visible = True
+            If {open.Name}.ShowDialog() = 1 Then
+                {rich.Name}.Text = {open.Name}.FileName
+            End If
+        End Sub
+        """);
+
+    var saved = session.SaveToString();
+    Assert(saved.Contains("Begin VB7.TreeView"), "VB7.* type in .frm");
+    var reparsed = FrmParser.Parse(saved);
+    Assert(FrmSerializer.Serialize(reparsed) == saved,
+        ".frm with .NET controls round-trips byte-stable");
+    AssertCompilesWinForms(saved, "Form1",
+        "form with .NET controls compiles");
+});
+
+Check("inspector model: categories, font row, modified state", () =>
+{
+    var session = DesignerSession.NewForm();
+    var button = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!);
+    var rows = session.GetPropertyRows(button);
+    string CategoryOf(string name) => rows
+        .First(r => r.Descriptor.Name == name)
+        .Descriptor.EffectiveCategory;
+    Assert(CategoryOf("Left") == "Layout", "Left in Layout");
+    Assert(CategoryOf("Caption") == "Appearance", "Caption in Appearance");
+    Assert(CategoryOf("Enabled") == "Behavior", "Enabled in Behavior");
+    Assert(CategoryOf("Tag") == "Misc", "Tag in Misc");
+    Assert(rows.First(r => r.Descriptor.Name == "Caption").IsSet,
+        "Caption set by palette default (bold in inspector)");
+    Assert(!rows.First(r => r.Descriptor.Name == "ToolTipText").IsSet,
+        "unset property not marked modified");
+
+    var fontRow = rows.First(r => r.Descriptor.Name == "Font");
+    Assert(fontRow.Descriptor.Kind == PropertyKind.Font && !fontRow.IsSet,
+        "Font row present, unset");
+    session.SetPropertyFromText(button, "Font", "Consolas, 12, Bold");
+    var after = session.GetPropertyRows(button)
+        .First(r => r.Descriptor.Name == "Font");
+    Assert(after.IsSet && after.Text == "Consolas, 12, Bold",
+        $"font row round-trips (got '{after.Text}')");
+    Assert(session.SaveToString().Contains("BeginProperty Font"),
+        "font saved as BeginProperty block");
+    AssertCompilesWinForms(session.SaveToString(), "Form1",
+        "form with inspector-set font compiles");
+    session.SetPropertyFromText(button, "Font", "");
+    Assert(!session.GetPropertyRows(button)
+        .First(r => r.Descriptor.Name == "Font").IsSet,
+        "empty font text resets to default");
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

@@ -237,17 +237,43 @@ public sealed class DesignerSession
         BeforeEdit();
         parent ??= DefaultParentFor(item);
         var control = new FrmControl(item.TypeName, UniqueName(item.NameBase));
+        var shortType = item.ShortType;
 
-        if (item.ShortType == "Menu")
+        if (shortType == "Menu")
         {
             control.SetProperty("Caption", new FrmValue.String(control.Name));
+        }
+        else if (ControlCatalog.IsNonVisual(control))
+        {
+            // Component tray slot: sequential positions under the
+            // form (Left/Top are tray coordinates in twips).
+            var slot = Document.AllControls()
+                .Count(c => ControlCatalog.IsNonVisual(c));
+            control.SetProperty("Left",
+                FrmValue.Number.Of(left ?? 240 + 960 * (slot % 8)));
+            control.SetProperty("Top",
+                FrmValue.Number.Of(top ?? 120 + 960 * (slot / 8)));
+            if (shortType == "NotifyIcon")
+            {
+                control.SetProperty("Caption",
+                    new FrmValue.String(control.Name));
+                control.SetProperty("Visible", FrmValue.Number.OfBool(true));
+            }
+        }
+        else if (ControlCatalog.IsStripItem(control) ||
+                 shortType is "TabPage" or "SplitterPanel")
+        {
+            // No canvas geometry: the parent strip/tab/split lays
+            // these out. Caption is the visible text.
+            control.SetProperty("Caption",
+                new FrmValue.String(control.Name));
         }
         else
         {
             var cascade = 240 + 240 * (parent.Children.Count % 6);
             var x = Snap(left ?? cascade);
             var y = Snap(top ?? cascade);
-            if (item.ShortType == "Line")
+            if (shortType == "Line")
             {
                 control.SetProperty("X1", FrmValue.Number.Of(x));
                 control.SetProperty("Y1", FrmValue.Number.Of(y));
@@ -263,14 +289,14 @@ public sealed class DesignerSession
                 control.SetProperty("Top", FrmValue.Number.Of(y));
                 control.SetProperty("Width", FrmValue.Number.Of(item.DefaultWidth));
             }
-            switch (item.ShortType)
+            switch (shortType)
             {
                 case "Label" or "CommandButton" or "CheckBox" or
                      "OptionButton" or "Frame" or "DataGrid":
                     control.SetProperty("Caption",
                         new FrmValue.String(control.Name));
                     break;
-                case "TextBox" or "ComboBox":
+                case "TextBox" or "ComboBox" or "RichTextBox":
                     control.SetProperty("Text", new FrmValue.String(""));
                     break;
                 case "Timer":
@@ -282,10 +308,48 @@ public sealed class DesignerSession
                 case "Shape":
                     control.SetProperty("Shape", FrmValue.Number.Of(0));
                     break;
+                case "NumericUpDown":
+                    control.SetProperty("Maximum", FrmValue.Number.Of(100));
+                    break;
+                case "ProgressBar" or "TrackBar":
+                    control.SetProperty("Max", FrmValue.Number.Of(100));
+                    break;
+                case "ToolStrip":
+                    control.SetProperty("Dock", FrmValue.Number.Of(1)); // Top
+                    break;
+                case "StatusStrip":
+                    control.SetProperty("Dock", FrmValue.Number.Of(2)); // Bottom
+                    break;
             }
         }
 
         parent.AddChild(control);
+
+        // Composite .NET controls come with their mandatory
+        // children, like VS/Delphi: TabControl gets two pages,
+        // SplitContainer its two panels.
+        if (shortType == "TabControl")
+        {
+            var pageItem = ControlCatalog.FindPaletteItem("TabPage")!;
+            for (var i = 0; i < 2; i++)
+            {
+                var page = new FrmControl(pageItem.TypeName,
+                    UniqueName(pageItem.NameBase));
+                page.SetProperty("Caption",
+                    new FrmValue.String(page.Name));
+                control.AddChild(page);
+            }
+        }
+        else if (shortType == "SplitContainer")
+        {
+            foreach (var suffix in new[] { "Panel1", "Panel2" })
+            {
+                var panel = new FrmControl("VB7.SplitterPanel",
+                    UniqueName(control.Name + suffix));
+                control.AddChild(panel);
+            }
+        }
+
         Select(control);
         RaiseChanged();
         return control;
@@ -294,8 +358,29 @@ public sealed class DesignerSession
     private FrmControl DefaultParentFor(PaletteItem item)
     {
         var selected = PrimarySelection;
+        // Child-type controls go into their specific parent: the
+        // selected one, else the first on the form, else the form
+        // (codegen then emits a not-added comment, never bad code).
+        string? wantedParent = item.ShortType switch
+        {
+            "TabPage" => "TabControl",
+            "ToolStripButton" => "ToolStrip",
+            "ToolStripStatusLabel" => "StatusStrip",
+            _ => null,
+        };
+        if (wantedParent is not null)
+        {
+            if (selected?.ShortType == wantedParent) return selected;
+            if (selected?.Parent?.ShortType == wantedParent)
+                return selected.Parent;
+            return Document.AllControls().FirstOrDefault(
+                       c => c.ShortType == wantedParent)
+                   ?? Document.Root;
+        }
         if (item.ShortType == "Menu")
             return selected is { IsMenu: true } ? selected : Document.Root;
+        var probe = new FrmControl(item.TypeName, item.NameBase);
+        if (ControlCatalog.IsNonVisual(probe)) return Document.Root;
         return selected is not null && ControlCatalog.IsContainer(selected)
             ? selected
             : Document.Root;
@@ -374,8 +459,10 @@ public sealed class DesignerSession
         return new TwipRect(
             control.GetInt("Left") ?? 0,
             control.GetInt("Top") ?? 0,
-            control.GetInt("Width") ?? item?.DefaultWidth ?? 480,
-            control.GetInt("Height") ?? item?.DefaultHeight ?? 480);
+            control.GetInt("Width") ??
+                (item is { DefaultWidth: > 0 } ? item.DefaultWidth : 480),
+            control.GetInt("Height") ??
+                (item is { DefaultHeight: > 0 } ? item.DefaultHeight : 480));
     }
 
     /// <summary>Set bounds in twips. Form resizes ClientWidth/Height;
@@ -384,8 +471,18 @@ public sealed class DesignerSession
     public void SetBounds(FrmControl control, int left, int top,
         int width, int height, bool snap = true)
     {
-        if (control.IsMenu) return;
+        if (control.IsMenu || ControlCatalog.IsStripItem(control) ||
+            control.ShortType is "TabPage" or "SplitterPanel")
+            return; // parent layout owns these bounds
         BeforeEdit();
+        if (ControlCatalog.IsNonVisual(control))
+        {
+            // Tray position only; no Width/Height in the file.
+            control.SetProperty("Left", FrmValue.Number.Of(snap ? Snap(left) : left));
+            control.SetProperty("Top", FrmValue.Number.Of(snap ? Snap(top) : top));
+            RaiseChanged();
+            return;
+        }
         if (snap)
         {
             left = Snap(left); top = Snap(top);
@@ -427,7 +524,8 @@ public sealed class DesignerSession
     public void MoveSelection(int deltaLeft, int deltaTop)
     {
         var targets = _selection
-            .Where(c => c != Document.Root && !c.IsMenu).ToList();
+            .Where(c => c != Document.Root && !c.IsMenu &&
+                        ControlCatalog.HasGeometry(c)).ToList();
         if (targets.Count == 0) return;
         BeforeEdit();
         var primary = GetBounds(targets[^1]);
@@ -554,9 +652,11 @@ public sealed class DesignerSession
         {
             known.Add(descriptor.Name);
             var property = control.GetProperty(descriptor.Name);
-            rows.Add(new PropertyRow(descriptor,
-                property is null ? "" :
-                    ControlCatalog.FormatValue(descriptor, property.Value),
+            var text = descriptor.Kind == PropertyKind.Font
+                ? FormatFont(property)
+                : property is null ? "" :
+                    ControlCatalog.FormatValue(descriptor, property.Value);
+            rows.Add(new PropertyRow(descriptor, text,
                 property is not null));
         }
         foreach (var property in control.Properties)
@@ -585,6 +685,30 @@ public sealed class DesignerSession
             ?? new PropertyDescriptor(name,
                 control.GetProperty(name)?.Value is FrmValue.String
                     ? PropertyKind.Text : PropertyKind.Number);
+        if (descriptor.Kind == PropertyKind.Font)
+        {
+            if (text.Trim().Length == 0)
+            {
+                BeforeEdit();
+                control.RemoveProperty("Font");
+                RaiseChanged();
+                return;
+            }
+            // "Segoe UI, 9" / "Segoe UI, 9, Bold, Italic"
+            var parts = text.Split(',').Select(p => p.Trim())
+                .Where(p => p.Length > 0).ToList();
+            var size = 9.0;
+            if (parts.Count > 1 && double.TryParse(parts[1],
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var parsed))
+                size = parsed;
+            bool Has(string flag) => parts.Any(p =>
+                p.Equals(flag, StringComparison.OrdinalIgnoreCase));
+            SetFont(control, parts[0], size, Has("Bold"), Has("Italic"),
+                Has("Underline"), Has("Strikethrough"));
+            return;
+        }
         if (text.Trim().Length == 0 && descriptor.Kind != PropertyKind.Text)
         {
             BeforeEdit();
@@ -598,6 +722,60 @@ public sealed class DesignerSession
         if (descriptor.Kind == PropertyKind.Boolean)
             control.GetProperty(descriptor.Name)!.Comment =
                 value is FrmValue.Number { Value: not 0 } ? "True" : "False";
+        RaiseChanged();
+    }
+
+    /// <summary>Inspector display text for a BeginProperty Font
+    /// block: "Segoe UI, 9, Bold". Empty when no block is stored.</summary>
+    public static string FormatFont(FrmProperty? font)
+    {
+        if (font is not { IsBlock: true }) return "";
+        var parts = new List<string>
+        {
+            font.GetSubString("Name") ?? "MS Sans Serif",
+            (font.GetSubNumber("Size") ?? 8.25).ToString(
+                System.Globalization.CultureInfo.InvariantCulture),
+        };
+        if ((font.GetSubNumber("Bold") ?? 0) != 0) parts.Add("Bold");
+        if ((font.GetSubNumber("Italic") ?? 0) != 0) parts.Add("Italic");
+        if ((font.GetSubNumber("Underline") ?? 0) != 0) parts.Add("Underline");
+        if ((font.GetSubNumber("Strikethrough") ?? 0) != 0)
+            parts.Add("Strikethrough");
+        return string.Join(", ", parts);
+    }
+
+    /// <summary>Write the BeginProperty Font block (VB6 layout,
+    /// GUID comment preserved when replacing). Used by the
+    /// inspector font picker and by typed "Name, Size, Bold" text.</summary>
+    public void SetFont(FrmControl control, string name, double size,
+        bool bold, bool italic, bool underline, bool strikethrough)
+    {
+        BeforeEdit();
+        var existing = control.GetProperty("Font");
+        var font = new FrmProperty("Font")
+        {
+            SubProperties = new List<FrmProperty>(),
+            Comment = existing?.Comment ??
+                      "{0BE35203-8F91-11CE-9DE3-00AA004BB851}",
+        };
+        void Sub(string subName, FrmValue value, string? comment = null) =>
+            font.SubProperties.Add(new FrmProperty(subName, value)
+                { Comment = comment });
+        Sub("Name", new FrmValue.String(name));
+        Sub("Size", FrmValue.Number.Of(size));
+        Sub("Charset", FrmValue.Number.Of(0));
+        Sub("Weight", FrmValue.Number.Of(bold ? 700 : 400));
+        Sub("Underline", FrmValue.Number.OfBool(underline),
+            underline ? "True" : "False");
+        Sub("Italic", FrmValue.Number.OfBool(italic),
+            italic ? "True" : "False");
+        Sub("Strikethrough", FrmValue.Number.OfBool(strikethrough),
+            strikethrough ? "True" : "False");
+        Sub("Bold", FrmValue.Number.OfBool(bold), bold ? "True" : "False");
+        if (existing is not null)
+            control.Properties[control.Properties.IndexOf(existing)] = font;
+        else
+            control.Properties.Add(font);
         RaiseChanged();
     }
 

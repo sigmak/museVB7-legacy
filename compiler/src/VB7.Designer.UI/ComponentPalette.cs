@@ -18,7 +18,7 @@ public sealed class ComponentPalette : Panel
 
     public ComponentPalette()
     {
-        Width = 188;
+        Width = 214;
         BackColor = Theme.Surface;
         AutoScroll = true;
         Padding = new Padding(8);
@@ -52,7 +52,7 @@ public sealed class ComponentPalette : Panel
                     ForeColor = Theme.Text,
                     BackColor = Theme.Surface,
                     Location = new Point(8, y),
-                    Size = new Size(164, 28),
+                    Size = new Size(190, 28),
                     Tag = item,
                     Cursor = Cursors.Hand,
                 };

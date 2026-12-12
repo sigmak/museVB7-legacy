@@ -38,9 +38,23 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 - [ ] 컨트롤 드래그 이동/크기 조절, 8방향 핸들, 정렬 가이드선
 - [ ] 고무줄 다중 선택, 정렬, z-order, 복제/삭제, undo/redo
 - [ ] 줌 50–200%에서 캔버스가 깨지지 않는다
-- [ ] Object Inspector: 값 셀 클릭으로 바로 편집, 속성 검색,
-      콤보 셀, 색상 대화상자, Events 탭 더블클릭 → 핸들러 이동.
-      편집하면 캔버스에 즉시 반영되고 더티 표시가 뜬다
+- [ ] Object Inspector: 헤더에 선택 컴포넌트 이름/타입 표시,
+      값 셀 클릭으로 바로 편집, 속성·이벤트 검색, 카테고리
+      (Layout/Appearance/Behavior/Data/Misc) 접기/펴기, 설정된
+      값 굵게 표시, 콤보 셀, 숫자 스핀, 색상 스와치+대화상자,
+      Font 행 더블클릭 폰트 대화상자, Events 탭 더블클릭 →
+      핸들러 이동. 편집하면 캔버스에 즉시 반영되고 더티 표시
+- [ ] Toolbox .NET 그룹: TreeView/ListView/DateTimePicker/
+      NumericUpDown/RichTextBox/ProgressBar/TrackBar/MonthCalendar
+      추가·선택·드래그·속성 편집이 되고 Make 후 실행된다
+- [ ] TabControl 추가 시 TabPage 2개가 생기고, 페이지 안에
+      컨트롤을 넣어 실행하면 탭 전환이 된다
+- [ ] SplitContainer 추가 시 패널 2개가 생기고, 패널 안에
+      컨트롤을 넣어 실행하면 스플리터 드래그가 된다
+- [ ] ToolStrip/StatusStrip에 버튼/라벨을 추가하면 스트립 안에
+      표시되고 클릭 핸들러가 동작한다
+- [ ] NotifyIcon/대화상자 추가 시 폼 아래 컴포넌트 트레이에
+      표시되고, 코드에서 ShowDialog()가 동작한다
 - [ ] 컨트롤 더블클릭 → 코드 탭으로 이동해 핸들러 스텁 생성
 - [ ] 코드 편집기: 구문 강조, 줄 번호, 찾기/바꾸기(Ctrl+F/H),
       줄 이동(Ctrl+G), 개체/프로시저 드롭다운
@@ -53,6 +67,13 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 - [ ] 일부러 문법 오류를 내고 오류 목록 더블클릭 → 파일/줄로 점프
 - [ ] 프로젝트 속성: 이름/exe 이름/시작 폼/배포 형태 변경 후
       Save All → 다시 열면 유지된다
+- [ ] 프로젝트 속성 버전 정보: 파일 버전 1.0.0, 설명/회사/제품/
+      저작권 입력 → Make → exe(또는 dll) 파일 속성 > 자세히에
+      표시된다. .vbp에 MajorVer/VersionCompanyName 등 VB6 키로
+      저장된다
+- [ ] 자동 증가 켜고 Make를 두 번 하면 버전이 1.0.1 → 1.0.2로
+      올라가고 .vbp RevisionVer가 갱신된다. 빌드 실패 시에는
+      오르지 않는다
 
 ## 소스 코드 버전 관리 (Git)
 

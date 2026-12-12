@@ -2090,13 +2090,26 @@ public sealed partial class CodeGen
         if (WinForms && name.Equals("Value", StringComparison.OrdinalIgnoreCase) &&
             shortType is "OptionButton" or "CommandButton")
             return VbType.Boolean;
+        if (shortType == "NumericUpDown" &&
+            name.ToLowerInvariant() is "value" or "minimum" or
+                "maximum" or "increment")
+            return VbType.Double;
         return name.ToLowerInvariant() switch
         {
-            "text" or "caption" or "seltext" or "name" => VbType.String,
+            "text" or "caption" or "seltext" or "name" or "filename" or
+            "title" or "filter" or "selectedpath" or "description" or
+            "customformat" or "balloontiptitle" or "balloontiptext" or
+            "initialdirectory" or "defaultext" or "safefilename"
+                => VbType.String,
             "enabled" or "visible" or "locked" or "multiline" or "checked" or
             "tabstop" or "autosize" or "sorted" or "stretch" => VbType.Boolean,
-            "tag" or "picture" or "font" or "container" or "datasource" =>
-                VbType.Object,
+            "tag" or "picture" or "font" or "container" or "datasource" or
+            // .NET control collections / sub-objects: member calls on
+            // these (TreeView.Nodes.Add …) generate directly.
+            "nodes" or "items" or "tabpages" or "columns" or "controls" or
+            "dropdownitems" or "selectednode" or "selecteditem" or
+            "selectedtab" or "panel1" or "panel2" or "icon" or
+            "imagelist" or "contextmenustrip" => VbType.Object,
             _ => VbType.Long,
         };
     }
@@ -2559,6 +2572,13 @@ public sealed partial class CodeGen
             var dotNetType = ResolveDotNetType(refType["dotnet:".Length..]);
             return GenDirectDotNetCall(dotNetType, targetCode, m.Name, c.Args, ctx,
                 isStatic: false, genericTypeArgs: null);
+        }
+        if (m.Target is MemberExpr inner &&
+            IsControlRef(SymbolOfExpr(inner.Target!, ctx)?.RefType))
+        {
+            // Control sub-object call: TreeView1.Nodes.Add "root",
+            // ListView1.Items.Add "x" — direct WinForms call.
+            return $"{targetCode}.{m.Name}({GenPlainArgs(c, ctx)})";
         }
         if (targetType.Kind is VbTypeKind.Object or VbTypeKind.Variant)
         {

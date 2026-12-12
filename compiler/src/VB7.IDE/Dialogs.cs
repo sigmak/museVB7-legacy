@@ -345,7 +345,10 @@ internal sealed class NewProjectDialog : Form
     }
 }
 
-/// <summary>Project Properties: name, exe name, startup object.</summary>
+/// <summary>Project Properties: name, exe name, startup object,
+/// deployment, and version information (VB6 Make tab: file/product
+/// version, description, company, copyright, … plus auto-increment
+/// on each successful build).</summary>
 internal sealed class ProjectPropertiesDialog : Form
 {
     private readonly TextBox _name = new();
@@ -353,6 +356,15 @@ internal sealed class ProjectPropertiesDialog : Form
     private readonly ComboBox _startup = new();
     private readonly ComboBox _deployment = new();
     private readonly CheckBox _keepGenerated = new();
+    private readonly TextBox _fileVersion = new();
+    private readonly TextBox _productVersion = new();
+    private readonly TextBox _description = new();
+    private readonly TextBox _company = new();
+    private readonly TextBox _productName = new();
+    private readonly TextBox _copyright = new();
+    private readonly TextBox _trademark = new();
+    private readonly TextBox _comments = new();
+    private readonly CheckBox _autoIncrement = new();
     private const string FirstFormChoice = "(First form)";
     private const string SubMainChoice = "Sub Main";
 
@@ -361,32 +373,50 @@ internal sealed class ProjectPropertiesDialog : Form
         Text = "Project Properties";
         Font = Theme.Ui;
         BackColor = Theme.Surface;
-        Size = new Size(520, 404);
-        MinimumSize = new Size(520, 404);
+        Size = new Size(560, 820);
+        MinimumSize = new Size(560, 560);
         StartPosition = FormStartPosition.CenterParent;
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        var nameLabel = DialogHelpers.MakeLabel("Project name");
-        nameLabel.Location = new Point(20, 18);
-        _name.Text = session.Project.Name;
-        _name.Font = Theme.Ui;
-        _name.Location = new Point(20, 42);
-        _name.Width = 460;
+        var scroll = new Panel
+        {
+            Dock = DockStyle.Fill,
+            AutoScroll = true,
+            BackColor = Theme.Surface,
+            Padding = new Padding(20, 14, 20, 14),
+        };
+        var y = 14;
+        void AddLabel(string text)
+        {
+            var label = DialogHelpers.MakeLabel(text);
+            label.Location = new Point(20, y);
+            scroll.Controls.Add(label);
+            y += 22;
+        }
+        void AddTextBox(TextBox box, string value)
+        {
+            box.Text = value;
+            box.Font = Theme.Ui;
+            box.Location = new Point(20, y);
+            box.Width = 480;
+            scroll.Controls.Add(box);
+            y += 38;
+        }
+        void AddField(string label, TextBox box, string value)
+        {
+            AddLabel(label);
+            AddTextBox(box, value);
+        }
 
-        var exeLabel = DialogHelpers.MakeLabel(
-            "Executable name (blank = project name)");
-        exeLabel.Location = new Point(20, 80);
-        _exeName.Text = session.Project.ExeName ?? "";
-        _exeName.Font = Theme.Ui;
-        _exeName.Location = new Point(20, 104);
-        _exeName.Width = 460;
+        AddField("Project name", _name, session.Project.Name);
+        AddField("Executable name (blank = project name)", _exeName,
+            session.Project.ExeName ?? "");
 
-        var startupLabel = DialogHelpers.MakeLabel("Startup object");
-        startupLabel.Location = new Point(20, 142);
+        AddLabel("Startup object");
         _startup.DropDownStyle = ComboBoxStyle.DropDownList;
         _startup.Font = Theme.Ui;
-        _startup.Location = new Point(20, 166);
-        _startup.Width = 460;
+        _startup.Location = new Point(20, y);
+        _startup.Width = 480;
         _startup.Items.Add(FirstFormChoice);
         _startup.Items.Add(SubMainChoice);
         foreach (var doc in session.Documents.Where(
@@ -394,40 +424,83 @@ internal sealed class ProjectPropertiesDialog : Form
             _startup.Items.Add(doc.Item.Name);
         _startup.SelectedItem = session.Project.Startup ?? FirstFormChoice;
         if (_startup.SelectedIndex < 0) _startup.SelectedIndex = 0;
+        scroll.Controls.Add(_startup);
+        y += 38;
 
-        var deploymentLabel = DialogHelpers.MakeLabel(
-            "Deployment (Make output form)");
-        deploymentLabel.Location = new Point(20, 204);
+        AddLabel("Deployment (Make output form)");
         _deployment.DropDownStyle = ComboBoxStyle.DropDownList;
         _deployment.Font = Theme.Ui;
-        _deployment.Location = new Point(20, 228);
-        _deployment.Width = 460;
+        _deployment.Location = new Point(20, y);
+        _deployment.Width = 480;
         foreach (var mode in DeploymentModes.All)
             _deployment.Items.Add(mode.Label());
         _deployment.SelectedIndex =
             DeploymentModes.All.ToList().IndexOf(session.Project.Deployment);
+        scroll.Controls.Add(_deployment);
+        y += 38;
 
         _keepGenerated.Text =
             "Keep generated C# in the output folder " +
             "(default: obj\\ next to the project)";
         _keepGenerated.Font = Theme.Ui;
         _keepGenerated.ForeColor = Theme.Text;
-        _keepGenerated.Location = new Point(20, 268);
+        _keepGenerated.Location = new Point(20, y);
         _keepGenerated.AutoSize = true;
         _keepGenerated.Checked = session.Project.KeepGenerated;
+        scroll.Controls.Add(_keepGenerated);
+        y += 34;
+
+        // Version information (VB6 Make tab).
+        var versionHeader = new Label
+        {
+            Text = "Version Information",
+            Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+            ForeColor = Theme.Text,
+            Location = new Point(20, y),
+            AutoSize = true,
+        };
+        scroll.Controls.Add(versionHeader);
+        y += 28;
+        var version = session.Project.Version;
+        AddField("File version (Major.Minor.Revision, e.g. 1.0.0)",
+            _fileVersion, version.FileVersionText);
+        AddField("Product version (blank = file version)",
+            _productVersion, version.ProductVersion ?? "");
+        AddField("File description", _description,
+            version.FileDescription ?? "");
+        AddField("Company name", _company, version.Company ?? "");
+        AddField("Product name", _productName, version.ProductName ?? "");
+        AddField("Legal copyright", _copyright, version.Copyright ?? "");
+        AddField("Legal trademarks", _trademark, version.Trademark ?? "");
+        AddField("Comments", _comments, version.Comments ?? "");
+
+        _autoIncrement.Text =
+            "Auto-increment revision on each successful build " +
+            "(1.0.0 → 1.0.1 → …)";
+        _autoIncrement.Font = Theme.Ui;
+        _autoIncrement.ForeColor = Theme.Text;
+        _autoIncrement.Location = new Point(20, y);
+        _autoIncrement.AutoSize = true;
+        _autoIncrement.Checked = session.Project.AutoIncrementVersion;
+        scroll.Controls.Add(_autoIncrement);
+        y += 30;
+        var hint = new Label
+        {
+            Text = "Shown in the exe/dll Windows file properties. " +
+                   "Stored in the .vbp Version* keys (VB6-compatible).",
+            Font = Theme.UiSmall,
+            ForeColor = Theme.Muted,
+            Location = new Point(20, y),
+            AutoSize = true,
+        };
+        scroll.Controls.Add(hint);
 
         var ok = DialogHelpers.MakeButton("OK", primary: true);
         ok.DialogResult = DialogResult.OK;
         var cancel = DialogHelpers.MakeButton("Cancel");
         cancel.DialogResult = DialogResult.Cancel;
+        Controls.Add(scroll);
         Controls.Add(DialogHelpers.ButtonBar(ok, cancel));
-        Controls.AddRange(new Control[]
-        {
-            nameLabel, _name, exeLabel, _exeName,
-            startupLabel, _startup,
-            deploymentLabel, _deployment,
-            _keepGenerated,
-        });
         AcceptButton = ok;
         CancelButton = cancel;
     }
@@ -442,6 +515,30 @@ internal sealed class ProjectPropertiesDialog : Form
     public DeploymentMode Deployment =>
         DeploymentModes.All[Math.Max(0, _deployment.SelectedIndex)];
     public bool KeepGenerated => _keepGenerated.Checked;
+    public bool AutoIncrementVersion => _autoIncrement.Checked;
+
+    /// <summary>Version fields as a VersionInfo, or null when the
+    /// file-version text is not Major.Minor.Revision.</summary>
+    public VersionInfo? Version
+    {
+        get
+        {
+            var parsed = VersionInfo.ParseVersionText(_fileVersion.Text);
+            if (parsed is null) return null;
+            static string? NullIfBlank(TextBox box) =>
+                box.Text.Trim().Length == 0 ? null : box.Text.Trim();
+            return new VersionInfo(
+                parsed.Value.Major, parsed.Value.Minor,
+                parsed.Value.Revision,
+                Comments: NullIfBlank(_comments),
+                Company: NullIfBlank(_company),
+                FileDescription: NullIfBlank(_description),
+                Copyright: NullIfBlank(_copyright),
+                Trademark: NullIfBlank(_trademark),
+                ProductName: NullIfBlank(_productName),
+                ProductVersion: NullIfBlank(_productVersion));
+        }
+    }
 }
 
 /// <summary>

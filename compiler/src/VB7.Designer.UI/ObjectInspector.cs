@@ -3,35 +3,49 @@ using VB7.Compiler;
 namespace VB7.Designer;
 
 // ---------------------------------------------------------------------
-// Object Inspector (phase 3B; extracted from VB7.Designer MainForm in
-// phase 4 so the standalone designer and the integrated IDE share
-// it): object selector combo, property search, Properties / Events
-// tabs. Editing goes through DesignerSession.SetPropertyFromText;
-// double-clicking an event raises HandlerRequested (host ensures the
-// stub and shows the code). Double-clicking a color property opens
-// the color dialog.
+// Object Inspector (phase 3B; modernized 2026-12-13 after Windows
+// feedback that it did not look like a modern dev tool). Delphi/VS
+// layout:
+//   header: component name (bold) + type, component selector combo
+//   search box (filters properties and events)
+//   Properties / Events tabs (flat)
+//   properties grouped in collapsible categories (Layout /
+//   Appearance / Behavior / Data / Misc), two-column name/value,
+//   modified values bold, editors per kind: combo for boolean/enum,
+//   numeric spin for integers/numbers, color swatch + picker dialog
+//   (double-click), font picker dialog (double-click Font row)
+//   events: double-click creates/opens the handler
+// Keyboard: grid navigation, Enter commits, Esc cancels, F4 opens a
+// combo editor, Ctrl+F jumps to search.
 //
-// The inspector subscribes to the session's Changed event itself;
-// SetSession unsubscribes the old session. SetSession(null) clears
-// the inspector (IDE: no design tab active).
+// Editing goes through DesignerSession.SetPropertyFromText / SetFont;
+// the inspector subscribes to the session's Changed event itself.
+// SetSession(null) clears the inspector (IDE: no design tab active).
 // ---------------------------------------------------------------------
 
 public sealed class ObjectInspector : Panel
 {
     private DesignerSession? _session;
+    private readonly Label _headerName = new();
+    private readonly Label _headerType = new();
     private readonly ComboBox _objectSelector = new();
     private readonly TextBox _propertySearch = new();
+    private readonly TabControl _tabs = new();
     private readonly DataGridView _propertyGrid = new();
     private readonly DataGridView _eventGrid = new();
+    private readonly HashSet<string> _collapsedCategories = new();
     private string _objectListKey = "";
     private bool _refreshing;
+
+    private static readonly string[] CategoryOrder =
+        { "Layout", "Appearance", "Behavior", "Data", "Misc" };
 
     /// <summary>Event row double-clicked: create/open this handler.</summary>
     public event Action<FrmControl, string>? HandlerRequested;
 
     public ObjectInspector()
     {
-        Width = 300;
+        Width = 320;
         BackColor = Theme.Surface;
         Padding = new Padding(8);
         Font = Theme.Ui;
@@ -68,14 +82,26 @@ public sealed class ObjectInspector : Panel
 
     private void Build()
     {
-        var title = new Label
+        // Header: selected component name + type (Delphi style),
+        // then the selector combo with every component on the form.
+        var header = new Panel
         {
-            Text = "Object Inspector",
-            Font = Theme.UiBold,
-            ForeColor = Theme.Text,
             Dock = DockStyle.Top,
-            Height = 22,
+            Height = 44,
+            BackColor = Theme.Surface,
         };
+        _headerName.Font = new Font("Segoe UI", 11f, FontStyle.Bold);
+        _headerName.ForeColor = Theme.Text;
+        _headerName.Location = new Point(0, 0);
+        _headerName.AutoSize = true;
+        _headerName.Text = "Object Inspector";
+        _headerType.Font = Theme.UiSmall;
+        _headerType.ForeColor = Theme.Muted;
+        _headerType.Location = new Point(1, 24);
+        _headerType.AutoSize = true;
+        header.Controls.Add(_headerName);
+        header.Controls.Add(_headerType);
+
         _objectSelector.DropDownStyle = ComboBoxStyle.DropDownList;
         _objectSelector.Font = Theme.Ui;
         _objectSelector.Dock = DockStyle.Top;
@@ -85,23 +111,45 @@ public sealed class ObjectInspector : Panel
             if (_objectSelector.SelectedItem is ControlChoice choice)
                 _session.Select(choice.Control);
         };
-        _propertySearch.PlaceholderText = "Search properties…";
-        _propertySearch.Font = Theme.Ui;
-        _propertySearch.Dock = DockStyle.Top;
-        _propertySearch.TextChanged += (_, _) => RefreshPropertyGrid();
 
-        var tabs = new TabControl
+        var searchPanel = new Panel
         {
-            Dock = DockStyle.Fill,
-            Font = Theme.Ui,
+            Dock = DockStyle.Top,
+            Height = 30,
+            Padding = new Padding(0, 4, 0, 2),
+            BackColor = Theme.Surface,
         };
-        var propertiesTab = new TabPage("Properties");
-        var eventsTab = new TabPage("Events");
+        _propertySearch.PlaceholderText = "Search properties and events…";
+        _propertySearch.Font = Theme.Ui;
+        _propertySearch.Dock = DockStyle.Fill;
+        _propertySearch.TextChanged += (_, _) =>
+        {
+            RefreshPropertyGrid();
+            RefreshEventGrid();
+        };
+        searchPanel.Controls.Add(_propertySearch);
+
+        _tabs.Dock = DockStyle.Fill;
+        _tabs.Font = Theme.Ui;
+        _tabs.Appearance = TabAppearance.FlatButtons;
+        _tabs.ItemSize = new Size(96, 24);
+        _tabs.SizeMode = TabSizeMode.Fixed;
+        var propertiesTab = new TabPage("Properties")
+        {
+            BackColor = Theme.Surface,
+            Padding = new Padding(0),
+        };
+        var eventsTab = new TabPage("Events")
+        {
+            BackColor = Theme.Surface,
+            Padding = new Padding(0),
+        };
+
         StyleGrid(_propertyGrid);
         StyleGrid(_eventGrid);
         _propertyGrid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            Name = "Name", HeaderText = "Property", Width = 118,
+            Name = "Name", HeaderText = "Property", Width = 128,
             ReadOnly = true,
         });
         _propertyGrid.Columns.Add(new DataGridViewTextBoxColumn
@@ -115,11 +163,14 @@ public sealed class ObjectInspector : Panel
         _propertyGrid.EditMode = DataGridViewEditMode.EditOnEnter;
         _propertyGrid.CellEndEdit += OnPropertyEdited;
         _propertyGrid.CellDoubleClick += OnPropertyDoubleClick;
+        _propertyGrid.CellClick += OnPropertyCellClick;
+        _propertyGrid.CellPainting += OnPropertyCellPainting;
+        _propertyGrid.KeyDown += OnGridKeyDown;
         propertiesTab.Controls.Add(_propertyGrid);
 
         _eventGrid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            Name = "Event", HeaderText = "Event", Width = 104,
+            Name = "Event", HeaderText = "Event", Width = 140,
             ReadOnly = true,
         });
         _eventGrid.Columns.Add(new DataGridViewTextBoxColumn
@@ -139,14 +190,15 @@ public sealed class ObjectInspector : Panel
                 _session.PrimarySelection is { } control)
                 HandlerRequested?.Invoke(control, row.Descriptor.Name);
         };
+        _eventGrid.KeyDown += OnGridKeyDown;
         eventsTab.Controls.Add(_eventGrid);
-        tabs.TabPages.Add(propertiesTab);
-        tabs.TabPages.Add(eventsTab);
+        _tabs.TabPages.Add(propertiesTab);
+        _tabs.TabPages.Add(eventsTab);
 
-        Controls.Add(tabs);
-        Controls.Add(_propertySearch);
+        Controls.Add(_tabs);
+        Controls.Add(searchPanel);
         Controls.Add(_objectSelector);
-        Controls.Add(title);
+        Controls.Add(header);
     }
 
     private static void StyleGrid(DataGridView grid)
@@ -155,15 +207,23 @@ public sealed class ObjectInspector : Panel
         grid.Font = Theme.Ui;
         grid.BackgroundColor = Theme.Surface;
         grid.BorderStyle = BorderStyle.None;
+        grid.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+        grid.GridColor = Theme.Border;
         grid.RowHeadersVisible = false;
         grid.AllowUserToAddRows = false;
         grid.AllowUserToDeleteRows = false;
         grid.AllowUserToResizeRows = false;
         grid.SelectionMode = DataGridViewSelectionMode.CellSelect;
         grid.ColumnHeadersDefaultCellStyle.BackColor = Theme.Background;
-        grid.ColumnHeadersDefaultCellStyle.Font = Theme.UiBold;
+        grid.ColumnHeadersDefaultCellStyle.ForeColor = Theme.Muted;
+        grid.ColumnHeadersDefaultCellStyle.Font =
+            new Font("Segoe UI", 8.5f, FontStyle.Bold);
+        grid.ColumnHeadersBorderStyle =
+            DataGridViewHeaderBorderStyle.Single;
         grid.EnableHeadersVisualStyles = false;
-        grid.RowTemplate.Height = 22;
+        grid.DefaultCellStyle.SelectionBackColor = Theme.AccentSoft;
+        grid.DefaultCellStyle.SelectionForeColor = Theme.Text;
+        grid.RowTemplate.Height = 23;
     }
 
     private sealed record ControlChoice(FrmControl Control)
@@ -172,14 +232,34 @@ public sealed class ObjectInspector : Panel
             $"{Control.Name}  ({Control.ShortType})";
     }
 
-    /// <summary>Re-read the session into selector + grids. Called
-    /// automatically on session Changed; hosts may call it too.</summary>
+    private void OnGridKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Control && e.KeyCode == Keys.F)
+        {
+            _propertySearch.Focus();
+            _propertySearch.SelectAll();
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>Re-read the session into header + selector + grids.
+    /// Called automatically on session Changed; hosts may call it.</summary>
     public void RefreshInspector()
     {
         RefreshObjectSelector();
+        RefreshHeader();
         if (!_propertyGrid.IsCurrentCellInEditMode)
             RefreshPropertyGrid();
         RefreshEventGrid();
+    }
+
+    private void RefreshHeader()
+    {
+        var control = _session?.PrimarySelection;
+        _headerName.Text = control?.Name ?? "Object Inspector";
+        _headerType.Text = control is null
+            ? "No component selected"
+            : control.TypeName;
     }
 
     private void RefreshObjectSelector()
@@ -223,52 +303,142 @@ public sealed class ObjectInspector : Panel
         bool Matches(string name) => filter.Length == 0 ||
             name.Contains(filter, StringComparison.OrdinalIgnoreCase);
 
+        var rows = _session.GetPropertyRows(control)
+            .Where(r => Matches(r.Descriptor.Name)).ToList();
+
+        // Name first, ungrouped (Delphi puts it in the header area;
+        // keeping the row makes rename discoverable).
         if (Matches("Name"))
         {
             var row = _propertyGrid.Rows[_propertyGrid.Rows.Add(
                 "Name", control.Name)];
             row.Tag = "Name";
             row.Cells[0].Style.Font = Theme.UiBold;
+            row.Cells[1].Style.Font = Theme.UiBold;
         }
-        foreach (var property in _session.GetPropertyRows(control))
+
+        foreach (var category in CategoryOrder)
         {
-            if (!Matches(property.Descriptor.Name)) continue;
-            var index = _propertyGrid.Rows.Add();
-            var row = _propertyGrid.Rows[index];
-            row.Tag = property.Descriptor.Name;
-            row.Cells[0].Value = property.Descriptor.Name;
-            if (!property.IsSet)
-                row.Cells[0].Style.ForeColor = Theme.Muted;
-            row.Cells[1] = ValueCell(property);
+            var inCategory = rows
+                .Where(r => r.Descriptor.EffectiveCategory == category)
+                .ToList();
+            if (inCategory.Count == 0) continue;
+            // While searching, collapsed categories still show hits.
+            var collapsed = filter.Length == 0 &&
+                            _collapsedCategories.Contains(category);
+            var headerRow = _propertyGrid.Rows[
+                _propertyGrid.Rows.Add(
+                    (collapsed ? "▸ " : "▾ ") + category, "")];
+            headerRow.Tag = "category:" + category;
+            headerRow.ReadOnly = true;
+            foreach (DataGridViewCell cell in headerRow.Cells)
+            {
+                cell.Style.BackColor = Theme.Background;
+                cell.Style.ForeColor = Theme.Muted;
+                cell.Style.Font =
+                    new Font("Segoe UI", 8.5f, FontStyle.Bold);
+                cell.Style.SelectionBackColor = Theme.Background;
+            }
+            if (collapsed) continue;
+            foreach (var property in inCategory)
+            {
+                var index = _propertyGrid.Rows.Add();
+                var row = _propertyGrid.Rows[index];
+                row.Tag = property.Descriptor.Name;
+                row.Cells[0].Value = "    " + property.Descriptor.Name;
+                if (!property.IsSet)
+                    row.Cells[0].Style.ForeColor = Theme.Muted;
+                row.Cells[1] = ValueCell(property);
+                // Modified (explicitly set) values are bold, VS-style.
+                if (property.IsSet)
+                    row.Cells[1].Style.Font = Theme.UiBold;
+            }
         }
     }
 
     private static DataGridViewCell ValueCell(PropertyRow property)
     {
         var descriptor = property.Descriptor;
-        if (descriptor.Kind is PropertyKind.Boolean or PropertyKind.Enum)
+        switch (descriptor.Kind)
         {
-            var cell = new DataGridViewComboBoxCell
+            case PropertyKind.Boolean:
+            case PropertyKind.Enum:
             {
-                FlatStyle = FlatStyle.Flat,
-            };
-            cell.Items.Add("");
-            if (descriptor.Kind == PropertyKind.Boolean)
-            {
-                cell.Items.Add("True");
-                cell.Items.Add("False");
+                var cell = new DataGridViewComboBoxCell
+                {
+                    FlatStyle = FlatStyle.Flat,
+                };
+                cell.Items.Add("");
+                if (descriptor.Kind == PropertyKind.Boolean)
+                {
+                    cell.Items.Add("True");
+                    cell.Items.Add("False");
+                }
+                else if (descriptor.Choices is not null)
+                {
+                    for (var i = 0; i < descriptor.Choices.Length; i++)
+                        cell.Items.Add(descriptor.ChoiceText(i));
+                }
+                if (!cell.Items.Contains(property.Text))
+                    cell.Items.Add(property.Text);
+                cell.Value = property.Text;
+                return cell;
             }
-            else if (descriptor.Choices is not null)
-            {
-                for (var i = 0; i < descriptor.Choices.Length; i++)
-                    cell.Items.Add(descriptor.ChoiceText(i));
-            }
-            if (!cell.Items.Contains(property.Text))
-                cell.Items.Add(property.Text);
-            cell.Value = property.Text;
-            return cell;
+            case PropertyKind.Integer:
+            case PropertyKind.Number:
+                return new DataGridViewNumericUpDownCell
+                {
+                    Value = property.Text,
+                    DecimalPlaces =
+                        descriptor.Kind == PropertyKind.Number ? 4 : 0,
+                };
+            default:
+                return new DataGridViewTextBoxCell { Value = property.Text };
         }
-        return new DataGridViewTextBoxCell { Value = property.Text };
+    }
+
+    private void OnPropertyCellClick(object? sender,
+        DataGridViewCellEventArgs e)
+    {
+        if (e.RowIndex < 0) return;
+        if (_propertyGrid.Rows[e.RowIndex].Tag is string tag &&
+            tag.StartsWith("category:", StringComparison.Ordinal))
+        {
+            var category = tag["category:".Length..];
+            if (!_collapsedCategories.Remove(category))
+                _collapsedCategories.Add(category);
+            RefreshPropertyGrid();
+        }
+    }
+
+    /// <summary>Color swatch in front of color values.</summary>
+    private void OnPropertyCellPainting(object? sender,
+        DataGridViewCellPaintingEventArgs e)
+    {
+        if (e.RowIndex < 0 || e.ColumnIndex != 1 ||
+            _session?.PrimarySelection is not { } control ||
+            _propertyGrid.Rows[e.RowIndex].Tag is not string name)
+            return;
+        var descriptor = ControlCatalog.FindProperty(control.ShortType, name);
+        if (descriptor?.Kind != PropertyKind.Color ||
+            control.GetInt(name) is not { } ole)
+            return;
+        e.PaintBackground(e.CellBounds, true);
+        if (e.Graphics is null || e.CellStyle is null) return;
+        var swatch = new Rectangle(e.CellBounds.X + 4,
+            e.CellBounds.Y + 4, 14, e.CellBounds.Height - 9);
+        using (var brush = new SolidBrush(
+                   VB7.WinForms.VbConvert.FromOle(ole)))
+            e.Graphics.FillRectangle(brush, swatch);
+        using (var pen = new Pen(Theme.Border))
+            e.Graphics.DrawRectangle(pen, swatch);
+        var textRect = new Rectangle(swatch.Right + 5, e.CellBounds.Y,
+            e.CellBounds.Width - swatch.Width - 12, e.CellBounds.Height);
+        TextRenderer.DrawText(e.Graphics,
+            e.Value?.ToString() ?? "", e.CellStyle.Font, textRect,
+            e.CellStyle.ForeColor,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+        e.Handled = true;
     }
 
     private void OnPropertyEdited(object? sender, DataGridViewCellEventArgs e)
@@ -277,7 +447,9 @@ public sealed class ObjectInspector : Panel
         var control = _session.PrimarySelection;
         if (control is null) return;
         var row = _propertyGrid.Rows[e.RowIndex];
-        if (row.Tag is not string name) return;
+        if (row.Tag is not string name ||
+            name.StartsWith("category:", StringComparison.Ordinal))
+            return;
         var text = row.Cells[1].Value?.ToString() ?? "";
         try
         {
@@ -300,15 +472,48 @@ public sealed class ObjectInspector : Panel
         var row = _propertyGrid.Rows[e.RowIndex];
         if (row.Tag is not string name) return;
         var descriptor = ControlCatalog.FindProperty(control.ShortType, name);
-        if (descriptor?.Kind != PropertyKind.Color) return;
-        using var dialog = new ColorDialog { FullOpen = true };
-        if (control.GetInt(name) is { } ole)
-            dialog.Color = VB7.WinForms.VbConvert.FromOle(ole);
-        if (dialog.ShowDialog(FindForm()) == DialogResult.OK)
+        if (descriptor?.Kind == PropertyKind.Color)
         {
-            var color = dialog.Color;
-            _session.SetPropertyFromText(control, name,
-                $"#{color.R:X2}{color.G:X2}{color.B:X2}");
+            using var dialog = new ColorDialog { FullOpen = true };
+            if (control.GetInt(name) is { } ole)
+                dialog.Color = VB7.WinForms.VbConvert.FromOle(ole);
+            if (dialog.ShowDialog(FindForm()) == DialogResult.OK)
+            {
+                var color = dialog.Color;
+                _session.SetPropertyFromText(control, name,
+                    $"#{color.R:X2}{color.G:X2}{color.B:X2}");
+            }
+        }
+        else if (descriptor?.Kind == PropertyKind.Font)
+        {
+            using var dialog = new FontDialog { ShowEffects = true };
+            var font = control.GetProperty("Font");
+            if (font is { IsBlock: true })
+            {
+                var style = FontStyle.Regular;
+                if ((font.GetSubNumber("Bold") ?? 0) != 0)
+                    style |= FontStyle.Bold;
+                if ((font.GetSubNumber("Italic") ?? 0) != 0)
+                    style |= FontStyle.Italic;
+                if ((font.GetSubNumber("Underline") ?? 0) != 0)
+                    style |= FontStyle.Underline;
+                if ((font.GetSubNumber("Strikethrough") ?? 0) != 0)
+                    style |= FontStyle.Strikeout;
+                try
+                {
+                    dialog.Font = new Font(
+                        font.GetSubString("Name") ?? "Segoe UI",
+                        (float)(font.GetSubNumber("Size") ?? 9), style);
+                }
+                catch { /* keep dialog default */ }
+            }
+            if (dialog.ShowDialog(FindForm()) == DialogResult.OK)
+            {
+                var chosen = dialog.Font;
+                _session.SetFont(control, chosen.Name, chosen.Size,
+                    chosen.Bold, chosen.Italic, chosen.Underline,
+                    chosen.Strikeout);
+            }
         }
     }
 
@@ -316,15 +521,128 @@ public sealed class ObjectInspector : Panel
     {
         _eventGrid.Rows.Clear();
         if (_session?.PrimarySelection is not { } control) return;
+        var filter = _propertySearch.Text.Trim();
         foreach (var row in _session.GetEventRows(control))
         {
+            if (filter.Length > 0 &&
+                !row.Descriptor.Name.Contains(filter,
+                    StringComparison.OrdinalIgnoreCase))
+                continue;
             var index = _eventGrid.Rows.Add(
                 row.Descriptor.Name + (row.Descriptor.IsDefault ? " ★" : ""),
                 row.HandlerName,
                 row.Exists ? "●" : "");
             _eventGrid.Rows[index].Tag = row;
             if (row.Exists)
-                _eventGrid.Rows[index].Cells[2].Style.ForeColor = Theme.Accent;
+            {
+                _eventGrid.Rows[index].Cells[1].Style.Font = Theme.UiBold;
+                _eventGrid.Rows[index].Cells[2].Style.ForeColor =
+                    Theme.Accent;
+            }
+            else
+            {
+                _eventGrid.Rows[index].Cells[1].Style.ForeColor =
+                    Theme.Muted;
+            }
         }
+    }
+}
+
+/// <summary>Numeric spin editor cell for Integer/Number properties
+/// (VS-style up/down in the value column). Value stays text so the
+/// session's VB6 number parsing remains the single validator.</summary>
+internal sealed class DataGridViewNumericUpDownCell : DataGridViewTextBoxCell
+{
+    public int DecimalPlaces { get; set; }
+
+    public override Type EditType => typeof(NumericUpDownEditingControl);
+    public override Type ValueType => typeof(string);
+    public override object DefaultNewRowValue => "";
+
+    public override void InitializeEditingControl(int rowIndex,
+        object? initialFormattedValue,
+        DataGridViewCellStyle dataGridViewCellStyle)
+    {
+        base.InitializeEditingControl(rowIndex, initialFormattedValue,
+            dataGridViewCellStyle);
+        if (DataGridView?.EditingControl is NumericUpDownEditingControl editor)
+        {
+            editor.DecimalPlaces = DecimalPlaces;
+            editor.Increment = DecimalPlaces > 0 ? 0.1m : 1m;
+            editor.Minimum = -100000000m;
+            editor.Maximum = 100000000m;
+            editor.Text = initialFormattedValue?.ToString() ?? "";
+            if (decimal.TryParse(editor.Text,
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var value))
+                editor.Value = Math.Clamp(value, editor.Minimum,
+                    editor.Maximum);
+        }
+    }
+
+    protected override object? GetValue(int rowIndex) =>
+        base.GetValue(rowIndex)?.ToString() ?? "";
+}
+
+internal sealed class NumericUpDownEditingControl :
+    NumericUpDown, IDataGridViewEditingControl
+{
+    private bool _valueChanged;
+
+    public DataGridView? EditingControlDataGridView { get; set; }
+    public int EditingControlRowIndex { get; set; }
+    public bool EditingControlValueChanged
+    {
+        get => _valueChanged;
+        set => _valueChanged = value;
+    }
+    public Cursor EditingPanelCursor => Cursors.IBeam;
+    // WinForms reference assemblies annotate this setter
+    // inconsistently; the implementation is null-safe either way.
+#pragma warning disable CS8769
+    object IDataGridViewEditingControl.EditingControlFormattedValue
+    {
+        get => GetEditingControlFormattedValue(
+            DataGridViewDataErrorContexts.Formatting);
+        set => Text = value?.ToString() ?? "";
+    }
+#pragma warning restore CS8769
+    public bool RepositionEditingControlOnValueChange => false;
+
+    public object GetEditingControlFormattedValue(
+        DataGridViewDataErrorContexts context) =>
+        Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    public void PrepareEditingControlForEdit(bool selectAll)
+    {
+        if (selectAll) Select(0, Text.Length);
+    }
+
+    public bool EditingControlWantsInputKey(Keys keyData,
+        bool dataGridViewWantsInputKey) =>
+        keyData is Keys.Up or Keys.Down or Keys.Left or Keys.Right ||
+        !dataGridViewWantsInputKey;
+
+    public void ApplyCellStyleToEditingControl(
+        DataGridViewCellStyle dataGridViewCellStyle)
+    {
+        Font = dataGridViewCellStyle.Font;
+        ForeColor = dataGridViewCellStyle.ForeColor;
+        BackColor = dataGridViewCellStyle.BackColor;
+    }
+
+    protected override void OnValueChanged(EventArgs e)
+    {
+        base.OnValueChanged(e);
+        _valueChanged = true;
+        EditingControlDataGridView?.NotifyCurrentCellDirty(true);
+    }
+
+    protected override void OnTextChanged(EventArgs e)
+    {
+        base.OnTextChanged(e);
+        _valueChanged = true;
+        EditingControlDataGridView?.NotifyCurrentCellDirty(true);
     }
 }

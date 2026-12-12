@@ -100,8 +100,14 @@ try
         }
     }
 
+    // Version information (VB6 Make tab). Auto-increment computes
+    // the next revision up front so the exe carries it, but the
+    // .vbp is only rewritten after a successful build.
+    var version = project.Version;
+    if (version is not null && project.AutoIncrementVersion)
+        version = version.Incremented();
     var result = VbCompiler.CompileProject(project.Inputs, project.AssemblyName,
-        new CompileOptions(winForms, startupForm));
+        new CompileOptions(winForms, startupForm, Version: version));
     var csPath = BuildOutputLayout.GeneratedSourcePath(
         inputPath, outDir, project.AssemblyName, keepGenerated);
     Directory.CreateDirectory(Path.GetDirectoryName(csPath)!);
@@ -118,6 +124,7 @@ try
         Console.WriteLine($"generated: {csPath}");
         await PublishDeployment(deploy, inputPath, project.AssemblyName,
             result.GeneratedCSharp, outDir);
+        await PersistIncrementedVersion(inputPath, project, version);
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
         return 0;
     }
@@ -158,6 +165,11 @@ try
         Console.WriteLine($"runtime:   {runtimeDest}  {new FileInfo(runtimeDest).Length:N0} bytes");
         Console.WriteLine($"run:       dotnet {dllPath}");
     }
+    await PersistIncrementedVersion(inputPath, project, version);
+    if (version is not null)
+        Console.WriteLine($"version:   {version.FileVersionText}" +
+            (project.AutoIncrementVersion
+                ? " (auto-incremented, .vbp updated)" : ""));
     return 0;
 }
 catch (CompileException ex)
@@ -182,7 +194,8 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
         return new ProjectInputs(
             new List<ModuleInput> { new(source, name, kind) }, name,
             StartupForm: null, StartupIsSubMain: false,
-            DeploymentMode.FrameworkDependent, KeepGenerated: false);
+            DeploymentMode.FrameworkDependent, KeepGenerated: false,
+            Version: null, AutoIncrementVersion: false);
     }
 
     // .vbp project file: Form=Form1.frm / Module=Mod1; Mod1.bas /
@@ -195,6 +208,9 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     var startupIsSubMain = false;
     var deployment = DeploymentMode.FrameworkDependent;
     var keepGenerated = false;
+    var version = new VersionInfo();
+    var hasVersionKeys = false;
+    var autoIncrementVersion = false;
     foreach (var rawLine in await File.ReadAllLinesAsync(inputPath))
     {
         var line = rawLine.Trim();
@@ -218,6 +234,43 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
                 // output folder instead of obj/.
                 keepGenerated = value is "1" or "-1" ||
                     value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                break;
+            case "majorver" or "minorver" or "revisionver":
+                if (int.TryParse(value, out var versionNumber))
+                {
+                    hasVersionKeys = true;
+                    version = key.ToLowerInvariant() switch
+                    {
+                        "majorver" => version with { Major = versionNumber },
+                        "minorver" => version with { Minor = versionNumber },
+                        _ => version with { Revision = versionNumber },
+                    };
+                }
+                break;
+            case "versioncomments" or "versioncompanyname" or
+                 "versionfiledescription" or "versionlegalcopyright" or
+                 "versionlegaltrademarks" or "versionproductname" or
+                 "vb7productversion":
+                hasVersionKeys = true;
+                version = key.ToLowerInvariant() switch
+                {
+                    "versioncomments" => version with { Comments = value },
+                    "versioncompanyname" => version with { Company = value },
+                    "versionfiledescription" =>
+                        version with { FileDescription = value },
+                    "versionlegalcopyright" =>
+                        version with { Copyright = value },
+                    "versionlegaltrademarks" =>
+                        version with { Trademark = value },
+                    "versionproductname" =>
+                        version with { ProductName = value },
+                    _ => version with { ProductVersion = value },
+                };
+                break;
+            case "vb7autoincrementversion":
+                autoIncrementVersion = value is "1" or "-1" ||
+                    value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                hasVersionKeys = true;
                 break;
             case "startup":
                 if (value.Equals("Sub Main", StringComparison.OrdinalIgnoreCase))
@@ -254,7 +307,8 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     if (inputs.Count == 0)
         throw new CompileException($"No Form/Module/Class entries in {inputPath}");
     return new ProjectInputs(inputs, assemblyName, startupForm,
-        startupIsSubMain, deployment, keepGenerated);
+        startupIsSubMain, deployment, keepGenerated,
+        hasVersionKeys ? version : null, autoIncrementVersion);
 }
 
 static string ResolveProjectFile(string projectDir, string value)
@@ -384,6 +438,40 @@ static string? FindDotnet()
     return null;
 }
 
+/// <summary>After a successful build with auto-increment on, write
+/// the incremented RevisionVer back to the .vbp (other lines kept
+/// verbatim; the key is appended when absent).</summary>
+static async Task PersistIncrementedVersion(string inputPath,
+    ProjectInputs project, VersionInfo? version)
+{
+    if (version is null || !project.AutoIncrementVersion ||
+        !inputPath.EndsWith(".vbp", StringComparison.OrdinalIgnoreCase))
+        return;
+    var lines = (await File.ReadAllTextAsync(inputPath))
+        .Replace("\r\n", "\n").Split('\n').ToList();
+    var replaced = false;
+    for (var i = 0; i < lines.Count; i++)
+    {
+        var eq = lines[i].IndexOf('=');
+        if (eq > 0 && lines[i][..eq].Trim().Equals("RevisionVer",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            lines[i] = "RevisionVer=" + version.Revision;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced)
+    {
+        if (lines.Count > 0 && lines[^1] == "")
+            lines.Insert(lines.Count - 1, "RevisionVer=" + version.Revision);
+        else
+            lines.Add("RevisionVer=" + version.Revision);
+    }
+    await File.WriteAllTextAsync(inputPath, string.Join("\n", lines));
+}
+
 sealed record ProjectInputs(List<ModuleInput> Inputs, string AssemblyName,
     string? StartupForm, bool StartupIsSubMain, DeploymentMode Deployment,
-    bool KeepGenerated);
+    bool KeepGenerated, VersionInfo? Version, bool AutoIncrementVersion);
+

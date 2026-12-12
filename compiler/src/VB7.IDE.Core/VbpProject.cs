@@ -103,6 +103,39 @@ public sealed class VbpProject
     /// holds only runnable files, and no key is written.</summary>
     public bool KeepGenerated { get; set; }
 
+    /// <summary>Version information (VB6 Make tab): MajorVer /
+    /// MinorVer / RevisionVer + Version* strings, plus the VB7
+    /// extensions VB7ProductVersion and VB7AutoIncrementVersion.
+    /// Default 1.0.0 with no strings writes no keys, so a default
+    /// project's .vbp stays plain VB6.</summary>
+    public VersionInfo Version { get; set; } = new();
+
+    /// <summary>Auto-increment RevisionVer on each successful
+    /// Make/Build (VB7AutoIncrementVersion=1; VB6's Auto Increment
+    /// checkbox). Default off: no key written.</summary>
+    public bool AutoIncrementVersion { get; set; }
+
+    // Set when the version fields were edited in the IDE, so even
+    // values equal to the defaults get written on save.
+    private bool _versionTouched;
+
+    public void SetVersion(VersionInfo version, bool autoIncrement)
+    {
+        if (Version != version || AutoIncrementVersion != autoIncrement)
+            _versionTouched = true;
+        Version = version;
+        AutoIncrementVersion = autoIncrement;
+    }
+
+    /// <summary>Revision +1 (auto-increment after a successful
+    /// build; vb7c does the same to the file, this keeps the IDE
+    /// model in sync).</summary>
+    public void IncrementRevision()
+    {
+        Version = Version.Incremented();
+        _versionTouched = true;
+    }
+
     public List<ProjectItem> Items { get; } = new();
 
     public static VbpProject Parse(string text)
@@ -140,6 +173,74 @@ public sealed class VbpProject
                     line.OriginalValue = unquoted;
                     line.Quoted = value.StartsWith('"');
                     project.KeepGenerated = keepGenerated;
+                    break;
+                case "majorver" or "minorver" or "revisionver"
+                    when seenKeys.Add(key) &&
+                         int.TryParse(unquoted, out var versionNumber):
+                {
+                    var canonical = key.ToLowerInvariant() switch
+                    {
+                        "majorver" => "MajorVer",
+                        "minorver" => "MinorVer",
+                        _ => "RevisionVer",
+                    };
+                    line.Key = canonical;
+                    line.OriginalValue = unquoted;
+                    project.Version = canonical switch
+                    {
+                        "MajorVer" => project.Version with
+                            { Major = versionNumber },
+                        "MinorVer" => project.Version with
+                            { Minor = versionNumber },
+                        _ => project.Version with
+                            { Revision = versionNumber },
+                    };
+                    break;
+                }
+                case "versioncomments" or "versioncompanyname" or
+                     "versionfiledescription" or "versionlegalcopyright" or
+                     "versionlegaltrademarks" or "versionproductname" or
+                     "vb7productversion"
+                    when seenKeys.Add(key):
+                {
+                    var canonical = key.ToLowerInvariant() switch
+                    {
+                        "versioncomments" => "VersionComments",
+                        "versioncompanyname" => "VersionCompanyName",
+                        "versionfiledescription" => "VersionFileDescription",
+                        "versionlegalcopyright" => "VersionLegalCopyright",
+                        "versionlegaltrademarks" => "VersionLegalTrademarks",
+                        "versionproductname" => "VersionProductName",
+                        _ => "VB7ProductVersion",
+                    };
+                    line.Key = canonical;
+                    line.OriginalValue = unquoted;
+                    line.Quoted = value.StartsWith('"');
+                    project.Version = canonical switch
+                    {
+                        "VersionComments" => project.Version with
+                            { Comments = unquoted },
+                        "VersionCompanyName" => project.Version with
+                            { Company = unquoted },
+                        "VersionFileDescription" => project.Version with
+                            { FileDescription = unquoted },
+                        "VersionLegalCopyright" => project.Version with
+                            { Copyright = unquoted },
+                        "VersionLegalTrademarks" => project.Version with
+                            { Trademark = unquoted },
+                        "VersionProductName" => project.Version with
+                            { ProductName = unquoted },
+                        _ => project.Version with
+                            { ProductVersion = unquoted },
+                    };
+                    break;
+                }
+                case "vb7autoincrementversion"
+                    when seenKeys.Add(key) &&
+                         TryParseBool(unquoted, out var autoIncrement):
+                    line.Key = "VB7AutoIncrementVersion";
+                    line.OriginalValue = unquoted;
+                    project.AutoIncrementVersion = autoIncrement;
                     break;
                 case "name" or "startup" or "exename32"
                     when seenKeys.Add(key):
@@ -275,6 +376,19 @@ public sealed class VbpProject
                         ? null
                         : Deployment.CliName(),
                     "VB7KeepGenerated" => KeepGenerated ? "1" : null,
+                    "MajorVer" => Version.Major.ToString(),
+                    "MinorVer" => Version.Minor.ToString(),
+                    "RevisionVer" => Version.Revision.ToString(),
+                    "VersionComments" => NullIfEmpty(Version.Comments),
+                    "VersionCompanyName" => NullIfEmpty(Version.Company),
+                    "VersionFileDescription" =>
+                        NullIfEmpty(Version.FileDescription),
+                    "VersionLegalCopyright" => NullIfEmpty(Version.Copyright),
+                    "VersionLegalTrademarks" => NullIfEmpty(Version.Trademark),
+                    "VersionProductName" => NullIfEmpty(Version.ProductName),
+                    "VB7ProductVersion" => NullIfEmpty(Version.ProductVersion),
+                    "VB7AutoIncrementVersion" =>
+                        AutoIncrementVersion ? "1" : null,
                     _ => ExeName,
                 };
                 if (current is not null)
@@ -308,6 +422,39 @@ public sealed class VbpProject
             !emittedKeys.Contains("VB7KeepGenerated") &&
             !_lines.Any(l => l.Key == "VB7KeepGenerated"))
             output.Add("VB7KeepGenerated=1");
+        if (AutoIncrementVersion &&
+            !emittedKeys.Contains("VB7AutoIncrementVersion") &&
+            !_lines.Any(l => l.Key == "VB7AutoIncrementVersion"))
+            output.Add("VB7AutoIncrementVersion=1");
+        // Version keys: written when edited in the IDE or when any
+        // value differs from the 1.0.0/no-strings default.
+        if (_versionTouched || !Version.IsDefault)
+        {
+            void AddVersionKey(string key, string? value, bool quoted)
+            {
+                if (value is not null &&
+                    !emittedKeys.Contains(key) &&
+                    !_lines.Any(l => l.Key == key))
+                    output.Add(key + "=" + FormatValue(value, quoted));
+            }
+            AddVersionKey("MajorVer", Version.Major.ToString(), false);
+            AddVersionKey("MinorVer", Version.Minor.ToString(), false);
+            AddVersionKey("RevisionVer", Version.Revision.ToString(), false);
+            AddVersionKey("VersionComments",
+                NullIfEmpty(Version.Comments), true);
+            AddVersionKey("VersionCompanyName",
+                NullIfEmpty(Version.Company), true);
+            AddVersionKey("VersionFileDescription",
+                NullIfEmpty(Version.FileDescription), true);
+            AddVersionKey("VersionLegalCopyright",
+                NullIfEmpty(Version.Copyright), true);
+            AddVersionKey("VersionLegalTrademarks",
+                NullIfEmpty(Version.Trademark), true);
+            AddVersionKey("VersionProductName",
+                NullIfEmpty(Version.ProductName), true);
+            AddVersionKey("VB7ProductVersion",
+                NullIfEmpty(Version.ProductVersion), true);
+        }
 
         var text = string.Join(_newline, output);
         if (_trailingNewline && output.Count > 0) text += _newline;
@@ -323,6 +470,9 @@ public sealed class VbpProject
                value.Trim().Equals("false",
                    StringComparison.OrdinalIgnoreCase);
     }
+
+    private static string? NullIfEmpty(string? value) =>
+        string.IsNullOrEmpty(value) ? null : value;
 
     private static string FormatValue(string value, bool quoted) =>
         quoted || value.Contains(' ') ? $"\"{value}\"" : value;
