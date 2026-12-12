@@ -126,6 +126,10 @@ public static class DeploymentPublish
             <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
             <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
             <DebugType>none</DebugType>
+            <!-- Version info is already in the generated C# as
+                 assembly attributes (VB6 Make tab); SDK-generated
+                 attributes would duplicate them. -->
+            <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
             <WarningLevel>0</WarningLevel>
           </PropertyGroup>
           <ItemGroup>

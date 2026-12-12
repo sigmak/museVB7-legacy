@@ -1087,6 +1087,12 @@ internal sealed class MainForm : Form
         }
         using var dialog = new ProjectPropertiesDialog(_project);
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        if (dialog.Version is null)
+        {
+            ShowError("File version must be Major.Minor.Revision " +
+                      "(e.g. 1.0.0).");
+            return;
+        }
         try
         {
             _project.SetProjectName(dialog.ProjectName);
@@ -1094,6 +1100,8 @@ internal sealed class MainForm : Form
             _project.SetStartup(dialog.Startup);
             _project.SetDeployment(dialog.Deployment);
             _project.SetKeepGenerated(dialog.KeepGenerated);
+            _project.SetVersionInfo(dialog.Version,
+                dialog.AutoIncrementVersion);
             SetStatus("Project properties updated " +
                       "(Save All writes the .vbp).");
         }
@@ -1408,6 +1416,15 @@ internal sealed class MainForm : Form
                 return false;
             }
 
+            // vb7c already wrote the incremented RevisionVer to
+            // the .vbp; keep the IDE model in sync.
+            if (project.AutoIncrementVersionEnabled)
+            {
+                project.SyncAutoIncrementedVersion();
+                _output.AppendText(
+                    $"Version: {project.Project.Version.FileVersionText} " +
+                    "(auto-incremented)\r\n");
+            }
             var finalExe = FinalizeExe(project, command, outDir);
             if (finalExe is not null && File.Exists(finalExe))
             {

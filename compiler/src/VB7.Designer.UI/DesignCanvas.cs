@@ -24,6 +24,7 @@ public sealed class DesignCanvas : Panel
     private Panel _header = new();
     private Panel _menuBar = new();
     private Panel _client = new();
+    private Panel _tray = new();
     private readonly Dictionary<FrmControl, Control> _visuals = new();
     private readonly List<Control> _adornments = new();
     private readonly Dictionary<FrmControl, Panel> _frames = new();
@@ -116,11 +117,14 @@ public sealed class DesignCanvas : Panel
         var clientH = Math.Max(60, TwipsToPx(formBounds.Height));
         var topMenus = root.Children.Where(c => c.IsMenu).ToList();
         var menuH = topMenus.Count > 0 ? 24 : 0;
+        var trayControls = _session.Document.AllControls()
+            .Where(ControlCatalog.IsNonVisual).ToList();
+        var trayH = trayControls.Count > 0 ? 84 : 0;
 
         _surface = new Panel
         {
             Location = new Point(28, 28),
-            Size = new Size(clientW + 2, 30 + menuH + clientH + 1),
+            Size = new Size(clientW + 2, 30 + menuH + clientH + trayH + 1),
             BackColor = Theme.Surface,
             BorderStyle = BorderStyle.FixedSingle,
         };
@@ -205,6 +209,28 @@ public sealed class DesignCanvas : Panel
         };
         _surface.Controls.Add(_client);
 
+        // Component tray: non-visual components (NotifyIcon,
+        // dialogs) live here, VS-style, below the form surface.
+        _tray = new Panel
+        {
+            Location = new Point(1, 30 + menuH + clientH),
+            Size = new Size(clientW, trayH),
+            BackColor = Theme.Background,
+            Visible = trayH > 0,
+        };
+        if (trayH > 0)
+        {
+            _tray.Controls.Add(new Label
+            {
+                Text = "COMPONENT TRAY",
+                Font = new Font("Segoe UI", 7.5f, FontStyle.Bold),
+                ForeColor = Theme.Muted,
+                Location = new Point(8, 4),
+                AutoSize = true,
+            });
+            _surface.Controls.Add(_tray);
+        }
+
         AddVisuals(root, _client);
         Controls.Add(_surface);
         DrawAdornments();
@@ -229,11 +255,72 @@ public sealed class DesignCanvas : Panel
         foreach (var child in parent.Children.AsEnumerable().Reverse())
         {
             if (child.IsMenu) continue;
+            if (ControlCatalog.IsNonVisual(child))
+            {
+                var trayVisual = CreateVisual(child);
+                _visuals[child] = trayVisual;
+                _tray.Controls.Add(trayVisual);
+                continue;
+            }
+            if (ControlCatalog.IsStripItem(child))
+            {
+                // Real item inside the strip; no separate canvas
+                // visual (select it via the inspector selector).
+                if (parentVisual is ToolStrip strip)
+                {
+                    ToolStripItem item = child.ShortType == "ToolStripButton"
+                        ? new VbToolStripButton()
+                        : new VbToolStripStatusLabel();
+                    item.Text = (child.GetString("Caption") ?? child.Name)
+                        .Replace("&", "");
+                    item.Tag = child;
+                    strip.Items.Insert(0, item);
+                }
+                continue;
+            }
+            if (child.ShortType == "SplitterPanel" &&
+                parentVisual is SplitContainer split)
+            {
+                var panels = parent.Children
+                    .Where(c => c.ShortType == "SplitterPanel").ToList();
+                var panel = panels.IndexOf(child) == 1 ||
+                            child.Name.EndsWith("Panel2",
+                                StringComparison.OrdinalIgnoreCase)
+                    ? split.Panel2 : split.Panel1;
+                panel.Tag = child;
+                _visuals[child] = panel;
+                panel.MouseDown += (_, e) =>
+                    OnControlMouseDown(child, e, panel);
+                panel.DoubleClick += (_, _) => RequestDefaultHandler(child);
+                if (child.GetInt("BackColor") is { } panelBack)
+                    panel.BackColor = VbConvert.FromOle(panelBack);
+                AddVisuals(child, panel);
+                continue;
+            }
             var visual = CreateVisual(child);
             _visuals[child] = visual;
-            parentVisual.Controls.Add(visual);
-            if (ControlCatalog.IsContainer(child))
+            if (parentVisual is TabControl tabs && visual is TabPage page)
+                tabs.TabPages.Add(page);
+            else
+                parentVisual.Controls.Add(visual);
+            if (ControlCatalog.IsContainer(child) ||
+                child.ShortType is "TabControl" or "SplitContainer" or
+                    "ToolStrip" or "StatusStrip")
                 AddVisuals(child, visual);
+        }
+        // TabPages were added back-to-front above; restore file order.
+        if (parentVisual is TabControl tabControl)
+        {
+            var pages = parent.Children
+                .Where(c => c.ShortType == "TabPage")
+                .Select(c => _visuals.TryGetValue(c, out var v)
+                    ? v as TabPage : null)
+                .Where(p => p is not null).Cast<TabPage>().ToList();
+            tabControl.TabPages.Clear();
+            tabControl.TabPages.AddRange(pages.ToArray());
+            if (parent.GetInt("SelectedIndex") is { } selected &&
+                selected >= 0 && selected < pages.Count)
+                tabControl.SelectedIndex = selected;
         }
     }
 
@@ -256,16 +343,32 @@ public sealed class DesignCanvas : Panel
             "Shape" => new VbShape(),
             "Line" => new VbLine(),
             "DataGrid" => new VbDataGrid(),
-            _ => new Panel(), // Timer placeholder + anything unknown
+            "TreeView" => new VbTreeView(),
+            "ListView" => new VbListView(),
+            "TabControl" => new VbTabControl(),
+            "TabPage" => new VbTabPage(),
+            "DateTimePicker" => new VbDateTimePicker(),
+            "NumericUpDown" => new VbNumericUpDown(),
+            "RichTextBox" => new VbRichTextBox(),
+            "ProgressBar" => new VbProgressBar(),
+            "TrackBar" => new VbTrackBar(),
+            "MonthCalendar" => new VbMonthCalendar(),
+            "SplitContainer" => new VbSplitContainer(),
+            "ToolStrip" => new VbToolStrip(),
+            "StatusStrip" => new VbStatusStrip(),
+            _ => new Panel(), // Timer / tray placeholder + unknown
         };
         visual.Tag = control;
         visual.Font = FontFrom(control) ?? Theme.Ui;
         ApplyDesignProperties(control, visual);
         var bounds = _session.GetBounds(control);
-        visual.Bounds = new Rectangle(
-            TwipsToPx(bounds.Left), TwipsToPx(bounds.Top),
-            Math.Max(6, TwipsToPx(bounds.Width)),
-            Math.Max(6, TwipsToPx(bounds.Height)));
+        visual.Bounds = ControlCatalog.IsNonVisual(control)
+            ? new Rectangle(TwipsToPx(bounds.Left),
+                18 + TwipsToPx(bounds.Top), 92, 52)
+            : new Rectangle(
+                TwipsToPx(bounds.Left), TwipsToPx(bounds.Top),
+                Math.Max(6, TwipsToPx(bounds.Width)),
+                Math.Max(6, TwipsToPx(bounds.Height)));
         // Design-time: controls must not act (a Button must not click,
         // a TextBox must not take typing). Mouse gestures are ours.
         visual.MouseDown += (_, e) => OnControlMouseDown(control, e, visual);
@@ -283,6 +386,9 @@ public sealed class DesignCanvas : Panel
             case VbOptionButton optionButton:
                 optionButton.AutoCheck = false; break;
             case VbDataGrid dataGrid: dataGrid.ReadOnly = true; break;
+            case VbRichTextBox richText: richText.ReadOnly = true; break;
+            case VbTreeView tree: tree.LabelEdit = false; break;
+            case VbListView list: list.LabelEdit = false; break;
         }
         return visual;
     }
@@ -348,12 +454,97 @@ public sealed class DesignCanvas : Panel
             case VbDataGrid grid:
                 grid.Caption = caption ?? "";
                 break;
-            case Panel placeholder: // Timer
+            case VbTabPage page:
+                page.Caption = (caption ?? control.Name).Replace("&", "");
+                break;
+            case VbRichTextBox rich:
+                rich.Text = control.GetString("Text") ?? "";
+                break;
+            case VbProgressBar progress:
+                progress.Minimum = control.GetInt("Min") ?? 0;
+                progress.Maximum = Math.Max(progress.Minimum,
+                    control.GetInt("Max") ?? 100);
+                progress.Value = Math.Clamp(
+                    control.GetInt("Value") ?? 0,
+                    progress.Minimum, progress.Maximum);
+                break;
+            case VbTrackBar track:
+                track.Minimum = control.GetInt("Min") ?? 0;
+                track.Maximum = Math.Max(track.Minimum,
+                    control.GetInt("Max") ?? 10);
+                track.Value = Math.Clamp(control.GetInt("Value") ?? 0,
+                    track.Minimum, track.Maximum);
+                break;
+            case VbNumericUpDown numeric:
+                numeric.Minimum = control.GetNumber("Minimum") ?? 0;
+                numeric.Maximum = Math.Max(numeric.Minimum,
+                    control.GetNumber("Maximum") ?? 100);
+                numeric.Value = Math.Clamp(
+                    control.GetNumber("Value") ?? 0,
+                    numeric.Minimum, numeric.Maximum);
+                numeric.DecimalPlaces =
+                    control.GetInt("DecimalPlaces") ?? 0;
+                break;
+            case VbDateTimePicker picker:
+                picker.Format = (DateTimePickerFormat)Math.Clamp(
+                    control.GetInt("Format") ?? 0, 0, 3);
+                picker.ShowCheckBox =
+                    control.GetBool("ShowCheckBox") ?? false;
+                picker.ShowUpDown = control.GetBool("ShowUpDown") ?? false;
+                break;
+            case VbListView listView:
+                listView.View = (View)Math.Clamp(
+                    control.GetInt("View") ?? 0, 0, 4);
+                listView.GridLines = control.GetBool("GridLines") ?? false;
+                listView.CheckBoxes =
+                    control.GetBool("CheckBoxes") ?? false;
+                listView.FullRowSelect =
+                    control.GetBool("FullRowSelect") ?? false;
+                break;
+            case VbTreeView treeView:
+                treeView.CheckBoxes =
+                    control.GetBool("CheckBoxes") ?? false;
+                treeView.ShowLines = control.GetBool("ShowLines") ?? true;
+                treeView.ShowPlusMinus =
+                    control.GetBool("ShowPlusMinus") ?? true;
+                treeView.ShowRootLines =
+                    control.GetBool("ShowRootLines") ?? true;
+                break;
+            case VbTabControl tabControl:
+                tabControl.Alignment = (TabAlignment)Math.Clamp(
+                    control.GetInt("Alignment") ?? 0, 0, 3);
+                tabControl.Appearance = (TabAppearance)Math.Clamp(
+                    control.GetInt("Appearance") ?? 0, 0, 2);
+                break;
+            case VbSplitContainer splitContainer:
+                splitContainer.Orientation =
+                    (control.GetInt("Orientation") ?? 0) == 1
+                        ? Orientation.Horizontal
+                        : Orientation.Vertical;
+                if (control.GetInt("SplitterDistance") is { } distance)
+                    splitContainer.SplitterDistance = distance;
+                break;
+            case VbToolStrip toolStrip:
+                toolStrip.Dock = (DockStyle)Math.Clamp(
+                    control.GetInt("Dock") ?? 0, 0, 5);
+                break;
+            case VbStatusStrip statusStrip:
+                statusStrip.Dock = (DockStyle)Math.Clamp(
+                    control.GetInt("Dock") ?? 0, 0, 5);
+                break;
+            case VbMonthCalendar calendar:
+                calendar.ShowToday = control.GetBool("ShowToday") ?? true;
+                calendar.ShowWeekNumbers =
+                    control.GetBool("ShowWeekNumbers") ?? false;
+                break;
+            case Panel placeholder: // Timer / tray component
                 placeholder.BorderStyle = BorderStyle.FixedSingle;
                 placeholder.BackColor = Theme.AccentSoft;
                 var placeholderLabel = new Label
                 {
-                    Text = control.Name,
+                    Text = ControlCatalog.IsNonVisual(control)
+                        ? control.Name + "\n" + control.ShortType
+                        : control.Name,
                     Font = Theme.UiSmall,
                     ForeColor = Theme.Accent,
                     Dock = DockStyle.Fill,
@@ -393,11 +584,19 @@ public sealed class DesignCanvas : Panel
     {
         foreach (var (control, visual) in _visuals)
         {
+            if (control.ShortType is "TabPage" or "SplitterPanel")
+                continue; // parent layout owns these bounds
+            if (visual is ToolStrip or StatusStrip &&
+                visual.Dock != DockStyle.None)
+                continue;
             var bounds = _session.GetBounds(control);
-            visual.Bounds = new Rectangle(
-                TwipsToPx(bounds.Left), TwipsToPx(bounds.Top),
-                Math.Max(6, TwipsToPx(bounds.Width)),
-                Math.Max(6, TwipsToPx(bounds.Height)));
+            visual.Bounds = ControlCatalog.IsNonVisual(control)
+                ? new Rectangle(TwipsToPx(bounds.Left),
+                    18 + TwipsToPx(bounds.Top), 92, 52)
+                : new Rectangle(
+                    TwipsToPx(bounds.Left), TwipsToPx(bounds.Top),
+                    Math.Max(6, TwipsToPx(bounds.Width)),
+                    Math.Max(6, TwipsToPx(bounds.Height)));
         }
         var root = _session.Document.Root;
         var formBounds = _session.GetBounds(root);
@@ -406,7 +605,8 @@ public sealed class DesignCanvas : Panel
             Math.Max(80, TwipsToPx(formBounds.Width)),
             Math.Max(60, TwipsToPx(formBounds.Height)));
         _surface.Size = new Size(_client.Width + 2,
-            30 + menuH + _client.Height + 1);
+            30 + menuH + _client.Height +
+            (_tray.Visible ? _tray.Height : 0) + 1);
         _header.Width = _client.Width + 2;
     }
 
@@ -425,7 +625,9 @@ public sealed class DesignCanvas : Panel
 
         foreach (var control in _session.Selection)
         {
-            if (control.IsMenu) continue;
+            if (control.IsMenu ||
+                control.ShortType is "TabPage" or "SplitterPanel")
+                continue; // layout-owned; inspector shows selection
             var host = control.IsForm ? _surface
                 : _visuals.TryGetValue(control, out var v) ? v.Parent
                 : null;
@@ -483,7 +685,9 @@ public sealed class DesignCanvas : Panel
     private bool AdornmentsStale()
     {
         var selected = _session.Selection
-            .Where(c => !c.IsMenu).ToHashSet();
+            .Where(c => !c.IsMenu &&
+                        c.ShortType is not ("TabPage" or "SplitterPanel"))
+            .ToHashSet();
         return !selected.SetEquals(_frames.Keys);
     }
 
@@ -799,7 +1003,11 @@ public sealed class DesignCanvas : Panel
                 origin = candidateOrigin;
             }
         }
-        if (item.ShortType == "Menu")
+        if (item.ShortType == "Menu" ||
+            item.ShortType is "TabPage" or "ToolStripButton" or
+                "ToolStripStatusLabel" ||
+            ControlCatalog.IsNonVisual(
+                new FrmControl(item.TypeName, item.NameBase)))
             _session.AddControl(item);
         else
         {

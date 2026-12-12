@@ -289,7 +289,7 @@ Check("winforms unknown control type is a compile error", () =>
         VERSION 5.00
         Begin VB.Form Form1
            Caption = "X"
-           Begin MSComctlLib.TreeView tvw
+           Begin AcmeLib.Widget wdg
               Height = 300
               Left = 120
               Top = 120
@@ -307,7 +307,7 @@ Check("winforms unknown control type is a compile error", () =>
     }
     catch (CompileException ex)
     {
-        Assert(ex.Message.Contains("MSComctlLib.TreeView"), ex.Message);
+        Assert(ex.Message.Contains("AcmeLib.Widget"), ex.Message);
     }
 });
 

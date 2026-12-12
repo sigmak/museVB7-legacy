@@ -47,11 +47,44 @@ public sealed partial class CodeGen
             "shape" => "VB7.WinForms.VbShape",
             "line" => "VB7.WinForms.VbLine",
             "datagrid" => "VB7.WinForms.VbDataGrid",
+            // .NET controls (VB7.* designer types)
+            "treeview" => "VB7.WinForms.VbTreeView",
+            "listview" => "VB7.WinForms.VbListView",
+            "tabcontrol" => "VB7.WinForms.VbTabControl",
+            "tabpage" => "VB7.WinForms.VbTabPage",
+            "datetimepicker" => "VB7.WinForms.VbDateTimePicker",
+            "numericupdown" => "VB7.WinForms.VbNumericUpDown",
+            "richtextbox" => "VB7.WinForms.VbRichTextBox",
+            "progressbar" => "VB7.WinForms.VbProgressBar",
+            "trackbar" => "VB7.WinForms.VbTrackBar",
+            "monthcalendar" => "VB7.WinForms.VbMonthCalendar",
+            "splitcontainer" => "VB7.WinForms.VbSplitContainer",
+            "toolstrip" => "VB7.WinForms.VbToolStrip",
+            "statusstrip" => "VB7.WinForms.VbStatusStrip",
+            "toolstripbutton" => "VB7.WinForms.VbToolStripButton",
+            "toolstripstatuslabel" => "VB7.WinForms.VbToolStripStatusLabel",
+            "notifyicon" => "VB7.WinForms.VbNotifyIcon",
+            "openfiledialog" => "VB7.WinForms.VbOpenFileDialog",
+            "savefiledialog" => "VB7.WinForms.VbSaveFileDialog",
+            "folderbrowserdialog" => "VB7.WinForms.VbFolderBrowserDialog",
+            "colordialog" => "VB7.WinForms.VbColorDialog",
+            "fontdialog" => "VB7.WinForms.VbFontDialog",
             _ => null,
         };
 
     private static bool IsContainer(FrmControl control) =>
-        control.IsForm || control.ShortType is "Frame" or "PictureBox";
+        control.IsForm || control.ShortType is
+            "Frame" or "PictureBox" or "TabPage" or "SplitterPanel";
+
+    /// <summary>Non-visual components (component tray): instantiated
+    /// as fields, never added to a Controls collection.</summary>
+    private static bool IsNonVisual(FrmControl control) =>
+        control.ShortType is "NotifyIcon" or "OpenFileDialog" or
+            "SaveFileDialog" or "FolderBrowserDialog" or
+            "ColorDialog" or "FontDialog";
+
+    private static bool IsStripItem(FrmControl control) =>
+        control.ShortType is "ToolStripButton" or "ToolStripStatusLabel";
 
     /// <summary>Distinct controls by name, in designer order. Control
     /// arrays collapse to one entry (the first element).</summary>
@@ -60,7 +93,8 @@ public sealed partial class CodeGen
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var result = new List<FrmControl>();
         foreach (var control in designer.AllControls())
-            if (seen.Add(control.Name))
+            if (control.ShortType != "SplitterPanel" &&
+                seen.Add(control.Name))
                 result.Add(control);
         return result;
     }
@@ -73,13 +107,17 @@ public sealed partial class CodeGen
                 "WinForms codegen needs the .frm Begin/End block");
         var distinct = DistinctControls(designer);
         foreach (var control in designer.AllControls())
-            if (WrapperType(control) is null)
+            if (WrapperType(control) is null &&
+                control.ShortType != "SplitterPanel")
                 throw new CompileException(
                     $"Control type '{control.TypeName}' ({control.Name}) is not " +
-                    "supported by WinForms codegen yet (phase 3A mapping: " +
+                    "supported by WinForms codegen yet (VB6 mapping: " +
                     "Label/TextBox/CommandButton/CheckBox/OptionButton/ComboBox/" +
                     "ListBox/Frame/PictureBox/Image/Timer/HScrollBar/VScrollBar/" +
-                    "Menu/DataGrid/Shape/Line)");
+                    "Menu/DataGrid/Shape/Line; .NET mapping: VB7.TreeView/" +
+                    "ListView/TabControl/TabPage/DateTimePicker/NumericUpDown/" +
+                    "RichTextBox/ProgressBar/TrackBar/MonthCalendar/" +
+                    "SplitContainer/ToolStrip/StatusStrip/NotifyIcon/dialogs)");
 
         // VB6 default instance: Form2.Show / Form2.Caption use it;
         // after Unload the next reference creates a fresh instance.
@@ -92,7 +130,9 @@ public sealed partial class CodeGen
         sb.AppendLine();
 
         var hasMenus = designer.Root.Children.Any(c => c.IsMenu);
-        var hasToolTips = designer.AllControls().Any(c => c.HasProperty("ToolTipText"));
+        var hasToolTips = designer.AllControls().Any(c =>
+            c.HasProperty("ToolTipText") && !IsNonVisual(c) &&
+            !IsStripItem(c) && c.ShortType != "SplitterPanel");
         if (hasMenus)
             sb.AppendLine("    private System.Windows.Forms.MenuStrip __menuStrip = null!;");
         if (hasToolTips)
@@ -186,10 +226,24 @@ public sealed partial class CodeGen
         sb.AppendLine();
     }
 
-    private string TargetExpr(ModuleAst module, FrmControl control) =>
-        control.Index is { } index && ControlArraySize(module, control.Name) > 0
+    private string TargetExpr(ModuleAst module, FrmControl control)
+    {
+        if (control.ShortType == "SplitterPanel" &&
+            control.Parent is { } split)
+        {
+            var panels = split.Children
+                .Where(c => c.ShortType == "SplitterPanel").ToList();
+            var which = panels.IndexOf(control) == 1 ||
+                        control.Name.EndsWith("Panel2",
+                            StringComparison.OrdinalIgnoreCase)
+                ? "Panel2" : "Panel1";
+            return $"{TargetExpr(module, split)}.{which}";
+        }
+        return control.Index is { } index &&
+               ControlArraySize(module, control.Name) > 0
             ? $"{control.Name}[{index}]"
             : control.Name;
+    }
 
     private void AddChildren(StringBuilder sb, ModuleAst module,
         FrmControl parent, string pad)
@@ -209,6 +263,44 @@ public sealed partial class CodeGen
             }
             return;
         }
+
+        // .NET composite parents: children go to a specific
+        // collection, in file order (tab order / item order matter).
+        switch (parent.ShortType)
+        {
+            case "TabControl":
+                foreach (var child in parent.Children)
+                {
+                    if (child.ShortType == "TabPage")
+                        sb.AppendLine(pad + $"{TargetExpr(module, parent)}" +
+                            $".TabPages.Add({TargetExpr(module, child)});");
+                    else
+                        sb.AppendLine(pad + $"// {child.Name} ({child.TypeName}) " +
+                            "inside TabControl but not a TabPage: not added");
+                }
+                return;
+            case "SplitContainer":
+                foreach (var child in parent.Children)
+                    if (child.ShortType != "SplitterPanel")
+                        sb.AppendLine(pad + $"// {child.Name} ({child.TypeName}) " +
+                            "directly inside SplitContainer: put it in a " +
+                            "SplitterPanel; not added");
+                return; // panels are Panel1/Panel2; their children
+                        // were added by the recursion above
+            case "ToolStrip":
+            case "StatusStrip":
+                foreach (var child in parent.Children)
+                {
+                    if (IsStripItem(child))
+                        sb.AppendLine(pad + $"{TargetExpr(module, parent)}" +
+                            $".Items.Add({TargetExpr(module, child)});");
+                    else
+                        sb.AppendLine(pad + $"// {child.Name} ({child.TypeName}) " +
+                            $"inside {parent.ShortType} but not a strip item: not added");
+                }
+                return;
+        }
+
         if (!IsContainer(parent))
         {
             if (parent.Children.Count > 0)
@@ -218,7 +310,9 @@ public sealed partial class CodeGen
             return;
         }
 
-        var parentExpr = parent.IsForm ? "Controls" : $"{TargetExpr(module, parent)}.Controls";
+        var parentExpr = parent.IsForm
+            ? "Controls"
+            : $"{TargetExpr(module, parent)}.Controls";
         foreach (var child in parent.Children.AsEnumerable().Reverse())
         {
             if (child.IsMenu)
@@ -228,8 +322,14 @@ public sealed partial class CodeGen
                         $"Menu {child.Name} must be at form level in VB6");
                 continue; // added to the MenuStrip below, in file order
             }
-            if (child.ShortType == "Timer")
+            if (child.ShortType == "Timer" || IsNonVisual(child))
                 continue; // component, not a visual child
+            if (IsStripItem(child) || child.ShortType == "SplitterPanel")
+            {
+                sb.AppendLine(pad + $"// {child.Name} ({child.TypeName}) is not " +
+                    $"inside its {child.ShortType} parent: not added");
+                continue;
+            }
             sb.AppendLine(pad + $"{parentExpr}.Add({TargetExpr(module, child)});");
         }
         if (parent.IsForm)
@@ -406,7 +506,8 @@ public sealed partial class CodeGen
             if (property.IsBlock)
             {
                 if (name.Equals("Font", StringComparison.OrdinalIgnoreCase) &&
-                    shortType != "Timer")
+                    shortType != "Timer" && !IsNonVisual(control) &&
+                    !IsStripItem(control))
                     ApplyFont(sb, pad, target, property);
                 else
                     Unmapped(sb, pad, control, property);
@@ -415,7 +516,13 @@ public sealed partial class CodeGen
             switch (name.ToLowerInvariant())
             {
                 case "left": case "top": case "width": case "height":
-                    if (shortType != "Menu")
+                    // Non-visual: Left/Top are tray coordinates only.
+                    // Strip items / TabPage / SplitterPanel: parent
+                    // layout owns geometry, nothing to emit.
+                    if (shortType != "Menu" && !IsStripItem(control) &&
+                        shortType is not ("TabPage" or "SplitterPanel") &&
+                        (!IsNonVisual(control) ||
+                         name is "Left" or "Top"))
                         sb.AppendLine(pad + $"{target}.{Canonical(name)} = {control.GetInt(name)}; // twips");
                     break;
                 case "x1": case "y1": case "x2": case "y2":
@@ -423,42 +530,56 @@ public sealed partial class CodeGen
                     break;
                 case "caption":
                     if (shortType is "Label" or "CommandButton" or "CheckBox" or
-                        "OptionButton" or "Frame" or "Menu" or "DataGrid")
+                        "OptionButton" or "Frame" or "Menu" or "DataGrid" or
+                        "TabPage" or "ToolStripButton" or
+                        "ToolStripStatusLabel" or "NotifyIcon")
                         sb.AppendLine(pad + $"{target}.Caption = {StrLit(control.GetString(name) ?? "")};");
                     else
                         Unmapped(sb, pad, control, property);
                     break;
                 case "text":
-                    if (shortType is "TextBox" or "ComboBox")
+                    if (shortType is "TextBox" or "ComboBox" or "RichTextBox")
                         sb.AppendLine(pad + $"{target}.Text = {StrLit(control.GetString(name) ?? "")};");
                     else
                         Unmapped(sb, pad, control, property);
                     break;
                 case "enabled": case "visible":
-                    sb.AppendLine(pad + $"{target}.{Canonical(name)} = {BoolLit(control.GetBool(name))};");
+                    // Dialogs have neither; NotifyIcon only Visible.
+                    if (!IsNonVisual(control) ||
+                        (shortType == "NotifyIcon" && name == "Visible"))
+                        sb.AppendLine(pad + $"{target}.{Canonical(name)} = {BoolLit(control.GetBool(name))};");
                     break;
                 case "tabindex":
-                    if (shortType is not ("Menu" or "Timer"))
+                    if (shortType is not ("Menu" or "Timer") &&
+                        !IsNonVisual(control) && !IsStripItem(control))
                         sb.AppendLine(pad + $"{target}.TabIndex = {control.GetInt(name)};");
                     break;
                 case "tabstop":
-                    if (shortType is not ("Menu" or "Timer"))
+                    if (shortType is not ("Menu" or "Timer") &&
+                        !IsNonVisual(control) && !IsStripItem(control))
                         sb.AppendLine(pad + $"{target}.TabStop = {BoolLit(control.GetBool(name))};");
                     break;
                 case "backcolor": case "forecolor":
-                    if (shortType is not ("Menu" or "Timer"))
+                    if (shortType == "SplitterPanel")
+                        sb.AppendLine(pad + $"{target}.{Canonical(name)} = " +
+                            $"VB7.WinForms.VbConvert.FromOle({control.GetInt(name)}); // OLE color");
+                    else if (shortType is not ("Menu" or "Timer") &&
+                             !IsNonVisual(control) && !IsStripItem(control))
                         sb.AppendLine(pad + $"{target}.{Canonical(name)} = {control.GetInt(name)}; // OLE color");
                     break;
                 case "mousepointer":
-                    if (shortType is not ("Menu" or "Timer"))
+                    if (shortType is not ("Menu" or "Timer") &&
+                        !IsNonVisual(control) && !IsStripItem(control) &&
+                        shortType != "SplitterPanel")
                         sb.AppendLine(pad + $"{target}.MousePointer = {control.GetInt(name)};");
                     break;
                 case "tag":
-                    if (shortType != "Timer")
+                    if (shortType != "Timer" && !IsNonVisual(control))
                         sb.AppendLine(pad + $"{target}.Tag = {StrLit(control.GetString(name) ?? "")};");
                     break;
                 case "tooltiptext":
-                    if (shortType is not ("Menu" or "Timer"))
+                    if (shortType is not ("Menu" or "Timer") &&
+                        !IsNonVisual(control) && !IsStripItem(control))
                         sb.AppendLine(pad + $"__toolTip.SetToolTip({target}, {StrLit(control.GetString(name) ?? "")});");
                     break;
                 case "index":
@@ -466,13 +587,18 @@ public sealed partial class CodeGen
                 case "value":
                     if (shortType == "OptionButton")
                         sb.AppendLine(pad + $"{target}.Value = {BoolLit(control.GetBool(name))};");
-                    else if (shortType is "CheckBox" or "HScrollBar" or "VScrollBar")
+                    else if (shortType is "CheckBox" or "HScrollBar" or
+                             "VScrollBar" or "ProgressBar" or "TrackBar")
                         sb.AppendLine(pad + $"{target}.Value = {control.GetInt(name)};");
+                    else if (shortType == "NumericUpDown")
+                        sb.AppendLine(pad + $"{target}.Value = " +
+                            $"{(control.GetNumber(name) ?? 0).ToString("R", CultureInfo.InvariantCulture)};");
                     else
                         Unmapped(sb, pad, control, property);
                     break;
                 case "checked":
-                    if (shortType == "Menu")
+                    if (shortType is "Menu" or "ToolStripButton" or
+                        "DateTimePicker")
                         sb.AppendLine(pad + $"{target}.Checked = {BoolLit(control.GetBool(name))};");
                     else
                         Unmapped(sb, pad, control, property);
@@ -482,17 +608,19 @@ public sealed partial class CodeGen
                         sb.AppendLine(pad + $"{target}.Interval = {control.GetInt(name)};");
                     break;
                 case "min": case "max": case "smallchange": case "largechange":
-                    if (shortType is "HScrollBar" or "VScrollBar")
+                    if (shortType is "HScrollBar" or "VScrollBar" or
+                        "ProgressBar" or "TrackBar")
                         sb.AppendLine(pad + $"{target}.{Canonical(name)} = {control.GetInt(name)};");
                     else
                         Unmapped(sb, pad, control, property);
                     break;
                 case "multiline":
-                    if (shortType == "TextBox")
+                    if (shortType is "TextBox" or "RichTextBox" or "TabControl")
                         sb.AppendLine(pad + $"{target}.MultiLine = {BoolLit(control.GetBool(name))};");
                     break;
                 case "maxlength":
-                    if (shortType is "TextBox" or "ComboBox" && control.GetInt(name) is > 0)
+                    if (shortType is "TextBox" or "ComboBox" or "RichTextBox" &&
+                        control.GetInt(name) is > 0)
                         sb.AppendLine(pad + $"{target}.MaxLength = {control.GetInt(name)};");
                     break;
                 case "passwordchar":
@@ -503,7 +631,7 @@ public sealed partial class CodeGen
                     break;
                 }
                 case "locked":
-                    if (shortType == "TextBox")
+                    if (shortType is "TextBox" or "RichTextBox")
                         sb.AppendLine(pad + $"{target}.Locked = {BoolLit(control.GetBool(name))};");
                     break;
                 case "scrollbars":
@@ -515,6 +643,13 @@ public sealed partial class CodeGen
                             3 => "System.Windows.Forms.ScrollBars.Both",
                             _ => "System.Windows.Forms.ScrollBars.None",
                         }) + ";");
+                    else if (shortType == "RichTextBox")
+                        sb.AppendLine(pad + $"{target}.ScrollBars = " +
+                            "System.Windows.Forms.RichTextBoxScrollBars." +
+                            EnumName(control.GetInt(name) ?? 0,
+                                "None", "Horizontal", "Vertical", "Both",
+                                "ForcedHorizontal", "ForcedVertical",
+                                "ForcedBoth") + ";");
                     break;
                 case "alignment":
                     ApplyAlignment(sb, pad, target, control);
@@ -537,13 +672,18 @@ public sealed partial class CodeGen
                 case "style":
                     if (shortType == "ComboBox")
                         sb.AppendLine(pad + $"{target}.Style = {control.GetInt(name)}; // 0 combo, 1 simple, 2 dropdown list");
+                    else if (shortType == "ProgressBar")
+                        sb.AppendLine(pad + $"{target}.Style = " +
+                            "System.Windows.Forms.ProgressBarStyle." +
+                            EnumName(control.GetInt(name) ?? 0,
+                                "Blocks", "Continuous", "Marquee") + ";");
                     else if (shortType == "ListBox" && control.GetInt(name) == 1)
                         sb.AppendLine(pad + $"// {control.Name}.Style = 1 (checkbox list) not mapped; plain ListBox generated");
                     else if (control.GetInt(name) is not (null or 0))
                         Unmapped(sb, pad, control, property);
                     break;
                 case "sorted":
-                    if (shortType is "ListBox" or "ComboBox")
+                    if (shortType is "ListBox" or "ComboBox" or "TreeView")
                         sb.AppendLine(pad + $"{target}.Sorted = {BoolLit(control.GetBool(name))};");
                     break;
                 case "multiselect":
@@ -554,6 +694,9 @@ public sealed partial class CodeGen
                             2 => "System.Windows.Forms.SelectionMode.MultiExtended",
                             _ => "System.Windows.Forms.SelectionMode.One",
                         }) + ";");
+                    else if (shortType is "ListView" or "OpenFileDialog" or
+                             "SaveFileDialog")
+                        sb.AppendLine(pad + $"{target}.MultiSelect = {BoolLit(control.GetBool(name))};");
                     break;
                 case "integralheight":
                     if (shortType == "ListBox")
@@ -594,10 +737,149 @@ public sealed partial class CodeGen
                                   $"({FrmSerializer.FormatValue(property.Value)}) not loaded (documented limit)");
                     break;
                 default:
-                    Unmapped(sb, pad, control, property);
+                    if (!ApplyNetProperty(sb, pad, target, control, property))
+                        Unmapped(sb, pad, control, property);
                     break;
             }
         }
+    }
+
+    private static string EnumName(int value, params string[] names) =>
+        value >= 0 && value < names.Length ? names[value] : names[0];
+
+    /// <summary>Direct .NET property mappings for VB7.* controls:
+    /// same-name WinForms properties assigned from the .frm value.
+    /// Returns false when the property has no mapping (caller emits
+    /// the not-mapped comment — never a silent drop).</summary>
+    private bool ApplyNetProperty(StringBuilder sb, string pad,
+        string target, FrmControl control, FrmProperty property)
+    {
+        var name = property.Name;
+        var lower = name.ToLowerInvariant();
+        var shortType = control.ShortType;
+
+        // Enum-typed: (control, property) -> C# enum + value names in
+        // catalog order.
+        (string EnumType, string[] Names)? enumMap = (shortType, lower) switch
+        {
+            ("ListView", "view") => ("System.Windows.Forms.View",
+                new[] { "LargeIcon", "Details", "SmallIcon", "List", "Tile" }),
+            ("ListView", "sorting") => ("System.Windows.Forms.SortOrder",
+                new[] { "None", "Ascending", "Descending" }),
+            ("ListView", "headerstyle") =>
+                ("System.Windows.Forms.ColumnHeaderStyle",
+                 new[] { "None", "Nonclickable", "Clickable" }),
+            ("TabControl", "appearance") =>
+                ("System.Windows.Forms.TabAppearance",
+                 new[] { "Normal", "Buttons", "FlatButtons" }),
+            ("TabControl", "sizemode") =>
+                ("System.Windows.Forms.TabSizeMode",
+                 new[] { "Normal", "FillToRight", "Fixed" }),
+            ("DateTimePicker", "format") =>
+                ("System.Windows.Forms.DateTimePickerFormat",
+                 new[] { "Long", "Short", "Time", "Custom" }),
+            ("NumericUpDown", "updownalign") =>
+                ("System.Windows.Forms.LeftRightAlignment",
+                 new[] { "Right", "Left" }),
+            ("NumericUpDown", "textalign") =>
+                ("System.Windows.Forms.HorizontalAlignment",
+                 new[] { "Left", "Right", "Center" }),
+            ("TrackBar", "tickstyle") =>
+                ("System.Windows.Forms.TickStyle",
+                 new[] { "None", "TopLeft", "BottomRight", "Both" }),
+            ("TrackBar", "orientation") =>
+                ("System.Windows.Forms.Orientation",
+                 new[] { "Horizontal", "Vertical" }),
+            ("SplitContainer", "orientation") =>
+                ("System.Windows.Forms.Orientation",
+                 new[] { "Vertical", "Horizontal" }),
+            ("SplitContainer", "fixedpanel") =>
+                ("System.Windows.Forms.FixedPanel",
+                 new[] { "None", "Panel1", "Panel2" }),
+            ("ToolStrip", "dock") or ("StatusStrip", "dock") =>
+                ("System.Windows.Forms.DockStyle",
+                 new[] { "None", "Top", "Bottom", "Left", "Right", "Fill" }),
+            ("ToolStrip", "gripstyle") =>
+                ("System.Windows.Forms.ToolStripGripStyle",
+                 new[] { "Hidden", "Visible" }),
+            ("ToolStripButton", "displaystyle") or
+            ("ToolStripStatusLabel", "displaystyle") =>
+                ("System.Windows.Forms.ToolStripItemDisplayStyle",
+                 new[] { "None", "Text", "Image", "ImageAndText" }),
+            ("MonthCalendar", "firstdayofweek") =>
+                ("System.Windows.Forms.Day",
+                 new[] { "Default", "Monday", "Tuesday", "Wednesday",
+                         "Thursday", "Friday", "Saturday", "Sunday" }),
+            _ => null,
+        };
+        if (enumMap is { } map)
+        {
+            sb.AppendLine(pad + $"{target}.{Canonical(name)} = {map.EnumType}." +
+                EnumName(control.GetInt(name) ?? 0, map.Names) + ";");
+            return true;
+        }
+
+        var boolProps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CheckBoxes", "FullRowSelect", "HideSelection", "HotTracking",
+            "LabelEdit", "Scrollable", "ShowLines", "ShowPlusMinus",
+            "ShowRootLines", "GridLines", "ShowCheckBox", "ShowUpDown",
+            "ThousandsSeparator", "ReadOnly", "WordWrap", "DetectUrls",
+            "ShowToday", "ShowTodayCircle", "ShowWeekNumbers",
+            "IsSplitterFixed", "ShowItemToolTips", "SizingGrip",
+            "CheckOnClick", "Spring", "FullOpen", "AllowFullOpen",
+            "AnyColor", "SolidColorOnly", "ShowColor", "ShowEffects",
+            "ShowApply", "ShowHelp", "CheckFileExists", "CheckPathExists",
+            "RestoreDirectory", "OverwritePrompt", "ShowNewFolderButton",
+        };
+        if (boolProps.Contains(name))
+        {
+            sb.AppendLine(pad + $"{target}.{Canonical(name)} = " +
+                          $"{BoolLit(control.GetBool(name))};");
+            return true;
+        }
+
+        var intProps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Indent", "ItemHeight", "SelectedIndex", "DecimalPlaces",
+            "Step", "MarqueeAnimationSpeed", "TickFrequency",
+            "MaxSelectionCount", "SplitterDistance", "SplitterWidth",
+            "Panel1MinSize", "Panel2MinSize", "MinSize", "MaxSize",
+        };
+        if (intProps.Contains(name))
+        {
+            sb.AppendLine(pad + $"{target}.{Canonical(name)} = " +
+                          $"{control.GetInt(name)};");
+            return true;
+        }
+
+        if (lower is "minimum" or "maximum" or "increment" &&
+            shortType == "NumericUpDown")
+        {
+            sb.AppendLine(pad + $"{target}.{Canonical(name)} = " +
+                $"{(control.GetNumber(name) ?? 0).ToString("R", CultureInfo.InvariantCulture)};");
+            return true;
+        }
+
+        var stringProps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CustomFormat", "Title", "Filter", "FileName",
+            "InitialDirectory", "DefaultExt", "Description",
+            "SelectedPath",
+        };
+        if (stringProps.Contains(name))
+        {
+            sb.AppendLine(pad + $"{target}.{Canonical(name)} = " +
+                          $"{StrLit(control.GetString(name) ?? "")};");
+            return true;
+        }
+
+        if (lower == "color" && shortType == "ColorDialog")
+        {
+            sb.AppendLine(pad + $"{target}.Color = {control.GetInt(name)}; // OLE color");
+            return true;
+        }
+        return false;
     }
 
     private void ApplyAlignment(StringBuilder sb, string pad, string target,
@@ -621,6 +903,11 @@ public sealed partial class CodeGen
                     2 => "System.Windows.Forms.HorizontalAlignment.Center",
                     _ => "System.Windows.Forms.HorizontalAlignment.Left",
                 }) + ";");
+                break;
+            case "TabControl":
+                sb.AppendLine(pad + $"{target}.Alignment = " +
+                    "System.Windows.Forms.TabAlignment." +
+                    EnumName(value, "Top", "Bottom", "Left", "Right") + ";");
                 break;
             case "CheckBox":
             case "OptionButton":
@@ -647,6 +934,14 @@ public sealed partial class CodeGen
             case "Shape":
             case "Line":
                 sb.AppendLine(pad + $"{target}.BorderStyle = {value};");
+                break;
+            case "TreeView":
+            case "ListView":
+            case "RichTextBox":
+            case "SplitContainer":
+                sb.AppendLine(pad + $"{target}.BorderStyle = " +
+                    "System.Windows.Forms.BorderStyle." +
+                    EnumName(value, "None", "FixedSingle", "Fixed3D") + ";");
                 break;
             case "Frame":
                 if (value == 0)
@@ -696,6 +991,16 @@ public sealed partial class CodeGen
             "BeforeDelete", "AfterInsert", "BeforeInsert", "AfterUpdate",
             "BeforeUpdate", "ChangeComplete", "WillChangeData",
             "CurrentCellChanged", "KeyPressEvent",
+            // .NET control events (WinForms names as handler suffixes)
+            "AfterSelect", "AfterCheck", "BeforeSelect", "BeforeCheck",
+            "NodeMouseClick", "NodeMouseDoubleClick",
+            "SelectedIndexChanged", "ItemCheck", "ItemChecked",
+            "ColumnClick", "ItemActivate", "Selected", "Deselecting",
+            "ValueChanged", "CloseUp", "SelectionChanged", "LinkClicked",
+            "DateSelected", "DateChanged", "SplitterMoved",
+            "SplitterMoving", "ItemClicked", "CheckedChanged",
+            "BalloonTipClicked", "BalloonTipClosed", "MouseClick",
+            "MouseDoubleClick", "HelpRequest",
         };
 
     /// <summary>VB6 event -> WinForms event name for a control type,
@@ -716,12 +1021,45 @@ public sealed partial class CodeGen
             "resize" => "Resize",
             "change" => shortType switch
             {
-                "TextBox" or "ComboBox" or "Label" => "TextChanged",
+                "TextBox" or "ComboBox" or "Label" or "RichTextBox" =>
+                    "TextChanged",
                 "CheckBox" or "OptionButton" => "CheckedChanged",
-                "HScrollBar" or "VScrollBar" => "ValueChanged",
+                "HScrollBar" or "VScrollBar" or "NumericUpDown" or
+                "DateTimePicker" or "TrackBar" => "ValueChanged",
                 _ => null,
             },
-            "scroll" => shortType is "HScrollBar" or "VScrollBar" ? "Scroll" : null,
+            "scroll" => shortType is "HScrollBar" or "VScrollBar" or
+                "TrackBar" ? "Scroll" : null,
+            // .NET events pass through under their WinForms name.
+            "afterselect" => "AfterSelect",
+            "aftercheck" => "AfterCheck",
+            "beforeselect" => "BeforeSelect",
+            "beforecheck" => "BeforeCheck",
+            "nodemouseclick" => "NodeMouseClick",
+            "nodemousedoubleclick" => "NodeMouseDoubleClick",
+            "selectedindexchanged" => "SelectedIndexChanged",
+            "itemcheck" => "ItemCheck",
+            "itemchecked" => "ItemChecked",
+            "columnclick" => "ColumnClick",
+            "itemactivate" => "ItemActivate",
+            "selected" => "Selected",
+            "deselecting" => "Deselecting",
+            "valuechanged" => "ValueChanged",
+            "closeup" => "CloseUp",
+            "selectionchanged" => "SelectionChanged",
+            "linkclicked" => "LinkClicked",
+            "dateselected" => "DateSelected",
+            "datechanged" => "DateChanged",
+            "splittermoved" => "SplitterMoved",
+            "splittermoving" => "SplitterMoving",
+            "itemclicked" => "ItemClicked",
+            "checkedchanged" => "CheckedChanged",
+            "balloontipclicked" => "BalloonTipClicked",
+            "balloontipclosed" => "BalloonTipClosed",
+            "mouseclick" => "MouseClick",
+            "mousedoubleclick" => "MouseDoubleClick",
+            "helprequest" => shortType.EndsWith("Dialog")
+                ? "HelpRequest" : "HelpRequested",
             "dropdown" => shortType == "ComboBox" ? "DropDown" : null,
             "timer" => shortType == "Timer" ? "Tick" : null,
             "paint" => shortType is "PictureBox" or "Form" ? "Paint" : null,

@@ -426,6 +426,26 @@ public sealed class ProjectSession
         RaiseChanged();
     }
 
+    /// <summary>Version information (VB6 Make tab) + auto-increment
+    /// flag. Stored in the .vbp Version* keys; defaults write none.</summary>
+    public void SetVersionInfo(VersionInfo version, bool autoIncrement)
+    {
+        Project.SetVersion(version, autoIncrement);
+        RaiseChanged();
+    }
+
+    /// <summary>Keep the model in sync after vb7c auto-incremented
+    /// RevisionVer in the .vbp during a successful build.</summary>
+    public bool AutoIncrementVersionEnabled =>
+        Project.AutoIncrementVersion;
+
+    public void SyncAutoIncrementedVersion()
+    {
+        if (!Project.AutoIncrementVersion) return;
+        Project.IncrementRevision();
+        SaveProject();
+    }
+
     // ---- saving -------------------------------------------------------------
 
     public void SaveProject()
