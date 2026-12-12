@@ -69,7 +69,7 @@ public sealed partial class CodeGen
         "Len","Left","Right","Mid","Trim","LTrim","RTrim","UCase","LCase",
         "InStr","InStrRev","Replace","Split","Join","Space","String","Chr","Asc","StrReverse",
         "Val","Str","Hex","Oct","CStr","CInt","CLng","CDbl","CSng","CByte","CBool","CDate","CVar",
-        "IsNumeric","IsDate","IsNull","IsEmpty","IsArray","IsObject",
+        "IsNumeric","IsDate","IsNull","IsEmpty","IsArray","IsObject","VarType","TypeName",
         "Abs","Int","Fix","Sqr","Round","Sgn","Sin","Cos","Tan","Atn","Exp","Log","Rnd","Randomize",
         "Now","Date","Time","Year","Month","Day","Hour","Minute","Second","Weekday",
         "DateSerial","TimeSerial","DateAdd","DateDiff","Format",
@@ -90,6 +90,13 @@ public sealed partial class CodeGen
         ["vbBlack"] = "0", ["vbRed"] = "255", ["vbGreen"] = "65280",
         ["vbYellow"] = "65535", ["vbBlue"] = "16711680",
         ["vbMagenta"] = "16711935", ["vbCyan"] = "16776960", ["vbWhite"] = "16777215",
+        ["vbNullChar"] = "\"\\0\"", ["vbBack"] = "\"\\b\"",
+        ["vbFormFeed"] = "\"\\f\"", ["vbVerticalTab"] = "\"\\v\"",
+        ["vbMsgBoxHelpButton"] = "16384", ["vbMsgBoxSetForeground"] = "65536",
+        ["vbMsgBoxRight"] = "524288", ["vbMsgBoxRtlReading"] = "1048576",
+        ["vbDefaultButton1"] = "0", ["vbDefaultButton2"] = "256",
+        ["vbDefaultButton3"] = "512", ["vbDefaultButton4"] = "768",
+        ["vbApplicationModal"] = "0", ["vbSystemModal"] = "4096",
     };
 
     public CodeGen(List<ModuleAst> modules, CodeGenOptions? options = null)
@@ -182,7 +189,7 @@ public sealed partial class CodeGen
         VbTypeKind.String => "\"\"",
         VbTypeKind.Boolean => "false",
         VbTypeKind.Date => "VB7.VB.ZeroDate",
-        VbTypeKind.Variant => "\"\"",
+        VbTypeKind.Variant => "VB7.VB.Empty",
         VbTypeKind.Object => "null",
         VbTypeKind.UserType => IsClassType(t.Name) || IsFormType(t.Name)
             ? "null"
@@ -1740,11 +1747,8 @@ public sealed partial class CodeGen
         sb.AppendLine($"{pad}{GenExpr(call, ctx)};");
     }
 
-    private string BoolCode(Expr e, Ctx ctx)
-    {
-        var code = GenExpr(e, ctx);
-        return Infer(e, ctx).Kind == VbTypeKind.Boolean ? code : $"VB7.VB.CBool({code})";
-    }
+    private string BoolCode(Expr e, Ctx ctx) =>
+        $"VB7.VB.Truthy({GenExpr(e, ctx)})";
 
     private string CompareCode(string op, Expr left, Expr right, Ctx ctx,
         VbType? leftTypeOverride = null)
@@ -1965,8 +1969,15 @@ public sealed partial class CodeGen
         CallExpr c => InferCall(c, ctx),
         NewExpr n => new VbType(VbTypeKind.UserType, n.TypeName),
         UnaryExpr u => u.Op == "Not"
-            ? (Infer(u.Operand, ctx).Kind == VbTypeKind.Boolean ? VbType.Boolean : VbType.Long)
-            : Infer(u.Operand, ctx),
+            ? Infer(u.Operand, ctx).Kind switch
+              {
+                  VbTypeKind.Boolean => VbType.Boolean,
+                  VbTypeKind.Variant or VbTypeKind.Object => VbType.Variant,
+                  _ => VbType.Long,
+              }
+            : Infer(u.Operand, ctx).Kind is VbTypeKind.Variant or VbTypeKind.Object
+                ? VbType.Double
+                : Infer(u.Operand, ctx),
         BinaryExpr b => InferBinary(b, ctx),
         _ => VbType.Variant,
     };
@@ -1983,8 +1994,11 @@ public sealed partial class CodeGen
             var get = prop.Value.Group.FirstOrDefault(p => p.Kind == ProcKind.PropertyGet);
             if (get is not null) return get.ReturnType;
         }
+        if (string.Equals(n.Name, "Empty", StringComparison.OrdinalIgnoreCase))
+            return VbType.Variant;
         if (BuiltIns.Contains(n.Name)) return BuiltInReturnType(n.Name);
-        if (VbConstants.ContainsKey(n.Name)) return VbType.String;
+        if (VbConstants.TryGetValue(n.Name, out var constCode))
+            return constCode.StartsWith("\"") ? VbType.String : VbType.Long;
         if (_forms.ContainsKey(n.Name))
             return new VbType(VbTypeKind.UserType, n.Name);
         throw new CompileException($"Undeclared name '{n.Name}'");
@@ -2154,7 +2168,7 @@ public sealed partial class CodeGen
 
     private static VbType BuiltInReturnType(string name) => name.ToLowerInvariant() switch
     {
-        "len" or "instr" or "instrrev" or "asc" or "ubound" or "lbound" or
+        "asc" or "ubound" or "lbound" or
         "year" or "month" or "day" or "hour" or "minute" or "second" or "weekday" or "msgbox" or
         "freefile" or "rgb" or "qbcolor"
             => VbType.Long,
@@ -2162,16 +2176,22 @@ public sealed partial class CodeGen
         "eof" => VbType.Boolean,
         "cint" => VbType.Integer,
         "clng" => VbType.Long,
-        "cdbl" or "val" or "abs" or "int" or "fix" or "sqr" or "round" or "sgn" or
+        "cdbl" or "abs" or "int" or "fix" or "sqr" or "round" or "sgn" or
         "sin" or "cos" or "tan" or "atn" or "exp" or "log" or "rnd" => VbType.Double,
         "csng" => VbType.Single,
         "cbyte" => VbType.Byte,
         "cbool" or "isnumeric" or "isdate" or "isnull" or "isempty" or "isarray" or "isobject" => VbType.Boolean,
+        "vartype" => VbType.Long,
         "cdate" or "now" or "date" or "time" or "dateserial" or "timeserial" or "dateadd" => VbType.Date,
         "datediff" => VbType.Long,
         "split" => VbType.String with { IsArray = true },
         "array" => VbType.Variant with { IsArray = true },
-        "iif" or "choose" or "switch" or "cvar" => VbType.Variant,
+        // Null-propagating builtins may yield Null, so they are
+        // Variant-typed for codegen (assignment converts, IsNull works).
+        "iif" or "choose" or "switch" or "cvar" or "val" or "len"
+            or "instr" or "instrrev" or "left" or "right" or "mid"
+            or "trim" or "ltrim" or "rtrim" or "ucase" or "lcase"
+            or "replace" or "strreverse" => VbType.Variant,
         _ => VbType.String,
     };
 
@@ -2180,13 +2200,24 @@ public sealed partial class CodeGen
         if (b.Op == "TypeOfIs") return VbType.Boolean;
         var lt = Infer(b.Left, ctx);
         var rt = Infer(b.Right, ctx);
+        var variantish = lt.Kind is VbTypeKind.Variant or VbTypeKind.Object
+                         || rt.Kind is VbTypeKind.Variant or VbTypeKind.Object;
         return b.Op switch
         {
-            "&" => VbType.String,
-            "=" or "<>" or "<" or ">" or "<=" or ">=" or "Like" or "Is" or "TypeOfIs"
-                => VbType.Boolean,
+            "&" => VbType.Variant, // Concat may yield Null
+            "Like" => VbType.Variant,
+            "=" or "<>" or "<" or ">" or "<=" or ">=" =>
+                variantish ? VbType.Variant : VbType.Boolean,
+            "Is" or "TypeOfIs" => VbType.Boolean,
             "And" or "Or" or "Xor" or "Eqv" or "Imp" =>
-                lt.Kind == VbTypeKind.Boolean && rt.Kind == VbTypeKind.Boolean ? VbType.Boolean : VbType.Long,
+                variantish ? VbType.Variant
+                : lt.Kind == VbTypeKind.Boolean && rt.Kind == VbTypeKind.Boolean ? VbType.Boolean : VbType.Long,
+            "+" when lt.Kind == VbTypeKind.String && rt.Kind == VbTypeKind.String
+                => VbType.String,
+            "+" or "-" or "*" when variantish
+                || lt.Kind is VbTypeKind.String or VbTypeKind.Boolean or VbTypeKind.Date
+                || rt.Kind is VbTypeKind.String or VbTypeKind.Boolean or VbTypeKind.Date
+                => VbType.Variant,
             "/" or "^" or "\\" or "Mod" => VbType.Double,
             "+" when lt.Kind == VbTypeKind.String && rt.Kind == VbTypeKind.String => VbType.String,
             "+" when lt.Kind == VbTypeKind.Date || rt.Kind == VbTypeKind.Date => VbType.Date,
@@ -2235,7 +2266,8 @@ public sealed partial class CodeGen
 
     private static string LiteralCode(LiteralExpr lit) => lit.Value switch
     {
-        null => "null",
+        null => string.Equals(lit.Raw, "Empty", StringComparison.OrdinalIgnoreCase)
+            ? "VB7.VB.Empty" : "null",
         bool b => b ? "true" : "false",
         string s => "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"")
                               .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t") + "\"",
@@ -2264,6 +2296,8 @@ public sealed partial class CodeGen
             return prop.Value.Module == ctx.Module
                 ? n.Name
                 : $"{prop.Value.Module.Name}.{n.Name}";
+        if (string.Equals(n.Name, "Empty", StringComparison.OrdinalIgnoreCase))
+            return "VB7.VB.Empty";
         if (VbConstants.TryGetValue(n.Name, out var constant)) return constant;
         if (_forms.TryGetValue(n.Name, out var form))
             return $"{form.Name}.Default";
@@ -2379,6 +2413,24 @@ public sealed partial class CodeGen
                 return $"VB7.WinForms.VbDialogs.InputBox({GenPlainArgs(c, ctx)})";
             case "LoadPicture" when WinForms:
                 return $"VB7.WinForms.VbForms.LoadPicture({GenPlainArgs(c, ctx)})";
+            case "Len" or "VarType" or "TypeName" when c.Args.Count == 1 && c.Args[0].Value is not null:
+            {
+                var arg = c.Args[0].Value!;
+                var argType = Infer(arg, ctx);
+                var cast = argType.IsArray ? "" : argType.Kind switch
+                {
+                    VbTypeKind.Integer => "(short)",
+                    VbTypeKind.Long or VbTypeKind.EnumType => "(int)",
+                    VbTypeKind.Single => "(float)",
+                    VbTypeKind.Double => "(double)",
+                    VbTypeKind.Boolean => "(bool)",
+                    VbTypeKind.Byte => "(byte)",
+                    VbTypeKind.Date => "(System.DateTime)",
+                    VbTypeKind.Currency => "(decimal)",
+                    _ => "",
+                };
+                return $"VB7.VB.{canon}({cast}({GenExpr(arg, ctx)}))";
+            }
             case "InStr" when ctx.Module.OptionCompareText:
                 return $"VB7.VB.InStrCmp(true, {GenPlainArgs(c, ctx)})";
             case "UBound":
@@ -2550,15 +2602,26 @@ public sealed partial class CodeGen
     private string GenUnary(UnaryExpr u, Ctx ctx)
     {
         var code = GenExpr(u.Operand, ctx);
+        var kind = Infer(u.Operand, ctx).Kind;
         return u.Op switch
         {
-            "-" => $"checked(-({code}))",
-            "Not" => Infer(u.Operand, ctx).Kind == VbTypeKind.Boolean
-                ? $"!({code})"
-                : $"~(VB7.VB.CLng({code}))",
+            "-" => kind is VbTypeKind.Variant or VbTypeKind.Object
+                       or VbTypeKind.String or VbTypeKind.Boolean
+                ? $"VB7.VB.Neg({code})"
+                : $"checked(-({code}))",
+            "Not" => kind switch
+            {
+                VbTypeKind.Boolean => $"!({code})",
+                VbTypeKind.Variant or VbTypeKind.Object => $"VB7.VB.NotOp({code})",
+                _ => $"~(VB7.VB.CLng({code}))",
+            },
             _ => throw new CompileException($"Unsupported unary {u.Op}"),
         };
     }
+
+    private static bool IsNothingLiteral(Expr e) =>
+        e is LiteralExpr { Value: null } lit
+        && string.Equals(lit.Raw, "Nothing", StringComparison.OrdinalIgnoreCase);
 
     private string GenBinary(BinaryExpr b, Ctx ctx)
     {
@@ -2575,18 +2638,26 @@ public sealed partial class CodeGen
         var rt = Infer(b.Right, ctx);
         var l = GenExpr(b.Left, ctx);
         var r = GenExpr(b.Right, ctx);
+        var variantish = lt.Kind is VbTypeKind.Variant or VbTypeKind.Object
+                         || rt.Kind is VbTypeKind.Variant or VbTypeKind.Object;
         switch (b.Op)
         {
             case "&":
-                return $"(VB7.VB.CStr({l}) + VB7.VB.CStr({r}))";
+                return $"VB7.VB.Concat({l}, {r})";
             case "=" or "<>" or "<" or ">" or "<=" or ">=":
-                if (b.Right is LiteralExpr { Value: null } || b.Left is LiteralExpr { Value: null })
+                if (IsNothingLiteral(b.Right) || IsNothingLiteral(b.Left))
                 {
-                    var other = b.Right is LiteralExpr { Value: null } ? l : r;
+                    var other = IsNothingLiteral(b.Right) ? l : r;
                     return b.Op == "=" ? $"({other} is null)" : $"({other} is not null)";
                 }
+                if (variantish)
+                    return ctx.Module.OptionCompareText
+                        ? $"VB7.VB.CompareOp(\"{b.Op}\", {l}, {r}, true)"
+                        : $"VB7.VB.CompareOp(\"{b.Op}\", {l}, {r})";
                 return CompareCode(b.Op, b.Left, b.Right, ctx);
             case "And" or "Or" or "Xor" or "Eqv" or "Imp":
+                if (variantish)
+                    return $"VB7.VB.Logic(\"{b.Op}\", {l}, {r})";
                 if (lt.Kind == VbTypeKind.Boolean && rt.Kind == VbTypeKind.Boolean)
                 {
                     return b.Op switch
@@ -2609,12 +2680,26 @@ public sealed partial class CodeGen
             case "+":
                 if (lt.Kind == VbTypeKind.String && rt.Kind == VbTypeKind.String)
                     return $"({l} + {r})";
-                if (lt.Kind is VbTypeKind.Date or VbTypeKind.Variant ||
-                    rt.Kind is VbTypeKind.Date or VbTypeKind.Variant)
+                if (lt.Kind is VbTypeKind.Date or VbTypeKind.Variant or VbTypeKind.Object
+                        or VbTypeKind.String or VbTypeKind.Boolean ||
+                    rt.Kind is VbTypeKind.Date or VbTypeKind.Variant or VbTypeKind.Object
+                        or VbTypeKind.String or VbTypeKind.Boolean)
                     return $"VB7.VB.Add({l}, {r})";
                 return $"checked({l} + {r})";
-            case "-": return $"checked({l} - {r})";
-            case "*": return $"checked({l} * {r})";
+            case "-":
+                if (lt.Kind is VbTypeKind.Date or VbTypeKind.Variant or VbTypeKind.Object
+                        or VbTypeKind.String or VbTypeKind.Boolean ||
+                    rt.Kind is VbTypeKind.Date or VbTypeKind.Variant or VbTypeKind.Object
+                        or VbTypeKind.String or VbTypeKind.Boolean)
+                    return $"VB7.VB.Sub({l}, {r})";
+                return $"checked({l} - {r})";
+            case "*":
+                if (lt.Kind is VbTypeKind.Variant or VbTypeKind.Object
+                        or VbTypeKind.String or VbTypeKind.Boolean ||
+                    rt.Kind is VbTypeKind.Variant or VbTypeKind.Object
+                        or VbTypeKind.String or VbTypeKind.Boolean)
+                    return $"VB7.VB.Mul({l}, {r})";
+                return $"checked({l} * {r})";
             case "/": return $"VB7.VB.Div({l}, {r})";
             case "\\": return $"VB7.VB.IDiv({l}, {r})";
             case "Mod": return $"VB7.VB.Mod({l}, {r})";
@@ -2624,7 +2709,7 @@ public sealed partial class CodeGen
                     ? $"VB7.VB.Like({l}, {r}, true)"
                     : $"VB7.VB.Like({l}, {r})";
             case "Is":
-                if (b.Right is LiteralExpr { Value: null })
+                if (IsNothingLiteral(b.Right))
                     return $"({l} is null)";
                 return $"object.ReferenceEquals({l}, {r})";
             case "TypeOfIs":

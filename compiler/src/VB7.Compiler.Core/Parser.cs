@@ -867,7 +867,8 @@ public static class VbParser
             if (text.Equals("False", StringComparison.OrdinalIgnoreCase))
                 return new LiteralExpr(false, VbType.Boolean, text);
             if (text.Equals("Nothing", StringComparison.OrdinalIgnoreCase) ||
-                text.Equals("Null", StringComparison.OrdinalIgnoreCase))
+                text.Equals("Null", StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("Empty", StringComparison.OrdinalIgnoreCase))
                 return new LiteralExpr(null, VbType.Variant, text);
             if (text.StartsWith('#') && text.Length > 1 && !text.EndsWith('#'))
             {

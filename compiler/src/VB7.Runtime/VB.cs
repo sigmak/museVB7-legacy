@@ -20,7 +20,9 @@ public sealed class VBArray<T>
     }
 
     private static T DefaultOf() =>
-        typeof(T) == typeof(string) ? (T)(object)"" : default!;
+        typeof(T) == typeof(string) ? (T)(object)""
+        : typeof(T) == typeof(object) ? (T)VB.Empty
+        : default!;
 
     // ref-returning indexer so ByRef array elements work:
     // Bump a(2) passes ref a[2] in generated C#.
@@ -58,10 +60,10 @@ public sealed class VBArray<T>
         }
     }
 
-    public static VBArray<object> FromParams(object[] items)
+    public static VBArray<object> FromParams(object?[] items)
     {
         var a = new VBArray<object>(0, items.Length - 1);
-        for (var i = 0; i < items.Length; i++) a[i] = items[i];
+        for (var i = 0; i < items.Length; i++) a[i] = items[i]!;
         return a;
     }
 }
@@ -74,6 +76,16 @@ public sealed class VBArray<T>
 /// </summary>
 public static class VB
 {
+    /// <summary>VB6 Empty (uninitialized Variant). Distinct from Null
+    /// (null) and from "": IsEmpty(Empty) is True, IsEmpty("") is
+    /// False, and Empty converts to 0 / "" / False by context.</summary>
+    public sealed class VBEmpty
+    {
+        internal VBEmpty() { }
+        public override string ToString() => "";
+    }
+    public static readonly object Empty = new VBEmpty();
+
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     private static Random _rnd = new();
     public static readonly DateTime ZeroDate = new(1899, 12, 30);
@@ -142,6 +154,7 @@ public static class VB
     public static double ToDouble(object? v) => v switch
     {
         null => 0,
+        VBEmpty => 0,
         double d => d,
         float f => f,
         int i => i,
@@ -179,6 +192,7 @@ public static class VB
     public static string CStr(object? v) => v switch
     {
         null => "",
+        VBEmpty => "",
         string s => s,
         bool b => b ? "True" : "False",
         DateTime dt => dt.TimeOfDay == TimeSpan.Zero
@@ -209,12 +223,13 @@ public static class VB
         _ => ZeroDate.AddDays(ToDouble(v)),
     };
 
-    public static object CVar(object? v) => v ?? "";
+    public static object? CVar(object? v) => v;
 
     // ---- checks ------------------------------------------------------
     public static bool IsNumeric(object? v) => v switch
     {
         null => false,
+        VBEmpty => true,
         string s => double.TryParse(s.Trim(), NumberStyles.Any, Inv, out _),
         bool or DateTime => false,
         _ => v is byte or short or int or long or float or double or decimal,
@@ -223,60 +238,134 @@ public static class VB
     public static bool IsDate(object? v) =>
         v is DateTime || (v is string s && DateTime.TryParse(s, Inv, DateTimeStyles.None, out _));
     public static bool IsNull(object? v) => v is null;
-    public static bool IsEmpty(object? v) => v is null || (v is string s && s.Length == 0);
+    public static bool IsEmpty(object? v) => v is VBEmpty;
+    public static bool IsObject(object? v) =>
+        v is null || (v is not VBEmpty && v is not string && v is not bool
+            && v is not DateTime && v is not byte && v is not short
+            && v is not int && v is not long && v is not float
+            && v is not double && v is not decimal && !IsArray(v));
+
+    /// <summary>VB6 VarType codes (vbEmpty=0, vbNull=1, vbInteger=2,
+    /// vbLong=3, vbSingle=4, vbDouble=5, vbCurrency=6, vbDate=7,
+    /// vbString=8, vbObject=9, vbBoolean=11, vbArray=8192+).</summary>
+    public static int VarType(object? v) => v switch
+    {
+        null => 1,
+        VBEmpty => 0,
+        short => 2,
+        int => 3,
+        float => 4,
+        double => 5,
+        decimal => 6,
+        DateTime => 7,
+        string => 8,
+        bool => 11,
+        _ => IsArray(v) ? 8192 + VarTypeOfArray(v!) : 9,
+    };
+
+    private static int VarTypeOfArray(object v)
+    {
+        var elem = v.GetType().GetGenericArguments()[0];
+        return elem == typeof(short) ? 2
+            : elem == typeof(int) ? 3
+            : elem == typeof(float) ? 4
+            : elem == typeof(double) ? 5
+            : elem == typeof(DateTime) ? 7
+            : elem == typeof(string) ? 8
+            : elem == typeof(bool) ? 11
+            : 12;
+    }
+
+    public static string TypeName(object? v) => v switch
+    {
+        null => "Null",
+        VBEmpty => "Empty",
+        short => "Integer",
+        int => "Long",
+        float => "Single",
+        double => "Double",
+        decimal => "Currency",
+        DateTime => "Date",
+        string => "String",
+        bool => "Boolean",
+        _ => IsArray(v) ? "Variant()" : v.GetType().Name,
+    };
+
     public static bool IsArray(object? v) =>
         v != null && v.GetType().IsGenericType && v.GetType().GetGenericTypeDefinition() == typeof(VBArray<>);
 
     // ---- strings -----------------------------------------------------
-    public static int Len(object? v) => v switch
+    public static int? Len(object? v) => v switch
     {
-        null => 0,
+        null => null,
+        VBEmpty => 0,
         string s => s.Length,
+        byte => 1,
         short => 2,
-        int => 4,
-        double => 8,
         bool => 2,
+        int => 4,
+        float => 4,
+        double => 8,
+        decimal => 8,
+        DateTime => 8,
         _ => CStr(v).Length,
     };
 
-    public static string Left(object? s, object? n)
+    public static string? Left(object? s, object? n)
     {
-        var str = CStr(s); var count = Math.Max(0, CLng(n));
+        if (s is null || n is null) return null;
+        var str = CStr(s); var count = CLng(n);
+        if (count < 0) throw new VBRuntimeException(5);
         return count >= str.Length ? str : str[..count];
     }
 
-    public static string Right(object? s, object? n)
+    public static string? Right(object? s, object? n)
     {
-        var str = CStr(s); var count = Math.Max(0, CLng(n));
+        if (s is null || n is null) return null;
+        var str = CStr(s); var count = CLng(n);
+        if (count < 0) throw new VBRuntimeException(5);
         return count >= str.Length ? str : str[^count..];
     }
 
-    public static string Mid(object? s, object? start, object? length = null)
+    public static string? Mid(object? s, object? start, object? length = null)
     {
+        if (s is null || start is null) return null;
         var str = CStr(s);
-        var from = Math.Max(1, CLng(start)) - 1;
+        if (CLng(start) < 1) throw new VBRuntimeException(5);
+        if (length is not null && CLng(length) < 0) throw new VBRuntimeException(5);
+        var from = CLng(start) - 1;
         if (from >= str.Length) return "";
-        var count = length is null ? str.Length - from : Math.Max(0, CLng(length));
+        var count = length is null ? str.Length - from : CLng(length);
         return str.Substring(from, Math.Min(count, str.Length - from));
     }
 
-    public static string Trim(object? s) => CStr(s).Trim();
-    public static string LTrim(object? s) => CStr(s).TrimStart();
-    public static string RTrim(object? s) => CStr(s).TrimEnd();
-    public static string UCase(object? s) => CStr(s).ToUpperInvariant();
-    public static string LCase(object? s) => CStr(s).ToLowerInvariant();
+    public static string? Trim(object? s) => s is null ? null : CStr(s).Trim();
+    public static string? LTrim(object? s) => s is null ? null : CStr(s).TrimStart();
+    public static string? RTrim(object? s) => s is null ? null : CStr(s).TrimEnd();
+    public static string? UCase(object? s) => s is null ? null : CStr(s).ToUpperInvariant();
+    public static string? LCase(object? s) => s is null ? null : CStr(s).ToLowerInvariant();
 
-    public static int InStr(params object?[] args) => InStrCmp(false, args);
+    public static int? InStr(params object?[] args) => InStrCmp(false, args);
 
     /// <summary>InStr honoring Option Compare (and the VB6 compare
     /// argument: 0 = binary, 1 = text).</summary>
-    public static int InStrCmp(bool textMode, params object?[] args)
+    public static int? InStrCmp(bool textMode, params object?[] args)
     {
         int start = 1; string hay, needle;
+        if (args.Any(a => a is null)) return null;
         if (args.Length == 2) { hay = CStr(args[0]); needle = CStr(args[1]); }
+        else if (args.Length == 3 && args[0] is string && args[1] is string
+                 && args[2] is not string)
+        {
+            // Interpreter-spec form InStr(string1, string2, compare).
+            hay = CStr(args[0]); needle = CStr(args[1]);
+            textMode = CLng(args[2]) == 1;
+        }
         else
         {
-            start = Math.Max(1, CLng(args[0])); hay = CStr(args[1]); needle = CStr(args[2]);
+            start = CLng(args[0]);
+            if (start < 1) throw new VBRuntimeException(5);
+            hay = CStr(args[1]); needle = CStr(args[2]);
             if (args.Length >= 4 && args[3] is not null) textMode = CLng(args[3]) == 1;
         }
         if (needle.Length == 0) return start <= hay.Length ? start : 0;
@@ -285,8 +374,9 @@ public static class VB
         return idx < 0 ? 0 : idx + 1;
     }
 
-    public static int InStrRev(object? hay, object? needle, object? start = null)
+    public static int? InStrRev(object? hay, object? needle, object? start = null)
     {
+        if (hay is null || needle is null) return null;
         var h = CStr(hay); var n = CStr(needle);
         var from = start is null ? h.Length - 1 : Math.Min(CLng(start) - 1, h.Length - 1);
         if (from < 0) return 0;
@@ -294,18 +384,26 @@ public static class VB
         return idx < 0 ? 0 : idx + 1;
     }
 
-    public static string Replace(object? s, object? find, object? repl, object? start = null, object? count = null)
+    public static string? Replace(object? s, object? find, object? repl,
+        object? start = null, object? count = null, object? compare = null)
     {
+        if (s is null || find is null || repl is null) return null;
         var str = CStr(s); var f = CStr(find); var r = CStr(repl);
-        if (f.Length == 0) return str;
+        // VB6: with start given, the result begins at start (the
+        // prefix before start is not returned).
         var from = start is null ? 0 : Math.Max(0, CLng(start) - 1);
+        if (from >= str.Length) return "";
+        if (f.Length == 0) return str[from..];
         var max = count is null ? -1 : CLng(count);
-        var sb = new StringBuilder(str[..Math.Min(from, str.Length)]);
+        var textMode = compare is not null && CLng(compare) == 1;
+        var sb = new StringBuilder();
         var i = from; var done = 0;
         while (i < str.Length)
         {
             if ((max < 0 || done < max) && i + f.Length <= str.Length &&
-                string.CompareOrdinal(str, i, f, 0, f.Length) == 0)
+                string.Compare(str, i, f, 0, f.Length,
+                    textMode ? StringComparison.OrdinalIgnoreCase
+                             : StringComparison.Ordinal) == 0)
             { sb.Append(r); i += f.Length; done++; }
             else sb.Append(str[i++]);
         }
@@ -348,13 +446,30 @@ public static class VB
     }
     public static string Chr(object? n) => ((char)CLng(n)).ToString();
     public static int Asc(object? s) { var str = CStr(s); return str.Length == 0 ? 0 : str[0]; }
-    public static string StrReverse(object? s) => new(CStr(s).Reverse().ToArray());
+    public static string? StrReverse(object? s) =>
+        s is null ? null : new string(CStr(s).Reverse().ToArray());
 
-    public static double Val(object? v)
+    public static double? Val(object? v)
     {
+        if (v is null) return null;
         var s = CStr(v).TrimStart();
         var i = 0;
-        if (i < s.Length && (s[i] == '+' || s[i] == '-')) i++;
+        var sign = 1.0;
+        if (i < s.Length && (s[i] == '+' || s[i] == '-'))
+        {
+            if (s[i] == '-') sign = -1;
+            i++;
+        }
+        // Val("&H10") = 16, Val("&O10") = 8 in VB6.
+        if (i + 1 < s.Length && s[i] == '&' && (s[i + 1] is 'H' or 'h' or 'O' or 'o'))
+        {
+            var radix = s[i + 1] is 'H' or 'h' ? 16 : 8;
+            var j = i + 2;
+            while (j < s.Length && Uri.IsHexDigit(s[j])
+                   && (radix == 16 || s[j] is >= '0' and <= '7')) j++;
+            if (j == i + 2) return 0;
+            return sign * Convert.ToInt64(s[(i + 2)..j], radix);
+        }
         var seenDot = false; var seenDigit = false;
         while (i < s.Length && (char.IsDigit(s[i]) || (!seenDot && s[i] == '.')))
         {
@@ -362,6 +477,17 @@ public static class VB
             i++;
         }
         if (!seenDigit) return 0;
+        // Exponent part, only when digits follow the e/E.
+        if (i < s.Length && (s[i] is 'e' or 'E'))
+        {
+            var j = i + 1;
+            if (j < s.Length && (s[j] == '+' || s[j] == '-')) j++;
+            if (j < s.Length && char.IsDigit(s[j]))
+            {
+                while (j < s.Length && char.IsDigit(s[j])) j++;
+                i = j;
+            }
+        }
         return double.TryParse(s[..i], NumberStyles.Any, Inv, out var d) ? d : 0;
     }
 
@@ -412,10 +538,97 @@ public static class VB
 
     public static object Add(object? a, object? b)
     {
-        if (a is string && b is string) return (string)a + (string)b;
-        if (a is DateTime || b is DateTime) return CDate(a).AddDays(ToDouble(b));
+        if ((a is string || b is string)
+            && (a is string or VBEmpty) && (b is string or VBEmpty))
+            return CStr(a) + CStr(b);
+        if (a is DateTime || b is DateTime)
+            return a is DateTime ? CDate(a).AddDays(ToDouble(b))
+                                 : CDate(b).AddDays(ToDouble(a));
         return ToDouble(a) + ToDouble(b);
     }
+
+    public static object Sub(object? a, object? b)
+    {
+        if (a is DateTime && b is DateTime) return (CDate(a) - CDate(b)).TotalDays;
+        if (a is DateTime) return CDate(a).AddDays(-ToDouble(b));
+        return ToDouble(a) - ToDouble(b);
+    }
+
+    public static double Mul(object? a, object? b) => ToDouble(a) * ToDouble(b);
+    public static double Neg(object? a) => -ToDouble(a);
+
+    /// <summary>VB6 &amp;: Null &amp; "x" = "x", but Null &amp; Null = Null.</summary>
+    public static object? Concat(object? a, object? b) =>
+        a is null && b is null ? null : CStr(a) + CStr(b);
+
+    /// <summary>Three-valued And/Or/Xor/Eqv/Imp for Variant operands
+    /// (Null propagation per VB6 truth tables); bitwise for numbers.</summary>
+    public static object? Logic(string op, object? a, object? b)
+    {
+        var aBool = a is bool or null;
+        var bBool = b is bool or null;
+        if (aBool && bBool)
+        {
+            bool? x = (bool?)a, y = (bool?)b;
+            return op switch
+            {
+                "And" => x == false || y == false ? false
+                         : x is null || y is null ? null : true,
+                "Or" => x == true || y == true ? true
+                        : x is null || y is null ? null : false,
+                "Xor" => x is null || y is null ? null : x ^ y,
+                "Eqv" => x is null || y is null ? null : !(x ^ y),
+                "Imp" => x == false || y == true ? true
+                         : x == true && y == false ? false : null,
+                _ => throw new ArgumentException(op),
+            };
+        }
+        if (a is null || b is null) return null;
+        var l = CLng(a); var r = CLng(b);
+        return op switch
+        {
+            "And" => l & r,
+            "Or" => l | r,
+            "Xor" => l ^ r,
+            "Eqv" => ~(l ^ r),
+            "Imp" => ~l | r,
+            _ => throw new ArgumentException(op),
+        };
+    }
+
+    /// <summary>Not for Variant operands: Not Null = Null,
+    /// Not True = False, Not 0 = -1.</summary>
+    public static object? NotOp(object? a) => a switch
+    {
+        null => null,
+        bool b => !b,
+        _ => ~CLng(a),
+    };
+
+    /// <summary>Comparison with Null propagation: any comparison
+    /// against Null yields Null, not True/False.</summary>
+    public static bool? CompareOp(string op, object? a, object? b,
+        bool textMode = false)
+    {
+        if (a is null || b is null) return null;
+        var cmp = Compare(a, b, textMode);
+        return op switch
+        {
+            "=" => cmp == 0, "<>" => cmp != 0,
+            "<" => cmp < 0, ">" => cmp > 0,
+            "<=" => cmp <= 0, ">=" => cmp >= 0,
+            _ => throw new ArgumentException(op),
+        };
+    }
+
+    /// <summary>Condition coercion: If Null Then is error 94.</summary>
+    public static bool Truthy(object? v) => v switch
+    {
+        null => throw new VBRuntimeException(94),
+        bool b => b,
+        VBEmpty => false,
+        _ => CBool(v),
+    };
 
     public static int Compare(object? a, object? b) => Compare(a, b, textMode: false);
 
@@ -423,6 +636,11 @@ public static class VB
     /// case-insensitive; generated code passes the module's mode.</summary>
     public static int Compare(object? a, object? b, bool textMode)
     {
+        // Empty compares as "" against strings, 0 against numbers,
+        // and the zero date against dates (VB6).
+        if (a is VBEmpty && b is VBEmpty) return 0;
+        if (a is VBEmpty) a = b is string ? "" : b is DateTime ? ZeroDate : 0.0;
+        if (b is VBEmpty) b = a is string ? "" : a is DateTime ? ZeroDate : 0.0;
         if (a is string || b is string)
             return string.Compare(CStr(a), CStr(b),
                 textMode ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
@@ -433,9 +651,9 @@ public static class VB
 
     /// <summary>VB6 Like operator: * ? # [charlist] [!charlist].
     /// No escape character, as in VB6.</summary>
-    public static bool Like(object? value, object? pattern, bool textMode = false)
+    public static bool? Like(object? value, object? pattern, bool textMode = false)
     {
-        if (value is null || pattern is null) return false;
+        if (value is null || pattern is null) return null;
         var s = CStr(value);
         var p = CStr(pattern);
         return LikeMatch(s, 0, p, 0, textMode);
@@ -563,6 +781,13 @@ public static class VB
         var d = ToDouble(v);
         return f switch
         {
+            "Percent" => (d * 100).ToString("0.00", Inv) + " %",
+            "Fixed" => d.ToString("0.00", Inv),
+            "Standard" => d.ToString("#,##0.00", Inv),
+            "General Number" => CStr(v),
+            "Yes/No" => d != 0 ? "Yes" : "No",
+            "True/False" => d != 0 ? "True" : "False",
+            "On/Off" => d != 0 ? "On" : "Off",
             "0" => d.ToString("0", Inv),
             "0.##" => d.ToString("0.##", Inv),
             "0.0" => d.ToString("0.0", Inv),
@@ -617,7 +842,7 @@ public static class VB
     }
 
     public static VBArray<object> ArrayOf(params object?[] items) =>
-        VBArray<object>.FromParams(items.Select(i => i ?? "").ToArray());
+        VBArray<object>.FromParams(items);
 
     /// <summary>VB6 RGB(r, g, b) -> OLE color integer (BGR).</summary>
     public static int RGB(object? r, object? g, object? b) =>
@@ -680,7 +905,8 @@ public sealed class VBArray2<T>
         _items = new T[Math.Max(0, upper1 - lower1 + 1), Math.Max(0, upper2 - lower2 + 1)];
         for (var i = 0; i < _items.GetLength(0); i++)
             for (var j = 0; j < _items.GetLength(1); j++)
-                _items[i, j] = typeof(T) == typeof(string) ? (T)(object)"" : default!;
+                _items[i, j] = typeof(T) == typeof(string) ? (T)(object)""
+                    : typeof(T) == typeof(object) ? (T)VB.Empty : default!;
     }
 
     public ref T this[int i, int j]
@@ -697,7 +923,8 @@ public sealed class VBArray2<T>
     {
         for (var i = 0; i < _items.GetLength(0); i++)
             for (var j = 0; j < _items.GetLength(1); j++)
-                _items[i, j] = typeof(T) == typeof(string) ? (T)(object)"" : default!;
+                _items[i, j] = typeof(T) == typeof(string) ? (T)(object)""
+                    : typeof(T) == typeof(object) ? (T)VB.Empty : default!;
     }
 
     public void ReDim(int lower1, int upper1, int lower2, int upper2, bool preserve)
@@ -707,7 +934,8 @@ public sealed class VBArray2<T>
         _items = new T[Math.Max(0, upper1 - lower1 + 1), Math.Max(0, upper2 - lower2 + 1)];
         for (var i = 0; i < _items.GetLength(0); i++)
             for (var j = 0; j < _items.GetLength(1); j++)
-                _items[i, j] = typeof(T) == typeof(string) ? (T)(object)"" : default!;
+                _items[i, j] = typeof(T) == typeof(string) ? (T)(object)""
+                    : typeof(T) == typeof(object) ? (T)VB.Empty : default!;
         if (!preserve) return;
         for (var i = 0; i < old.GetLength(0); i++)
             for (var j = 0; j < old.GetLength(1); j++)
