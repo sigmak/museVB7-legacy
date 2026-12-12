@@ -32,7 +32,13 @@ internal sealed class MainForm : Form
     private ProjectSession? _project;
     private readonly Dictionary<ProjectDocument, DocumentView> _views =
         new();
-    private DocumentView? _activeView;
+    // Active document tracking must not depend on the TabControl
+    // SelectedIndexChanged event alone: it does not fire for the
+    // first tab added before the handle exists (startup form), so
+    // the palette stayed disabled and the inspector unbound while
+    // the Design tab was on screen (2026-12-13 Windows test).
+    private readonly ActiveDocumentTracker<DocumentView> _active = new();
+    private DocumentView? _activeView => _active.Active;
     private string _explorerSignature = "";
     private bool _building;
     private FindReplaceDialog? _findDialog;
@@ -88,6 +94,9 @@ internal sealed class MainForm : Form
         Controls.Add(BuildLayout());
         Controls.Add(BuildMenuStrip());
         FormClosing += OnFormClosing;
+        // Re-sync once handles exist and the first document tab is
+        // really selected (palette/inspector activation).
+        Shown += (_, _) => UpdateRightPanel();
         UpdateRightPanel();
 
         if (project is not null)
@@ -176,12 +185,13 @@ internal sealed class MainForm : Form
             Padding = new Padding(10, 5, 0, 0),
         };
         _toolboxHint.Text =
-            "폼을 열면 도구상자가 표시됩니다.\n" +
-            "Open a form's Design tab to add controls.";
+            "폼 디자인 탭에서 사용할 수 있습니다.\n" +
+            "탐색기에서 폼을 더블클릭하거나 Shift+F7을 누르세요.\n" +
+            "Open a form's Design tab (Shift+F7) to add controls.";
         _toolboxHint.Font = Theme.UiSmall;
         _toolboxHint.ForeColor = Theme.Muted;
         _toolboxHint.Dock = DockStyle.Top;
-        _toolboxHint.Height = 36;
+        _toolboxHint.Height = 52;
         _toolboxHint.Padding = new Padding(10, 2, 6, 0);
         _palette.Dock = DockStyle.Fill;
         paletteHost.Controls.Add(_palette);
@@ -649,6 +659,15 @@ internal sealed class MainForm : Form
             _docs.TabPages.Add(view.Page);
         }
         _docs.SelectedTab = view.Page;
+        // Activate explicitly: SelectedIndexChanged does not fire
+        // for the first tab (startup form, added before the handle
+        // exists) nor when re-opening the already-selected tab, and
+        // the Toolbox/inspector enable state follows the active
+        // view. Flush the previously active view's code first,
+        // mirroring OnActiveDocumentChanged.
+        if (_activeView is not null && _activeView != view)
+            _activeView.FlushCode();
+        _active.Opened(view);
         if (view.IsForm)
         {
             if (design) view.ShowDesign();
@@ -665,7 +684,7 @@ internal sealed class MainForm : Form
         _views.Remove(view.Document);
         _docs.TabPages.Remove(view.Page);
         view.Page.Dispose();
-        if (_activeView == view) _activeView = null;
+        _active.Closed(view, _docs.SelectedTab?.Tag as DocumentView);
         UpdateRightPanel();
     }
 
@@ -677,7 +696,7 @@ internal sealed class MainForm : Form
             view.Page.Dispose();
         }
         _views.Clear();
-        _activeView = null;
+        _active.Cleared();
         UpdateRightPanel();
     }
 
@@ -686,7 +705,7 @@ internal sealed class MainForm : Form
         var next = _docs.SelectedTab?.Tag as DocumentView;
         if (_activeView is not null && _activeView != next)
             _activeView.FlushCode();
-        _activeView = next;
+        _active.Selected(next);
         UpdateRightPanel();
         UpdateCaretStatus();
         RefreshExplorer();
@@ -748,12 +767,27 @@ internal sealed class MainForm : Form
         // its enabled state follows the Design tab. Hiding the
         // whole panel outside Design view is what made the toolbox
         // "missing" in the first Windows user test.
-        var designActive = _activeView is { IsDesignActive: true };
-        _rightPanel.Visible = _toolboxVisible;
-        _rightSplitter.Visible = _toolboxVisible;
-        _palette.Enabled = designActive;
-        _toolboxHint.Visible = !designActive;
-        _inspector.SetSession(designActive
+        //
+        // Missed-event fallback: if the tracker has no active view
+        // but a document tab is selected, adopt it. Together with
+        // explicit activation in OpenDocument this keeps palette +
+        // inspector usable from the first shown form onward.
+        if (_activeView is null &&
+            _docs.SelectedTab?.Tag is DocumentView selected)
+            _active.Selected(selected);
+        var kind = _activeView switch
+        {
+            null => ActiveViewKind.None,
+            { IsDesignActive: true } => ActiveViewKind.FormDesign,
+            { IsForm: true } => ActiveViewKind.FormCode,
+            _ => ActiveViewKind.CodeOnly,
+        };
+        var state = RightPanelState.Resolve(_toolboxVisible, kind);
+        _rightPanel.Visible = state.PanelVisible;
+        _rightSplitter.Visible = state.PanelVisible;
+        _palette.Enabled = state.PaletteEnabled;
+        _toolboxHint.Visible = state.HintVisible;
+        _inspector.SetSession(state.InspectorBound
             ? _activeView!.Document.Designer
             : null);
         if (_snapMenuItem is not null &&

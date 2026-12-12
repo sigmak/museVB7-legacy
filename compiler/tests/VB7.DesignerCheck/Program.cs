@@ -455,6 +455,131 @@ Check("catalog covers the palette scope, events are codegen-mapped", () =>
     }
 });
 
+// ---- 6. canvas geometry / drag math (2026-12-13 Windows test) -----------
+// "Clicking a control moves it to a strange place": selecting must
+// be a zero delta, and a drag must move by the exact mouse delta
+// at every zoom/DPI, including inside a nested container.
+Check("canvas geometry: select is zero-delta, drag is exact", () =>
+{
+    foreach (var zoom in new[] { 0.5, 1.0, 2.0 })
+    foreach (var dpi in new[] { 1.0, 1.25, 1.5, 2.0 })
+    {
+        var (dx, dy) = CanvasGeometry.DragDeltaTwips(
+            300, 200, 300, 200, zoom, dpi);
+        Assert(dx == 0 && dy == 0,
+            $"zero mouse move = zero twips (zoom {zoom}, dpi {dpi})");
+
+        // 10 px right at zoom 1/dpi 1 = 150 twips; scaling the
+        // rendering by zoom*dpi scales the pixel distance for the
+        // same twip distance, so the inverse must cancel out.
+        var pxFor150Twips = CanvasGeometry.TwipsToPx(150, zoom, dpi);
+        var (back, _) = CanvasGeometry.DragDeltaTwips(
+            0, 0, pxFor150Twips, 0, zoom, dpi);
+        Assert(Math.Abs(back - 150) <= 15,
+            $"round-trip 150 twips (zoom {zoom}, dpi {dpi}, got {back})");
+    }
+    Assert(CanvasGeometry.TwipsToPx(1500, 1.0) == 100, "1500 twips = 100px");
+    Assert(CanvasGeometry.TwipsToPx(1500, 0.5) == 50, "50% zoom halves px");
+    Assert(CanvasGeometry.TwipsToPx(1500, 2.0) == 200, "200% zoom doubles px");
+    Assert(CanvasGeometry.PxToTwips(100, 1.0) == 1500, "100px = 1500 twips");
+
+    var start = new TwipRect(1234, 567, 1215, 375);
+    Assert(CanvasGeometry.MovedBounds(start, 0, 0) == start,
+        "moved by zero delta keeps exact bounds (off-grid included)");
+    Assert(CanvasGeometry.MovedBounds(start, 150, -75) ==
+           new TwipRect(1384, 492, 1215, 375), "exact drag delta applied");
+
+    // Resize handles: west/north move the origin, east/south don't.
+    Assert(CanvasGeometry.ResizedBounds(start, "se", 120, 60) ==
+           new TwipRect(1234, 567, 1335, 435), "se resize");
+    Assert(CanvasGeometry.ResizedBounds(start, "nw", 120, 60) ==
+           new TwipRect(1354, 627, 1095, 315), "nw resize");
+    Assert(CanvasGeometry.ResizedBounds(start, "e", 0, 999).Height == 375,
+        "e handle ignores vertical delta");
+
+    // Palette drop centered on cursor, nested container origin
+    // subtracted (frame at client px 100,80; cursor 160,110;
+    // default 1215x375 twips at zoom 1).
+    var (left, top) = CanvasGeometry.DropPositionTwips(
+        160, 110, 100, 80, 1215, 375, zoom: 1.0);
+    Assert(left == 60 * 15 - 1215 / 2 && top == 30 * 15 - 375 / 2,
+        $"nested drop position (got {left},{top})");
+    var (formLeft, formTop) = CanvasGeometry.DropPositionTwips(
+        160, 110, 0, 0, 1215, 375, zoom: 2.0);
+    Assert(formLeft == 80 * 15 - 1215 / 2 &&
+           formTop == 55 * 15 - 375 / 2,
+        $"form drop at 200% zoom (got {formLeft},{formTop})");
+});
+
+Check("simulated select+drag through session moves exactly", () =>
+{
+    // Mirror DesignCanvas: mouse-down selects (no move), mouse
+    // moves apply DragDeltaTwips from the drag-start bounds.
+    var session = DesignerSession.NewForm();
+    session.SnapEnabled = false;
+    var frame = session.AddControl(
+        ControlCatalog.FindPaletteItem("VB.Frame")!, left: 240, top: 240);
+    var button = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!,
+        parent: frame, left: 123, top: 234);
+    session.Select(session.Document.Root);
+    var before = session.GetBounds(button);
+
+    session.BeginTransaction();
+    session.Select(button); // the click that used to jump
+    var (zeroX, zeroY) = CanvasGeometry.DragDeltaTwips(
+        400, 300, 400, 300, zoom: 1.5);
+    Assert(session.GetBounds(button) == before && zeroX == 0 && zeroY == 0,
+        "selecting a nested control does not move it");
+
+    var (dx, dy) = CanvasGeometry.DragDeltaTwips(
+        400, 300, 430, 285, zoom: 1.5); // +30px, -15px at 150%
+    var target = CanvasGeometry.MovedBounds(before, dx, dy);
+    var current = session.GetBounds(button);
+    session.MoveSelection(target.Left - current.Left,
+        target.Top - current.Top);
+    session.EndTransaction();
+    Assert(session.GetBounds(button) ==
+           new TwipRect(before.Left + 300, before.Top - 150,
+               before.Width, before.Height),
+        $"drag moved by exact delta (got {session.GetBounds(button)})");
+    Assert(button.Parent == frame, "still nested in the frame");
+});
+
+Check("inspector binding: rows, edit applies + dirty, events", () =>
+{
+    // What ObjectInspector does: rows from the primary selection,
+    // edits via SetPropertyFromText, event rows + stub on
+    // double-click. (The grid itself is WinForms; this is the
+    // logic under it.)
+    var session = DesignerSession.NewForm();
+    var button = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!);
+    session.Select(button);
+    Assert(session.PrimarySelection == button, "selection bound");
+    var rows = session.GetPropertyRows(session.PrimarySelection!);
+    Assert(rows.Any(r => r.Descriptor.Name == "Caption"),
+        "caption row present for selected control");
+    var cleanText = session.SaveToString();
+    session.SetPropertyFromText(button, "Caption", "Run");
+    Assert(button.GetString("Caption") == "Run", "edit applied to model");
+    Assert(session.IsDirty && session.SaveToString() != cleanText,
+        "edit marks dirty");
+    var changed = 0;
+    session.Changed += () => changed++;
+    session.SetPropertyFromText(button, "Enabled", "False");
+    Assert(changed > 0, "edit raises Changed (canvas/inspector refresh)");
+
+    var events = session.GetEventRows(button);
+    var click = events.First(e => e.Descriptor.Name == "Click");
+    Assert(!click.Exists && click.HandlerName == "Command1_Click",
+        "event row before stub");
+    session.EnsureHandler(button, "Click"); // inspector double-click
+    Assert(session.GetEventRows(button)
+               .First(e => e.Descriptor.Name == "Click").Exists,
+        "event row shows handler after double-click");
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

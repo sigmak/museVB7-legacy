@@ -42,8 +42,16 @@ public sealed class ObjectInspector : Panel
     /// can leave keyboard shortcuts (Delete, arrows…) to the grid.</summary>
     public bool IsEditing => _propertyGrid.IsCurrentCellInEditMode;
 
+    /// <summary>The bound session, or null while no Design tab is
+    /// active (grids empty, nothing editable).</summary>
+    public DesignerSession? Session => _session;
+
     public void SetSession(DesignerSession? session)
     {
+        // Hosts call this on every layout/state refresh; rebinding
+        // the same session would rebuild the grids and could
+        // interrupt a cell edit in progress.
+        if (_session == session) return;
         if (_session is not null) _session.Changed -= RefreshInspector;
         _session = session;
         if (_session is not null) _session.Changed += RefreshInspector;
@@ -101,6 +109,10 @@ public sealed class ObjectInspector : Panel
             Name = "Value", HeaderText = "Value",
             AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
         });
+        // Clicking a value cell starts editing immediately (the
+        // DataGridView default needs F2/typing first, which reads
+        // as "the property window cannot be used").
+        _propertyGrid.EditMode = DataGridViewEditMode.EditOnEnter;
         _propertyGrid.CellEndEdit += OnPropertyEdited;
         _propertyGrid.CellDoubleClick += OnPropertyDoubleClick;
         propertiesTab.Controls.Add(_propertyGrid);

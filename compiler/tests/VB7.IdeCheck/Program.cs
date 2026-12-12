@@ -1104,5 +1104,60 @@ static string FindVb7c()
         " (build VB7.slnx first)");
 }
 
+// ---- 10. right-panel activation (2026-12-13 Windows test) -------------
+// "Toolbox visible but unusable, Object Inspector unusable": the
+// active view was learned only from TabControl.SelectedIndexChanged,
+// which does not fire for the first tab (startup form). Opening a
+// document must activate it explicitly, and the palette/inspector
+// state must follow every transition.
+Check("right panel: palette/inspector follow active view kind", () =>
+{
+    var design = RightPanelState.Resolve(true, ActiveViewKind.FormDesign);
+    Assert(design is { PanelVisible: true, PaletteEnabled: true,
+                       InspectorBound: true, HintVisible: false },
+        "form Design tab: palette enabled, inspector bound, no hint");
+    foreach (var kind in new[]
+             {
+                 ActiveViewKind.None, ActiveViewKind.FormCode,
+                 ActiveViewKind.CodeOnly,
+             })
+    {
+        var state = RightPanelState.Resolve(true, kind);
+        Assert(state is { PanelVisible: true, PaletteEnabled: false,
+                          InspectorBound: false, HintVisible: true },
+            $"{kind}: visible but disabled with hint");
+    }
+    var hidden = RightPanelState.Resolve(false, ActiveViewKind.FormDesign);
+    Assert(!hidden.PanelVisible && hidden.PaletteEnabled,
+        "View > Toolbox off hides panel, state still resolves");
+});
+
+Check("active document tracker: open activates without tab event", () =>
+{
+    var tracker = new ActiveDocumentTracker<string>();
+    Assert(tracker.Active is null, "empty IDE: nothing active");
+    // Startup form opened from the constructor: no
+    // SelectedIndexChanged ever fires for this first tab.
+    tracker.Opened("Form1-design");
+    Assert(tracker.Active == "Form1-design",
+        "opened document is active immediately");
+    tracker.Opened("Module1");
+    Assert(tracker.Active == "Module1", "opening another activates it");
+    tracker.Selected("Form1-design"); // tab switch back
+    Assert(tracker.Active == "Form1-design", "tab switch follows");
+    tracker.Selected("Form1-design"); // re-open already-selected tab
+    Assert(tracker.Active == "Form1-design", "re-select is stable");
+    tracker.Closed("Module1", "Form1-design"); // closing inactive doc
+    Assert(tracker.Active == "Form1-design",
+        "closing inactive document keeps active");
+    tracker.Closed("Form1-design", "Module1"); // closing active doc
+    Assert(tracker.Active == "Module1", "close falls back to selected tab");
+    tracker.Closed("Module1", null);
+    Assert(tracker.Active is null, "last close empties");
+    tracker.Opened("Form2-design");
+    tracker.Cleared(); // project switch
+    Assert(tracker.Active is null, "cleared on project switch");
+});
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;
