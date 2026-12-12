@@ -49,8 +49,10 @@ package-release.sh/.ps1 릴리스 zip 만들기 (IDE+vb7c+샘플+문서)
 Directory.Build.props   버전 0.2.0, Release PDB 제거
 ```
 
-기존 인터프리터 포크(`../fork/`)는 건드리지 않는다. 파서만 링크
-참조로 재사용하고, 그 테스트 522개가 행동 명세다.
+기존 인터프리터 코드는 건드리지 않는다. ANTLR 파서 생성 파일은
+`src/VB7.Compiler.Core/Grammar/`에 복사해 두어 새 클론에서도
+바로 빌드되고, 인터프리터 테스트 522개가 행동 명세다.
+샘플 10개는 저장소 루트 `../examples/`에 있다.
 
 ## 사용법
 
@@ -58,29 +60,29 @@ Directory.Build.props   버전 0.2.0, Release PDB 제거
 export PATH="$HOME/.dotnet:$PATH"
 dotnet build VB7.slnx -c Release
 # 폼 프로젝트 → win-x64 WinForms exe (프레임워크 종속)
-dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../fork/examples/01-Calculator/Calculator.vbp /tmp/vb7out
+dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out
 # /tmp/vb7out: Calculator.exe(160,768) + Calculator.dll + runtimeconfig/deps.json
 #              + VB7.Runtime.dll + VB7.WinForms.dll + 생성된 Calculator.cs
 # Windows + .NET 10 Desktop Runtime에서 Calculator.exe 실행
 # 헤드리스 dll 모드 (스텁 컨트롤, 어디서든 실행):
-dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../fork/examples/01-Calculator/Calculator.vbp /tmp/vb7out --headless
+dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out --headless
 # 콘솔/라이브러리:
 dotnet src/vb7c/bin/Release/net10.0/vb7c.dll samples/Hello.bas /tmp/vb7out
 dotnet /tmp/vb7out/Hello.dll
 # 폼 디자이너 (Windows + .NET 10 Desktop Runtime에서 실행):
 dotnet publish src/VB7.Designer -c Release -r win-x64 --self-contained false -o publish/designer
-publish\designer\VB7.Designer.exe ..\fork\examples\01-Calculator\Form1.frm
+publish\designer\VB7.Designer.exe ..\examples\01-Calculator\Form1.frm
 # 디자이너의 Compile/Run(F5)은 같은 폴더의 vb7c.dll을 호출한다
 # (퍼블리시/빌드 시 자동으로 복사됨). .frm 옆의 .vbp가 있으면
 # 프로젝트 단위로, 없으면 폼 단독으로 컴파일한다.
 # 통합 IDE (Windows + .NET 10 Desktop Runtime에서 실행):
 dotnet publish src/VB7.IDE -c Release -r win-x64 --self-contained false -o publish/ide
-publish\ide\VB7.IDE.exe ..\fork\examples\01-Calculator\Calculator.vbp
+publish\ide\VB7.IDE.exe ..\examples\01-Calculator\Calculator.vbp
 # 인자 없이 실행하면 새 프로젝트 대화상자가 뜬다. IDE 안에서
 # 새 프로젝트 → 디자인 → 코드 → Make → 실행까지 명령줄 없이 된다.
 # 배포 형태 바꾸기 (기본 framework; 나머지는 빌드 시 SDK 필요):
-dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../fork/examples/01-Calculator/Calculator.vbp /tmp/vb7out --deploy single-file
-dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../fork/examples/01-Calculator/Calculator.vbp /tmp/vb7out --deploy self-contained-compressed
+dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out --deploy single-file
+dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out --deploy self-contained-compressed
 # IDE 프로젝트 속성에서 고르면 .vbp에 VB7Deploy=<모드>로 저장된다.
 # 릴리스 패키지:
 ./package-release.sh        # release/VB7-v0.2.0-win-x64.zip

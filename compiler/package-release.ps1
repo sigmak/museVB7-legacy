@@ -29,7 +29,11 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 # Samples (the same 10 projects the conformance harness compiles).
 $samplesDir = Join-Path $Stage "samples"
 New-Item -ItemType Directory -Force $samplesDir | Out-Null
-Get-ChildItem "..\fork\examples" -Directory | ForEach-Object {
+$examplesDir = "..\examples"   # fresh-clone layout (repo root)
+if (-not (Test-Path (Join-Path $examplesDir "01-Calculator"))) {
+    $examplesDir = "..\fork\examples"   # local workspace layout
+}
+Get-ChildItem $examplesDir -Directory | ForEach-Object {
     Copy-Item $_.FullName $samplesDir -Recurse
 }
 

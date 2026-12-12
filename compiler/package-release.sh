@@ -29,7 +29,9 @@ dotnet publish src/VB7.IDE -c Release -r win-x64 \
 
 # Samples (the same 10 projects the conformance harness compiles).
 mkdir -p "$STAGE/samples"
-for sample in ../fork/examples/*/; do
+EXAMPLES="../examples"          # fresh-clone layout (repo root)
+[ -d "$EXAMPLES/01-Calculator" ] || EXAMPLES="../fork/examples"  # local layout
+for sample in "$EXAMPLES"/*/; do
     cp -r "$sample" "$STAGE/samples/"
 done
 

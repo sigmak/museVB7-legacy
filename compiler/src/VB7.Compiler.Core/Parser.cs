@@ -6,7 +6,8 @@ namespace VB7.Compiler;
 
 /// <summary>
 /// VB6 source -> AST, using the existing ANTLR grammar/parser from the
-/// interpreter fork (linked, not copied; the fork stays untouched).
+/// interpreter fork (generated files copied into Grammar/ so a
+/// fresh clone builds standalone; the fork stays untouched).
 /// Roadmap phases 1-2 subset; anything else raises CompileException
 /// naming the unsupported construct.
 /// </summary>
