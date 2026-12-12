@@ -12,12 +12,9 @@
     <PackageReference Include="Antlr4.Runtime.Standard" Version="4.13.1" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
   </ItemGroup>
-  <ItemGroup>
-    <!-- Reuse the existing VB6 ANTLR parser from the interpreter fork.
-         The fork is the behavior spec and is not modified. -->
-    <Compile Include="..\..\..\fork\AvaloniaVisualBasic.Runtime\Interpreter\Grammar\Generated\*.cs"
-             Link="Grammar\%(Filename)%(Extension)" />
-  </ItemGroup>
+  <!-- VB6 ANTLR parser: generated files copied into Grammar\ so the
+       compiler builds standalone from a fresh clone (no fork folder).
+       Regenerate from VB6.g4 with ANTLR 4.13.1 if the grammar changes. -->
   <ItemGroup>
     <ProjectReference Include="..\VB7.Runtime\VB7.Runtime.csproj" />
   </ItemGroup>
