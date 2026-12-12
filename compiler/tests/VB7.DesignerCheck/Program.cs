@@ -22,14 +22,23 @@ var examplesDir = args.Length > 0
 
 static string FindExamplesDir()
 {
+    // Fresh-clone layout: samples are examples/ at the repo root,
+    // one level above compiler/. Local workspace layout keeps them
+    // under fork/examples/. Accept both (01-Calculator guards
+    // against matching compiler/samples, which is something else).
     var dir = new DirectoryInfo(AppContext.BaseDirectory);
     while (dir is not null)
     {
-        var candidate = Path.Combine(dir.FullName, "fork", "examples");
-        if (Directory.Exists(candidate)) return candidate;
+        foreach (var rel in new[] { "examples", Path.Combine("fork", "examples") })
+        {
+            var candidate = Path.Combine(dir.FullName, rel);
+            if (Directory.Exists(Path.Combine(candidate, "01-Calculator")))
+                return candidate;
+        }
         dir = dir.Parent;
     }
-    throw new DirectoryNotFoundException("fork/examples not found above " +
+    throw new DirectoryNotFoundException(
+        "examples (with 01-Calculator) not found above " +
         AppContext.BaseDirectory);
 }
 
