@@ -13,9 +13,12 @@ namespace VB7.Ide;
 //           startup ▶, context menu)
 //   Center  Document tabs; a form has Design + Code tabs
 //           (F7 / Shift+F7), modules/classes Code only
-//   Right   Component palette + Object Inspector (VB7.Designer.UI,
-//           shared with the standalone designer), shown while a
-//           Design tab is active
+//   Right   Toolbox (component palette) + Object Inspector
+//           (VB7.Designer.UI, shared with the standalone designer).
+//           Always visible by default (View > Toolbox toggles it);
+//           the palette is enabled while a Design tab is active and
+//           shows a hint otherwise — hiding it outside Design view
+//           made it undiscoverable in the first Windows user test.
 //   Bottom  Output + Error List (double-click an error to jump)
 //
 // All project/build logic lives in VB7.IDE.Core (ProjectSession,
@@ -37,7 +40,11 @@ internal sealed class MainForm : Form
     private readonly TabControl _docs = new();
     private readonly TreeView _explorer = new();
     private readonly ComponentPalette _palette = new();
+    private readonly Label _toolboxHint = new();
     private readonly ObjectInspector _inspector = new();
+    private readonly Panel _emptyHint = new();
+    private readonly Label _emptyHintText = new();
+    private bool _toolboxVisible = true;
     private readonly Panel _rightPanel = new();
     private readonly Splitter _rightSplitter = new();
     private readonly Panel _outputPanel = new();
@@ -46,13 +53,19 @@ internal sealed class MainForm : Form
     private readonly TextBox _output = new();
     private readonly ListView _errors = new();
     private readonly ToolStripStatusLabel _status = new();
+    private readonly ToolStripStatusLabel _gitStatus = new();
     private readonly ToolStripStatusLabel _caretStatus = new();
+    private readonly GitService _git = new();
+    private GitRepoStatus _gitRepo = GitRepoStatus.NotARepository;
+    private bool? _gitAvailable;
+    private bool _gitBusy;
     private readonly ToolStripMenuItem _recentMenu = new("Recent Projects");
     private readonly ContextMenuStrip _explorerMenu = new();
     private ToolStripButton? _buildButton;
     private ToolStripButton? _runButton;
     private ToolStripMenuItem? _outputMenuItem;
     private ToolStripMenuItem? _snapMenuItem;
+    private ToolStripMenuItem? _toolboxMenuItem;
 
     private readonly BuildService _buildService = new();
     private readonly RecentProjects _recent =
@@ -75,6 +88,7 @@ internal sealed class MainForm : Form
         Controls.Add(BuildLayout());
         Controls.Add(BuildMenuStrip());
         FormClosing += OnFormClosing;
+        UpdateRightPanel();
 
         if (project is not null)
             SetProject(project);
@@ -99,6 +113,10 @@ internal sealed class MainForm : Form
         _status.Spring = true;
         _status.TextAlign = ContentAlignment.MiddleLeft;
         statusStrip.Items.Add(_status);
+        _gitStatus.ToolTipText =
+            "Source control: branch and changed-file count " +
+            "(Source Control menu)";
+        statusStrip.Items.Add(_gitStatus);
         statusStrip.Items.Add(_caretStatus);
 
         // Left: Project Explorer.
@@ -137,27 +155,37 @@ internal sealed class MainForm : Form
             Dock = DockStyle.Left, Width = 4, BackColor = Theme.Border,
         };
 
-        // Right: palette + inspector (design tabs only).
+        // Right: Toolbox + inspector. Always visible by default
+        // (View > Toolbox hides it); palette enabled in Design view.
         _rightPanel.Dock = DockStyle.Right;
         _rightPanel.Width = 300;
         _rightPanel.BackColor = Theme.Surface;
         var paletteHost = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 368,
+            Height = 404,
             BackColor = Theme.Surface,
         };
         var paletteTitle = new Label
         {
-            Text = "Components",
+            Text = "Toolbox",
             Font = Theme.UiBold,
             ForeColor = Theme.Text,
             Dock = DockStyle.Top,
             Height = 26,
             Padding = new Padding(10, 5, 0, 0),
         };
+        _toolboxHint.Text =
+            "폼을 열면 도구상자가 표시됩니다.\n" +
+            "Open a form's Design tab to add controls.";
+        _toolboxHint.Font = Theme.UiSmall;
+        _toolboxHint.ForeColor = Theme.Muted;
+        _toolboxHint.Dock = DockStyle.Top;
+        _toolboxHint.Height = 36;
+        _toolboxHint.Padding = new Padding(10, 2, 6, 0);
         _palette.Dock = DockStyle.Fill;
         paletteHost.Controls.Add(_palette);
+        paletteHost.Controls.Add(_toolboxHint);
         paletteHost.Controls.Add(paletteTitle);
         var paletteSplitter = new Splitter
         {
@@ -171,11 +199,26 @@ internal sealed class MainForm : Form
         _rightSplitter.Width = 4;
         _rightSplitter.BackColor = Theme.Border;
 
-        // Center: document tabs.
+        // Center: document tabs, with an empty-state hint overlay
+        // while nothing is open (startup cancel lands here).
+        var centerHost = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Theme.Background,
+        };
         _docs.Dock = DockStyle.Fill;
         _docs.Font = Theme.Ui;
         _docs.SelectedIndexChanged += (_, _) => OnActiveDocumentChanged();
         _docs.MouseDown += OnDocsMouseDown;
+        _emptyHint.Dock = DockStyle.Fill;
+        _emptyHint.BackColor = Theme.Background;
+        _emptyHintText.Font = Theme.Ui;
+        _emptyHintText.ForeColor = Theme.Muted;
+        _emptyHintText.Dock = DockStyle.Fill;
+        _emptyHintText.TextAlign = ContentAlignment.MiddleCenter;
+        _emptyHint.Controls.Add(_emptyHintText);
+        centerHost.Controls.Add(_docs);
+        centerHost.Controls.Add(_emptyHint);
 
         // Bottom: Output / Error List.
         _outputPanel.Dock = DockStyle.Bottom;
@@ -214,7 +257,7 @@ internal sealed class MainForm : Form
         _outputSplitter.Visible = false;
 
         // Dock order: fill first, then edges (last added = outermost).
-        root.Controls.Add(_docs);
+        root.Controls.Add(centerHost);
         root.Controls.Add(_outputSplitter);
         root.Controls.Add(_outputPanel);
         root.Controls.Add(_rightSplitter);
@@ -349,6 +392,17 @@ internal sealed class MainForm : Form
         });
 
         var view = new ToolStripMenuItem("View");
+        _toolboxMenuItem = new ToolStripMenuItem("Toolbox")
+        {
+            CheckOnClick = true,
+            Checked = true,
+            ShortcutKeyDisplayString = "Ctrl+Alt+X",
+        };
+        _toolboxMenuItem.CheckedChanged += (_, _) =>
+        {
+            _toolboxVisible = _toolboxMenuItem.Checked;
+            UpdateRightPanel();
+        };
         _outputMenuItem = new ToolStripMenuItem("Output")
         {
             CheckOnClick = true,
@@ -387,6 +441,7 @@ internal sealed class MainForm : Form
             Item("Code", (_, _) => ShowCodeView(), "F7"),
             Item("Design", (_, _) => ShowDesignView(), "Shift+F7"),
             new ToolStripSeparator(),
+            _toolboxMenuItem,
             _outputMenuItem,
             _snapMenuItem,
             zoom,
@@ -425,8 +480,22 @@ internal sealed class MainForm : Form
                 await BuildAsync(null, runAfter: true), "F5"),
         });
 
+        var sourceControl = new ToolStripMenuItem("Source Control");
+        sourceControl.DropDownItems.AddRange(new ToolStripItem[]
+        {
+            Item("Initialize Repository",
+                async (_, _) => await GitInitAsync()),
+            Item("Commit…", async (_, _) => await GitCommitAsync()),
+            new ToolStripSeparator(),
+            Item("Push", async (_, _) => await GitPushPullAsync(push: true)),
+            Item("Pull", async (_, _) => await GitPushPullAsync(push: false)),
+            new ToolStripSeparator(),
+            Item("Refresh Status",
+                async (_, _) => await RefreshGitStatusAsync()),
+        });
+
         menu.Items.AddRange(new ToolStripItem[]
-            { file, edit, view, project, build });
+            { file, edit, view, project, sourceControl, build });
         MainMenuStrip = menu;
         return menu;
     }
@@ -461,6 +530,7 @@ internal sealed class MainForm : Form
         if (first is not null)
             OpenDocument(first, design: first.Designer is not null);
         SetStatus(session.ProjectPath);
+        _ = RefreshGitStatusAsync();
     }
 
     private void NewProject()
@@ -470,8 +540,14 @@ internal sealed class MainForm : Form
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         try
         {
-            SetProject(ProjectSession.CreateNew(
-                dialog.ProjectDirectory, dialog.ProjectName));
+            // The dialog also offers Open Existing…; creating over
+            // an existing project only happens after its overwrite
+            // confirmation (dialog.Overwrite).
+            SetProject(dialog.Choice == StartupAction.OpenExisting
+                ? ProjectSession.Open(dialog.SelectedProjectPath!)
+                : ProjectSession.CreateNew(
+                    dialog.ProjectDirectory, dialog.ProjectName,
+                    dialog.Overwrite));
         }
         catch (Exception ex)
         {
@@ -668,16 +744,39 @@ internal sealed class MainForm : Form
 
     private void UpdateRightPanel()
     {
+        // Toolbox stays visible (View > Toolbox toggles it); only
+        // its enabled state follows the Design tab. Hiding the
+        // whole panel outside Design view is what made the toolbox
+        // "missing" in the first Windows user test.
         var designActive = _activeView is { IsDesignActive: true };
-        _rightPanel.Visible = designActive;
-        _rightSplitter.Visible = designActive;
+        _rightPanel.Visible = _toolboxVisible;
+        _rightSplitter.Visible = _toolboxVisible;
+        _palette.Enabled = designActive;
+        _toolboxHint.Visible = !designActive;
         _inspector.SetSession(designActive
             ? _activeView!.Document.Designer
             : null);
         if (_snapMenuItem is not null &&
             _activeView?.Document.Designer is { } designer)
             _snapMenuItem.Checked = designer.SnapEnabled;
+        UpdateEmptyHint();
         UpdateCaretStatus();
+    }
+
+    /// <summary>Center empty-state hint while no document tab is
+    /// open: how to create/open a project from the empty IDE, or
+    /// how to open a document from the explorer.</summary>
+    private void UpdateEmptyHint()
+    {
+        _emptyHint.Visible = _docs.TabPages.Count == 0;
+        _emptyHintText.Text = _project is null
+            ? "No project open.\n\n" +
+              "File ▸ New Project…\n" +
+              "File ▸ Open Project…  (Ctrl+O)\n" +
+              "File ▸ Recent Projects"
+            : "No document open.\n\n" +
+              "Double-click a form, module or class\n" +
+              "in the Project Explorer.";
     }
 
     private void OnPaletteAddRequested(PaletteItem item)
@@ -704,7 +803,7 @@ internal sealed class MainForm : Form
                 _explorerSignature = "none";
                 _explorer.Nodes.Clear();
                 _explorer.Nodes.Add(
-                    "(No project — File ▸ New Project)");
+                    "(No project — File ▸ New / Open Project)");
             }
             return;
         }
@@ -712,7 +811,8 @@ internal sealed class MainForm : Form
             _project.Project.Startup + "|" +
             string.Join("|", _project.Documents.Select(d =>
                 $"{d.Item.Kind}:{d.Item.Name}:" +
-                $"{(d.IsDirty || ViewDirty(d) ? "*" : "")}"));
+                $"{(d.IsDirty || ViewDirty(d) ? "*" : "")}:" +
+                $"{_gitRepo.MarkerFor(d.Item.RelativePath, _project.ProjectDirectory)}"));
         if (signature == _explorerSignature)
         {
             SelectExplorerNode(_activeView?.Document);
@@ -746,13 +846,20 @@ internal sealed class MainForm : Form
                         _project.Project.Startup is { } startup &&
                         startup.Equals(doc.Item.Name,
                             StringComparison.OrdinalIgnoreCase);
+                    var gitMarker = _gitRepo.MarkerFor(
+                        doc.Item.RelativePath,
+                        _project.ProjectDirectory);
                     group.Nodes.Add(new TreeNode(
                         doc.Item.Name +
                         (isStartup ? "  ▶" : "") +
-                        (doc.IsDirty || ViewDirty(doc) ? " *" : ""))
+                        (doc.IsDirty || ViewDirty(doc) ? " *" : "") +
+                        (gitMarker is null ? "" : $"  [{gitMarker}]"))
                     {
                         Tag = doc,
-                        ToolTipText = doc.Item.RelativePath,
+                        ToolTipText = doc.Item.RelativePath +
+                            (gitMarker is null
+                                ? ""
+                                : $"  (git: {gitMarker})"),
                     });
                 }
                 root.Nodes.Add(group);
@@ -952,6 +1059,7 @@ internal sealed class MainForm : Form
             _project.SetExeName(dialog.ExeName);
             _project.SetStartup(dialog.Startup);
             _project.SetDeployment(dialog.Deployment);
+            _project.SetKeepGenerated(dialog.KeepGenerated);
             SetStatus("Project properties updated " +
                       "(Save All writes the .vbp).");
         }
@@ -960,6 +1068,178 @@ internal sealed class MainForm : Form
             ShowError(ex.Message);
         }
         RefreshAll();
+    }
+
+    // ---- source control (Git v1) -----------------------------------------------------
+    //
+    // System git CLI via VB7.IDE.Core.GitService. Status bar shows
+    // branch + changed count; explorer nodes carry [M]/[?]/[A]
+    // markers. No merge-conflict UI / history graph in v1: git's
+    // own output lands in the Output panel.
+
+    private async Task<bool> EnsureGitAvailableAsync()
+    {
+        _gitAvailable ??= await _git.IsGitAvailableAsync();
+        if (_gitAvailable.Value) return true;
+        ShowError(
+            "Git was not found on PATH.\n\n" +
+            "Install Git for Windows (https://git-scm.com) and " +
+            "restart the IDE to use source control.");
+        return false;
+    }
+
+    private async Task RefreshGitStatusAsync()
+    {
+        if (_project is null)
+        {
+            _gitRepo = GitRepoStatus.NotARepository;
+            _gitStatus.Text = "";
+            return;
+        }
+        try
+        {
+            _gitAvailable ??= await _git.IsGitAvailableAsync();
+            _gitRepo = _gitAvailable.Value
+                ? await _git.GetStatusAsync(_project.ProjectDirectory)
+                : GitRepoStatus.NotARepository;
+        }
+        catch (Exception)
+        {
+            _gitRepo = GitRepoStatus.NotARepository;
+        }
+        _gitStatus.Text = _gitRepo.StatusText;
+        _explorerSignature = ""; // markers may have changed
+        RefreshExplorer();
+    }
+
+    private void LogGitOutput(string title, string output)
+    {
+        ShowOutputPanel(true);
+        _outputTabs.SelectedIndex = 0;
+        _output.AppendText($"> git {title}\r\n" +
+            output.Replace("\n", "\r\n"));
+        if (!output.EndsWith('\n')) _output.AppendText("\r\n");
+        _output.SelectionStart = _output.TextLength;
+        _output.ScrollToCaret();
+    }
+
+    private async Task GitInitAsync()
+    {
+        if (_project is null || _gitBusy)
+        {
+            if (_project is null)
+                SetStatus("Open or create a project first.");
+            return;
+        }
+        if (!await EnsureGitAvailableAsync()) return;
+        if (GitService.FindRepositoryRoot(
+                _project.ProjectDirectory) is { } existing)
+        {
+            SetStatus($"Already a Git repository: {existing}");
+            await RefreshGitStatusAsync();
+            return;
+        }
+        _gitBusy = true;
+        try
+        {
+            SaveAll();
+            var output = await _git.InitializeRepositoryAsync(
+                _project.ProjectDirectory);
+            LogGitOutput("init", output +
+                ".gitignore written (bin/ and obj/ excluded).\n");
+            SetStatus("Git repository initialized. " +
+                      "Source Control ▸ Commit… for the first commit.");
+        }
+        catch (Exception ex)
+        {
+            ShowError(ex.Message);
+        }
+        finally
+        {
+            _gitBusy = false;
+            await RefreshGitStatusAsync();
+        }
+    }
+
+    private async Task GitCommitAsync()
+    {
+        if (_project is null || _gitBusy)
+        {
+            if (_project is null)
+                SetStatus("Open or create a project first.");
+            return;
+        }
+        if (!await EnsureGitAvailableAsync()) return;
+        if (GitService.FindRepositoryRoot(
+                _project.ProjectDirectory) is null)
+        {
+            ShowError(
+                "This project is not in a Git repository yet.\n\n" +
+                "Use Source Control ▸ Initialize Repository first.");
+            return;
+        }
+        SaveAll();
+        await RefreshGitStatusAsync();
+        var changed = _gitRepo.Entries
+            .Select(e => $"{e.Marker}  {e.Path}")
+            .ToList();
+        var message = CommitDialog.Show(this, changed);
+        if (message is null) return;
+        _gitBusy = true;
+        try
+        {
+            var output = await _git.CommitAllAsync(
+                _project.ProjectDirectory, message);
+            LogGitOutput("commit", output);
+            SetStatus("Committed: " + message.Split('\n')[0]);
+        }
+        catch (Exception ex)
+        {
+            LogGitOutput("commit", ex.Message + "\n");
+            ShowError(ex.Message);
+        }
+        finally
+        {
+            _gitBusy = false;
+            await RefreshGitStatusAsync();
+        }
+    }
+
+    private async Task GitPushPullAsync(bool push)
+    {
+        if (_project is null || _gitBusy)
+        {
+            if (_project is null)
+                SetStatus("Open or create a project first.");
+            return;
+        }
+        if (!await EnsureGitAvailableAsync()) return;
+        _gitBusy = true;
+        try
+        {
+            var output = push
+                ? await _git.PushAsync(_project.ProjectDirectory)
+                : await _git.PullAsync(_project.ProjectDirectory);
+            LogGitOutput(push ? "push" : "pull",
+                output.Length == 0 ? "(up to date)\n" : output);
+            SetStatus(push ? "Pushed." : "Pulled.");
+            if (!push)
+            {
+                // Files may have changed on disk; reopen documents.
+                var path = _project.ProjectPath;
+                SetProject(ProjectSession.Open(path));
+            }
+        }
+        catch (Exception ex)
+        {
+            LogGitOutput(push ? "push" : "pull", ex.Message + "\n");
+            ShowError(ex.Message);
+        }
+        finally
+        {
+            _gitBusy = false;
+            await RefreshGitStatusAsync();
+        }
     }
 
     // ---- save ------------------------------------------------------------------------
@@ -993,6 +1273,7 @@ internal sealed class MainForm : Form
             _project.SaveAll();
             SetStatus($"Saved all — {_project.ProjectPath}");
             RefreshAll();
+            _ = RefreshGitStatusAsync();
             return true;
         }
         catch (Exception ex)
@@ -1026,8 +1307,9 @@ internal sealed class MainForm : Form
     /// <summary>
     /// Save All, run vb7c through BuildService, show Output/Error
     /// List. When ExeName differs from the project name, vb7c still
-    /// writes Name.exe; Make copies it to the ExeName destination
-    /// (ProjectSession.ExpectedExePath) and reports that path/size.
+    /// writes Name.exe; Make renames it to the ExeName destination
+    /// (ProjectSession.ExpectedExePath) so the output folder holds
+    /// only the runnable exe, and reports that path/size.
     /// </summary>
     private async Task<bool> BuildAsync(string? outputDirectory,
         bool runAfter)
@@ -1142,9 +1424,9 @@ internal sealed class MainForm : Form
             File.Exists(produced))
         {
             Directory.CreateDirectory(outDir);
-            File.Copy(produced, final, overwrite: true);
+            File.Move(produced, final, overwrite: true);
             _output.AppendText(
-                $"ExeName: copied {Path.GetFileName(produced)} → " +
+                $"ExeName: renamed {Path.GetFileName(produced)} → " +
                 $"{Path.GetFileName(final)}\r\n");
         }
         return File.Exists(final) ? final : produced;
@@ -1277,6 +1559,7 @@ internal sealed class MainForm : Form
               $"{(_project.IsDirty || _views.Values.Any(
                   v => v.HasUnflushedCode) ? " *" : "")}" +
               $"  ({_project.ProjectPath})";
+        UpdateEmptyHint();
         UpdateCaretStatus();
     }
 
@@ -1327,6 +1610,10 @@ internal sealed class MainForm : Form
             case Keys.Control | Keys.Shift | Keys.S:
                 SaveAll(); return true;
             case Keys.Control | Keys.O: OpenProject(); return true;
+            case Keys.Control | Keys.Alt | Keys.X:
+                if (_toolboxMenuItem is not null)
+                    _toolboxMenuItem.Checked = !_toolboxMenuItem.Checked;
+                return true;
             case Keys.Control | Keys.F:
                 ShowFind(replace: false); return true;
             case Keys.Control | Keys.H:

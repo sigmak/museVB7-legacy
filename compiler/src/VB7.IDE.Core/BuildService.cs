@@ -12,7 +12,8 @@ namespace VB7.Ide;
 //
 // vb7c names its output after the .vbp Name= (Name.exe), always.
 // When the project sets a different ExeName32, the IDE Make step
-// renames/copies Name.exe to ExeName after a successful build;
+// renames Name.exe to ExeName after a successful build (move, so
+// the output folder never holds a duplicate intermediate exe);
 // CompileCommand.ExpectedExePath is therefore Name.exe (what vb7c
 // actually produced), while ProjectSession.ExpectedExePath is the
 // final Make destination.
@@ -142,14 +143,21 @@ public sealed class BuildService
             DeploymentMode.FrameworkDependent
             ? Array.Empty<string>()
             : new[] { "--deploy", project.Project.Deployment.CliName() };
+        // Generated C# goes to obj/ by default so the output folder
+        // holds only runnable files; the project option keeps it
+        // visible in the output folder instead.
+        var keepArgs = project.Project.KeepGenerated
+            ? new[] { "--keep-generated" }
+            : Array.Empty<string>();
+        var extraArgs = deployArgs.Concat(keepArgs).ToArray();
         if (vb7cPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
             return new CompileCommand("dotnet",
                 new[] { vb7cPath, project.ProjectPath, outDir }
-                    .Concat(deployArgs).ToArray(),
+                    .Concat(extraArgs).ToArray(),
                 project.ProjectPath, outDir, expectedExe);
         return new CompileCommand(vb7cPath,
             new[] { project.ProjectPath, outDir }
-                .Concat(deployArgs).ToArray(),
+                .Concat(extraArgs).ToArray(),
             project.ProjectPath, outDir, expectedExe);
     }
 

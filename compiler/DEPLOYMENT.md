@@ -22,9 +22,12 @@ IDE의 Make 또는 `vb7c Calculator.vbp <출력폴더> --deploy <모드>`로
 기본 모드 6개 파일 구성: `Calculator.exe` 160,768 (apphost) +
 `Calculator.dll` 6,656 + `VB7.Runtime.dll` 53,760 +
 `VB7.WinForms.dll` 41,984 + `Calculator.deps.json` 820 +
-`Calculator.runtimeconfig.json` 211. 여기에 생성된
-`Calculator.cs` 6,429 bytes가 출력 폴더에 함께 남는다 (읽어볼 수
-있는 코드라는 설계 원칙; 전달할 때는 빼도 된다).
+`Calculator.runtimeconfig.json` 211. 이 6개가 실행에 필요한
+전부다. 중간 산출물(생성된 `Calculator.cs`, 배포 publish 임시
+프로젝트)은 프로젝트 옆 `obj/` 폴더에 들어가고, 출력 폴더
+(`bin/`)에는 실행 파일만 남는다. 생성 코드를 출력 폴더에서
+보고 싶으면 프로젝트 속성의 "Keep generated C#" 옵션을 켜거나
+`vb7c --keep-generated`를 쓴다 (`.vbp`에 `VB7KeepGenerated=1`).
 
 ### 트리밍과 NativeAOT가 안 되는 이유
 

@@ -5,6 +5,7 @@ using VB7.Compiler;
 // usage: vb7c <input.bas|.cls|.frm|.vbp> <output-dir> [--headless]
 //        [--deploy framework|single-file|self-contained|
 //                  self-contained-single-file|self-contained-compressed]
+//        [--keep-generated]
 //
 // A project with forms compiles to a win-x64 framework-dependent
 // WinForms exe (apphost + dll + runtimeconfig + deps.json +
@@ -18,8 +19,16 @@ using VB7.Compiler;
 // SDK project wrapping the generated C#, so they need the .NET 10
 // SDK at build time; the framework default needs no SDK.
 // Sizes/trade-offs: compiler/DEPLOYMENT.md.
+//
+// Generated C# goes to obj/ next to the input project, not into
+// the output folder: bin/ holds only runnable files (and
+// single-file output really is one exe). --keep-generated, or
+// VB7KeepGenerated=1 in the .vbp, keeps the .cs in the output
+// folder for inspection.
 var positional = new List<string>();
 var headless = false;
+var keepGenerated = false;
+var keepGeneratedFromCli = false;
 var deploy = DeploymentMode.FrameworkDependent;
 var deployFromCli = false;
 for (var i = 0; i < args.Length; i++)
@@ -28,6 +37,10 @@ for (var i = 0; i < args.Length; i++)
     {
         case "--headless":
             headless = true;
+            break;
+        case "--keep-generated":
+            keepGenerated = true;
+            keepGeneratedFromCli = true;
             break;
         case "--deploy" when i + 1 < args.Length:
             try { deploy = DeploymentModes.Parse(args[++i]); deployFromCli = true; }
@@ -57,7 +70,7 @@ if (positional.Count < 2)
 {
     Console.Error.WriteLine(
         "usage: vb7c <input.bas|.cls|.frm|.vbp> <output-dir> " +
-        "[--headless] [--deploy <mode>]");
+        "[--headless] [--deploy <mode>] [--keep-generated]");
     return 2;
 }
 
@@ -69,6 +82,7 @@ try
 {
     var project = await LoadInputs(inputPath);
     if (!deployFromCli) deploy = project.Deployment;
+    if (!keepGeneratedFromCli) keepGenerated = project.KeepGenerated;
     var hasForms = project.Inputs.Any(i => i.KindHint == ModuleKind.Form);
     var winForms = hasForms && !headless;
     string? startupForm = null;
@@ -88,7 +102,12 @@ try
 
     var result = VbCompiler.CompileProject(project.Inputs, project.AssemblyName,
         new CompileOptions(winForms, startupForm));
-    var csPath = Path.Combine(outDir, project.AssemblyName + ".cs");
+    var csPath = BuildOutputLayout.GeneratedSourcePath(
+        inputPath, outDir, project.AssemblyName, keepGenerated);
+    Directory.CreateDirectory(Path.GetDirectoryName(csPath)!);
+    if (!keepGenerated)
+        BuildOutputLayout.RemoveStaleGeneratedSource(
+            outDir, project.AssemblyName);
     if (deploy != DeploymentMode.FrameworkDependent)
     {
         if (!winForms)
@@ -97,7 +116,7 @@ try
                 "(headless/.bas/.cls output is a plain dll).");
         await File.WriteAllTextAsync(csPath, result.GeneratedCSharp);
         Console.WriteLine($"generated: {csPath}");
-        await PublishDeployment(deploy, project.AssemblyName,
+        await PublishDeployment(deploy, inputPath, project.AssemblyName,
             result.GeneratedCSharp, outDir);
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
         return 0;
@@ -163,7 +182,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
         return new ProjectInputs(
             new List<ModuleInput> { new(source, name, kind) }, name,
             StartupForm: null, StartupIsSubMain: false,
-            DeploymentMode.FrameworkDependent);
+            DeploymentMode.FrameworkDependent, KeepGenerated: false);
     }
 
     // .vbp project file: Form=Form1.frm / Module=Mod1; Mod1.bas /
@@ -175,6 +194,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     string? startupForm = null;
     var startupIsSubMain = false;
     var deployment = DeploymentMode.FrameworkDependent;
+    var keepGenerated = false;
     foreach (var rawLine in await File.ReadAllLinesAsync(inputPath))
     {
         var line = rawLine.Trim();
@@ -192,6 +212,12 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
                 // ignored here (the IDE preserves them verbatim).
                 if (DeploymentModes.TryParse(value, out var parsed))
                     deployment = parsed;
+                break;
+            case "vb7keepgenerated":
+                // VB7 extension key: keep generated C# in the
+                // output folder instead of obj/.
+                keepGenerated = value is "1" or "-1" ||
+                    value.Equals("true", StringComparison.OrdinalIgnoreCase);
                 break;
             case "startup":
                 if (value.Equals("Sub Main", StringComparison.OrdinalIgnoreCase))
@@ -228,7 +254,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     if (inputs.Count == 0)
         throw new CompileException($"No Form/Module/Class entries in {inputPath}");
     return new ProjectInputs(inputs, assemblyName, startupForm,
-        startupIsSubMain, deployment);
+        startupIsSubMain, deployment, keepGenerated);
 }
 
 static string ResolveProjectFile(string projectDir, string value)
@@ -243,12 +269,15 @@ static string ResolveProjectFile(string projectDir, string value)
 /// <summary>
 /// Non-default deployment (phase 5): wrap the generated C# in a
 /// temporary SDK project and `dotnet publish` it into the output
-/// directory. Needs the .NET 10 SDK on PATH (or DOTNET_ROOT /
-/// ~/.dotnet). Publish output is reported as total size/file count;
-/// failures surface the publish output tail.
+/// directory. The temporary project and publish staging live under
+/// obj/ next to the input (intermediates never touch the output
+/// folder) and are deleted afterwards. Needs the .NET 10 SDK on
+/// PATH (or DOTNET_ROOT / ~/.dotnet). Publish output is reported
+/// as total size/file count; failures surface the publish tail.
 /// </summary>
 static async Task PublishDeployment(DeploymentMode deploy,
-    string assemblyName, string generatedCSharp, string outDir)
+    string inputPath, string assemblyName, string generatedCSharp,
+    string outDir)
 {
     var dotnet = FindDotnet()
         ?? throw new CompileException(
@@ -259,8 +288,8 @@ static async Task PublishDeployment(DeploymentMode deploy,
     var winFormsDll = VbCompiler.FindWinFormsAssembly()
         ?? throw new CompileException("VB7.WinForms.dll not found");
 
-    var tempDir = Path.Combine(Path.GetTempPath(),
-        "vb7c-deploy-" + Guid.NewGuid().ToString("N"));
+    var tempDir = BuildOutputLayout.PublishTempDirectory(
+        inputPath, Guid.NewGuid().ToString("N"));
     var publishDir = Path.Combine(tempDir, "publish");
     Directory.CreateDirectory(tempDir);
     try
@@ -356,4 +385,5 @@ static string? FindDotnet()
 }
 
 sealed record ProjectInputs(List<ModuleInput> Inputs, string AssemblyName,
-    string? StartupForm, bool StartupIsSubMain, DeploymentMode Deployment);
+    string? StartupForm, bool StartupIsSubMain, DeploymentMode Deployment,
+    bool KeepGenerated);

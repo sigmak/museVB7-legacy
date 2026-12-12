@@ -19,6 +19,13 @@ using VB7.Ide;
 //  7. Deployment modes (phase 5): name parsing, publish arguments,
 //     temp project xml, VB7Deploy= .vbp key round-trip, --deploy
 //     build-command plumbing.
+//  8. First Windows user test fixes (2026-12-13): startup cancel
+//     starts empty, open-existing + missing-file message, new
+//     project overwrite decision, output layout (generated C# and
+//     publish intermediates under obj/, bin/ runtime files only,
+//     VB7KeepGenerated opt-in) incl. a real vb7c Make run.
+//  9. Source control v1: git status parsing, .gitignore, command
+//     construction, temp-repo init/status/commit integration.
 // Exit code = number of failures.
 
 var examplesDir = args.Length > 0
@@ -675,6 +682,427 @@ Check("deployment: VB7Deploy .vbp key round-trip + build command", () =>
     }
     finally { Directory.Delete(dir, recursive: true); }
 });
+
+// ---- 8. first Windows user test fixes --------------------------------------
+
+Check("startup: cancel starts empty, open/create give a session", () =>
+{
+    var cancelled = StartupFlow.Cancelled();
+    Assert(cancelled.IsEmpty && cancelled.Session is null,
+        "cancelled startup dialog = empty IDE, not exit");
+
+    var dir = NewTempDir();
+    try
+    {
+        var created = StartupFlow.Create(dir, "StartApp");
+        Assert(!created.IsEmpty &&
+               created.Session!.Project.Name == "StartApp",
+            "create at startup");
+        var opened = StartupFlow.Open(created.Session!.ProjectPath);
+        Assert(!opened.IsEmpty &&
+               opened.Session!.Documents.Count == 1,
+            "open existing at startup");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("open existing: missing .vbp / missing item files are clear", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        try
+        {
+            ProjectSession.Open(Path.Combine(dir, "Nope.vbp"));
+            throw new InvalidOperationException("open should have failed");
+        }
+        catch (FileNotFoundException ex)
+        {
+            Assert(ex.Message.Contains("Project file not found"),
+                "missing .vbp message: " + ex.Message.Split('\n')[0]);
+        }
+
+        var session = ProjectSession.CreateNew(dir, "BrokenApp");
+        File.Delete(Path.Combine(dir, "Form1.frm"));
+        try
+        {
+            ProjectSession.Open(session.ProjectPath);
+            throw new InvalidOperationException("open should have failed");
+        }
+        catch (FileNotFoundException ex)
+        {
+            Assert(ex.Message.Contains("Form1.frm") &&
+                   ex.Message.Contains("missing"),
+                "missing item listed: " + ex.Message.Replace("\n", " / "));
+        }
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("new project overwrite: conflicts named, cancel keeps, overwrite replaces", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        var first = ProjectSession.CreateNew(dir, "SameApp");
+        var vbpPath = first.ProjectPath;
+        var frmPath = Path.Combine(dir, "Form1.frm");
+        File.AppendAllText(vbpPath, "' user edit marker\n");
+        var vbpBefore = File.ReadAllText(vbpPath);
+        var frmBefore = File.ReadAllText(frmPath);
+
+        var conflicts = ProjectTemplate.FindConflicts(dir, "SameApp");
+        Assert(conflicts.Count == 2 &&
+               conflicts.Any(c => c.EndsWith("SameApp.vbp")) &&
+               conflicts.Any(c => c.EndsWith("Form1.frm")),
+            "both template files reported as conflicts");
+        Assert(ProjectTemplate.FindConflicts(
+                   Path.Combine(dir, "elsewhere"), "SameApp").Count == 0,
+            "empty folder has no conflicts");
+
+        // Cancel path: no overwrite flag -> throws, files untouched.
+        AssertThrows<IOException>(
+            () => ProjectSession.CreateNew(dir, "SameApp"),
+            "create over existing without confirmation throws");
+        Assert(File.ReadAllText(vbpPath) == vbpBefore &&
+               File.ReadAllText(frmPath) == frmBefore,
+            "cancel leaves existing project untouched");
+
+        // Overwrite path: template replaces both files.
+        var second = ProjectSession.CreateNew(
+            dir, "SameApp", overwrite: true);
+        Assert(!File.ReadAllText(vbpPath).Contains("user edit marker"),
+            "overwrite replaces the .vbp");
+        Assert(second.Project.Name == "SameApp" && !second.IsDirty,
+            "overwritten project opens clean");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("output layout: intermediates under obj/, bin/ runtime only", () =>
+{
+    var input = Path.Combine("proj", "Project1.vbp");
+    var bin = Path.Combine("proj", "bin");
+    Assert(BuildOutputLayout.IntermediateDirectory(input) ==
+           Path.Combine(Path.GetFullPath("proj"), "obj"),
+        "obj/ next to the project");
+    Assert(BuildOutputLayout.GeneratedSourcePath(
+               input, bin, "Project1") ==
+           Path.Combine(Path.GetFullPath("proj"), "obj", "Project1.cs"),
+        "generated C# defaults to obj/");
+    Assert(BuildOutputLayout.GeneratedSourcePath(
+               input, bin, "Project1", keepInOutput: true) ==
+           Path.Combine(bin, "Project1.cs"),
+        "keep-generated opt-in puts the .cs in the output folder");
+    Assert(BuildOutputLayout.PublishTempDirectory(input, "abc")
+               .StartsWith(Path.Combine(
+                   Path.GetFullPath("proj"), "obj") +
+                   Path.DirectorySeparatorChar),
+        "publish temp project/staging under obj/");
+
+    var framework = BuildOutputLayout.FrameworkOutputFiles(
+        "Project1", winForms: true);
+    Assert(framework.SequenceEqual(new[]
+    {
+        "Project1.exe", "Project1.dll",
+        "Project1.runtimeconfig.json", "Project1.deps.json",
+        "VB7.Runtime.dll", "VB7.WinForms.dll",
+    }), "framework bin/ is exactly the runnable files");
+    Assert(!framework.Any(f => f.EndsWith(".cs")),
+        "no generated source in bin/");
+
+    // Stale cleanup only removes vb7c-generated files.
+    var dir = NewTempDir();
+    try
+    {
+        var stale = Path.Combine(dir, "Project1.cs");
+        File.WriteAllText(stale,
+            BuildOutputLayout.GeneratedHeader + "\n// stale\n");
+        Assert(BuildOutputLayout.RemoveStaleGeneratedSource(
+                   dir, "Project1") && !File.Exists(stale),
+            "stale generated .cs removed from bin/");
+        File.WriteAllText(stale, "// hand-written\n");
+        Assert(!BuildOutputLayout.RemoveStaleGeneratedSource(
+                   dir, "Project1") && File.Exists(stale),
+            "hand-written .cs is never deleted");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+
+    // VB7KeepGenerated .vbp key: default writes nothing, opt-in
+    // round-trips, build command carries --keep-generated.
+    var plain = "Type=Exe\nForm=Form1.frm\nName=\"Project1\"\n" +
+                "Startup=\"Form1\"\n";
+    var project = VbpProject.Parse(plain);
+    Assert(!project.KeepGenerated &&
+           project.Serialize() == plain,
+        "default: no VB7KeepGenerated key, byte-identical");
+    project.KeepGenerated = true;
+    var withKey = project.Serialize();
+    Assert(withKey.Contains("VB7KeepGenerated=1"), "key written");
+    Assert(VbpProject.Parse(withKey).KeepGenerated,
+        "key parsed back");
+    var reparsed = VbpProject.Parse(withKey);
+    reparsed.KeepGenerated = false;
+    Assert(!reparsed.Serialize().Contains("VB7KeepGenerated"),
+        "back to default drops the key");
+
+    var sessionDir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(sessionDir, "KeepApp");
+        var service = new BuildService();
+        Assert(!service.BuildCommand(session, "/tools/vb7c.dll")
+                   .Arguments.Contains("--keep-generated"),
+            "default Make command has no --keep-generated");
+        session.SetKeepGenerated(true);
+        Assert(service.BuildCommand(session, "/tools/vb7c.dll")
+                   .Arguments.Contains("--keep-generated"),
+            "opt-in Make command carries --keep-generated");
+        session.SaveAll();
+        Assert(ProjectSession.Open(session.ProjectPath)
+                   .Project.KeepGenerated,
+            "keep-generated persists through SaveAll/reopen");
+    }
+    finally { Directory.Delete(sessionDir, recursive: true); }
+});
+
+Check("Make output contents: bin/ runtime only, generated in obj/", () =>
+{
+    var vb7c = FindVb7c();
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "MakeApp");
+        var bin = session.DefaultOutputDirectory;
+        Directory.CreateDirectory(bin);
+        // A stale generated .cs from an older vb7c sits in bin/.
+        File.WriteAllText(Path.Combine(bin, "MakeApp.cs"),
+            BuildOutputLayout.GeneratedHeader + "\n// stale\n");
+
+        var service = new BuildService();
+        var (exitCode, output) = service.RunAsync(
+                service.BuildCommand(session, vb7c))
+            .GetAwaiter().GetResult();
+        Assert(exitCode == 0, "vb7c Make succeeds: " +
+               output.Replace("\n", " / "));
+        var binFiles = Directory.GetFiles(bin)
+            .Select(Path.GetFileName).OrderBy(f => f).ToArray();
+        var expected = BuildOutputLayout
+            .FrameworkOutputFiles("MakeApp", winForms: true)
+            .OrderBy(f => f).ToArray();
+        Assert(binFiles.SequenceEqual(expected),
+            "bin/ holds exactly the runnable files, got: " +
+            string.Join(", ", binFiles));
+        var generated = Path.Combine(dir, "obj", "MakeApp.cs");
+        Assert(File.Exists(generated) &&
+               File.ReadAllText(generated).StartsWith(
+                   BuildOutputLayout.GeneratedHeader),
+            "generated C# is in obj/ next to the project");
+        Assert(output.Contains("generated: " + generated),
+            "vb7c reports the obj/ generated path");
+
+        // Opt-in: --keep-generated keeps the .cs in bin/.
+        session.SetKeepGenerated(true);
+        var (keepExit, keepOutput) = service.RunAsync(
+                service.BuildCommand(session, vb7c))
+            .GetAwaiter().GetResult();
+        Assert(keepExit == 0, "keep-generated Make succeeds: " +
+               keepOutput.Replace("\n", " / "));
+        Assert(File.Exists(Path.Combine(bin, "MakeApp.cs")),
+            "opt-in keeps generated C# in bin/");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+// ---- 9. source control (Git v1) ---------------------------------------------
+
+Check("git status parsing: branch/ahead/behind/entries/rename/quoted", () =>
+{
+    var (branch, ahead, behind, entries) = GitService.ParsePorcelain(
+        "## main...origin/main [ahead 1, behind 2]\n" +
+        " M Form1.frm\n" +
+        "M  Project1.vbp\n" +
+        "?? NewModule.bas\n" +
+        "A  Added.cls\n" +
+        " D Deleted.bas\n" +
+        "R  Old.frm -> New.frm\n" +
+        "?? \"with space.bas\"\n");
+    Assert(branch == "main" && ahead == 1 && behind == 2,
+        "branch header parsed");
+    Assert(entries.Count == 7, "all entries parsed");
+    Assert(entries[0].Marker == "M" && entries[0].Path == "Form1.frm",
+        "worktree-modified marker");
+    Assert(entries[2].IsUntracked && entries[2].Marker == "?",
+        "untracked marker");
+    Assert(entries[3].Marker == "A", "added marker");
+    Assert(entries[4].Marker == "D", "deleted marker");
+    Assert(entries[5].Marker == "R" &&
+           entries[5].OriginalPath == "Old.frm" &&
+           entries[5].Path == "New.frm", "rename parsed");
+    Assert(entries[6].Path == "with space.bas", "quoted path unquoted");
+
+    var (freshBranch, _, _, freshEntries) = GitService.ParsePorcelain(
+        "## No commits yet on main\n?? Form1.frm\n");
+    Assert(freshBranch == "main" && freshEntries.Count == 1,
+        "fresh repository header");
+    var (detached, _, _, _) = GitService.ParsePorcelain(
+        "## HEAD (no branch)\n");
+    Assert(detached is null, "detached HEAD has no branch");
+    var (clean, cleanAhead, _, cleanEntries) =
+        GitService.ParsePorcelain("## feature/x\n");
+    Assert(clean == "feature/x" && cleanAhead == 0 &&
+           cleanEntries.Count == 0, "clean branch, no upstream");
+
+    var status = new GitRepoStatus(true, "/repo", "main", 1, 0,
+        entries, HasRemote: true);
+    Assert(status.IsDirty && status.StatusText.Contains("main") &&
+           status.StatusText.Contains("↑1"), "status-bar text");
+    Assert(status.MarkerFor("Form1.frm", "/repo") == "M",
+        "marker lookup by project-relative path");
+    Assert(status.MarkerFor("Unchanged.bas", "/repo") is null,
+        "unchanged file has no marker");
+    Assert(!GitRepoStatus.NotARepository.IsRepository &&
+           GitRepoStatus.NotARepository.StatusText == "",
+        "not-a-repository status is empty");
+});
+
+Check("git .gitignore: content, create, append-missing, idempotent", () =>
+{
+    Assert(GitService.GitIgnoreContent.Contains("bin/\n") &&
+           GitService.GitIgnoreContent.Contains("obj/\n"),
+        "bin/ and obj/ excluded");
+    var dir = NewTempDir();
+    try
+    {
+        Assert(GitService.EnsureGitIgnore(dir), "created when absent");
+        var created = File.ReadAllText(Path.Combine(dir, ".gitignore"));
+        Assert(created == GitService.GitIgnoreContent, "exact content");
+        Assert(!GitService.EnsureGitIgnore(dir),
+            "second call changes nothing");
+
+        File.WriteAllText(Path.Combine(dir, ".gitignore"),
+            "*.tmp\nbin/\n");
+        Assert(GitService.EnsureGitIgnore(dir),
+            "missing entries appended");
+        var appended = File.ReadAllText(Path.Combine(dir, ".gitignore"));
+        Assert(appended.Contains("*.tmp") && appended.Contains("obj/"),
+            "user lines kept, obj/ added");
+        Assert(appended.Split("bin/").Length == 2,
+            "existing bin/ not duplicated");
+        Assert(!GitService.EnsureGitIgnore(dir), "append is idempotent");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("git command construction", () =>
+{
+    Assert(GitService.StatusArguments().SequenceEqual(
+        new[] { "status", "--porcelain=v1", "--branch" }), "status");
+    Assert(GitService.InitArguments().SequenceEqual(
+        new[] { "init" }), "init");
+    Assert(GitService.StageAllArguments().SequenceEqual(
+        new[] { "add", "-A", "--", "." }), "stage project folder");
+    Assert(GitService.CommitArguments("msg with spaces").SequenceEqual(
+        new[] { "commit", "-m", "msg with spaces" }),
+        "commit message is one argument");
+    Assert(GitService.PushArguments().SequenceEqual(
+        new[] { "push" }), "push");
+    Assert(GitService.PullArguments().SequenceEqual(
+        new[] { "pull", "--ff-only" }), "pull is fast-forward only");
+});
+
+Check("git temp repo: init/status/commit/push-without-remote", () =>
+{
+    var git = new GitService();
+    if (!git.IsGitAvailableAsync().GetAwaiter().GetResult())
+    {
+        Console.WriteLine("  (git CLI not available; " +
+                          "integration part skipped)");
+        return;
+    }
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "GitApp");
+        Assert(GitService.FindRepositoryRoot(dir) is null,
+            "not a repository before init");
+        var before = git.GetStatusAsync(dir).GetAwaiter().GetResult();
+        Assert(!before.IsRepository, "status before init");
+
+        git.InitializeRepositoryAsync(dir).GetAwaiter().GetResult();
+        Assert(GitService.FindRepositoryRoot(dir) == dir,
+            "repository root found after init");
+        Assert(File.Exists(Path.Combine(dir, ".gitignore")),
+            ".gitignore written by init");
+        // Local identity for the temp repo only.
+        git.RunGitAsync(dir, new[] { "config", "user.email",
+            "vb7-test@example.invalid" }).GetAwaiter().GetResult();
+        git.RunGitAsync(dir, new[] { "config", "user.name",
+            "VB7 Test" }).GetAwaiter().GetResult();
+
+        // Build output must not show up as changes.
+        Directory.CreateDirectory(Path.Combine(dir, "bin"));
+        File.WriteAllText(Path.Combine(dir, "bin", "GitApp.exe"), "x");
+        Directory.CreateDirectory(Path.Combine(dir, "obj"));
+        File.WriteAllText(Path.Combine(dir, "obj", "GitApp.cs"), "x");
+
+        var dirty = git.GetStatusAsync(dir).GetAwaiter().GetResult();
+        Assert(dirty.IsRepository && dirty.IsDirty,
+            "dirty after init");
+        Assert(dirty.Entries.All(e =>
+                   !e.Path.StartsWith("bin/") &&
+                   !e.Path.StartsWith("obj/")),
+            "bin/obj excluded by .gitignore");
+        Assert(dirty.MarkerFor("Form1.frm", dir) == "?",
+            "new form marked untracked");
+        Assert(!dirty.HasRemote, "no remote in temp repo");
+
+        git.CommitAllAsync(dir, "Initial commit")
+            .GetAwaiter().GetResult();
+        var clean = git.GetStatusAsync(dir).GetAwaiter().GetResult();
+        Assert(clean.IsRepository && !clean.IsDirty &&
+               clean.Branch is not null,
+            "clean after commit, branch known: " + clean.StatusText);
+
+        // Modify a tracked file: marker becomes M.
+        File.AppendAllText(Path.Combine(dir, "Form1.frm"), "\n");
+        var modified = git.GetStatusAsync(dir).GetAwaiter().GetResult();
+        Assert(modified.MarkerFor("Form1.frm", dir) == "M",
+            "modified marker after edit");
+
+        // Push without a remote: clear message, no crash.
+        try
+        {
+            git.PushAsync(dir).GetAwaiter().GetResult();
+            throw new InvalidOperationException("push should fail");
+        }
+        catch (InvalidOperationException ex)
+        {
+            Assert(ex.Message.Contains("No Git remote"),
+                "push without remote explains itself");
+        }
+        _ = session;
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+static string FindVb7c()
+{
+    var dir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (dir is not null)
+    {
+        foreach (var config in new[] { "Release", "Debug" })
+        {
+            var candidate = Path.Combine(dir.FullName, "src", "vb7c",
+                "bin", config, "net10.0", "vb7c.dll");
+            if (File.Exists(candidate)) return candidate;
+        }
+        dir = dir.Parent;
+    }
+    throw new FileNotFoundException(
+        "vb7c.dll not found above " + AppContext.BaseDirectory +
+        " (build VB7.slnx first)");
+}
 
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;
