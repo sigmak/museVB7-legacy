@@ -73,18 +73,23 @@ public sealed class DesignCanvas : Panel
     }
 
     private int TwipsToPx(int twips) =>
-        (int)Math.Round(twips / 15.0 * _zoom);
-    private int PxToTwips(int px) =>
-        (int)Math.Round(px * 15.0 / _zoom);
+        CanvasGeometry.TwipsToPx(twips, _zoom);
 
     private void OnSessionChanged()
     {
-        if (_dragging || _resizing)
+        if (_dragging || _resizing || _rubberBand)
         {
-            // Mid-gesture: don't destroy the control under the mouse;
-            // just follow the model and redraw adornments/guides.
+            // Mid-gesture: don't destroy the control under the mouse
+            // (Rebuild would drop mouse capture and the MouseUp,
+            // leaving _dragging stuck on so the control then follows
+            // the mouse to a strange place — the 2026-12-13 Windows
+            // test bug). Just follow the model and redraw
+            // adornments/guides. Selection adornments are recreated
+            // only when the selection itself changed (select-then-
+            // drag), never on every move (grip capture).
             SyncVisualPositions();
-            RepositionAdornments();
+            if (AdornmentsStale()) DrawAdornments();
+            else RepositionAdornments();
             DrawGuides();
         }
         else
@@ -472,6 +477,16 @@ public sealed class DesignCanvas : Panel
         }
     }
 
+    /// <summary>True when the drawn selection frames no longer
+    /// match the session selection (e.g. the mouse-down that
+    /// started this drag also changed the selection).</summary>
+    private bool AdornmentsStale()
+    {
+        var selected = _session.Selection
+            .Where(c => !c.IsMenu).ToHashSet();
+        return !selected.SetEquals(_frames.Keys);
+    }
+
     /// <summary>Follow the model during a drag without recreating
     /// the adornments (recreating would drop mouse capture).</summary>
     private void RepositionAdornments()
@@ -584,24 +599,47 @@ public sealed class DesignCanvas : Panel
             _session.ToggleSelect(control);
             return;
         }
-        if (!_session.IsSelected(control))
+        // Gesture state FIRST, selection second. Selecting raises
+        // Changed; with _dragging already set, OnSessionChanged
+        // takes the mid-gesture path instead of Rebuild()-ing the
+        // canvas and destroying the visual under the mouse (which
+        // also orphaned sender.Capture, lost the MouseUp, and left
+        // the control following the mouse afterwards).
+        if (control.IsMenu)
+        {
+            // Menus have no position to drag; selecting is enough
+            // (and must not drag the rest of the selection).
             _session.Select(control);
+            return;
+        }
         _dragging = true;
         _dragStartPx = ToClientPoint(sender, e);
-        _dragStartBounds = _session.GetBounds(control);
         _session.BeginTransaction();
         sender.Capture = true;
+        if (!_session.IsSelected(control))
+            _session.Select(control);
+        // Drag math is relative to the PRIMARY selection (the one
+        // MoveSelection snaps), which is not necessarily the
+        // clicked control in a multi-selection.
+        _dragStartBounds = _session.GetBounds(
+            _session.PrimarySelection ?? control);
     }
 
     private void OnSurfaceMouseDown(MouseEventArgs e, FrmControl root,
         bool rubberBand)
     {
         if (e.Button != MouseButtons.Left) return;
-        _session.Select(root);
-        if (!rubberBand) return;
+        if (!rubberBand)
+        {
+            _session.Select(root);
+            return;
+        }
         // Rubber-band multi-select starts on the client area.
+        // Same ordering rule as control drag: gesture flag before
+        // Select, so the canvas is not rebuilt under the mouse.
         _rubberBand = true;
         _dragStartPx = e.Location;
+        _session.Select(root);
         _rubberPanel = new Panel
         {
             BackColor = Theme.AccentSoft,
@@ -627,6 +665,15 @@ public sealed class DesignCanvas : Panel
 
     private void OnMouseMove(object? sender, MouseEventArgs e)
     {
+        // A move with no button pressed means the MouseUp was lost
+        // (capture dropped): end the gesture instead of letting
+        // the control follow the mouse around the form.
+        if ((_dragging || _resizing || _rubberBand) &&
+            e.Button != MouseButtons.Left)
+        {
+            FinishGesture();
+            return;
+        }
         if (_rubberBand && _rubberPanel is not null)
         {
             var rect = Rectangle.FromLTRB(
@@ -640,45 +687,46 @@ public sealed class DesignCanvas : Panel
         if (!_dragging && !_resizing) return;
         if (sender is not Control control) return;
         var now = ToClientPoint(control, e);
-        var deltaLeft = PxToTwips(now.X - _dragStartPx.X);
-        var deltaTop = PxToTwips(now.Y - _dragStartPx.Y);
+        var (deltaLeft, deltaTop) = CanvasGeometry.DragDeltaTwips(
+            _dragStartPx.X, _dragStartPx.Y, now.X, now.Y, _zoom);
         var primary = _session.PrimarySelection;
         if (primary is null) return;
 
         if (_dragging)
         {
             // Move relative to the drag start (not incrementally), so
-            // grid snap does not accumulate rounding drift.
+            // grid snap does not accumulate rounding drift. Zero
+            // mouse movement is a zero delta: a plain click to
+            // select never moves the control.
+            if (deltaLeft == 0 && deltaTop == 0) return;
+            var target = CanvasGeometry.MovedBounds(
+                _dragStartBounds, deltaLeft, deltaTop);
             var current = _session.GetBounds(primary);
             _session.MoveSelection(
-                _dragStartBounds.Left + deltaLeft - current.Left,
-                _dragStartBounds.Top + deltaTop - current.Top);
+                target.Left - current.Left,
+                target.Top - current.Top);
         }
         else if (_resizing)
         {
-            var b = _dragStartBounds;
-            var (left, top, width, height) =
-                (b.Left, b.Top, b.Width, b.Height);
-            if (_resizeHandle.Contains('e')) width = b.Width + deltaLeft;
-            if (_resizeHandle.Contains('s')) height = b.Height + deltaTop;
-            if (_resizeHandle.Contains('w'))
-            {
-                left = b.Left + deltaLeft;
-                width = b.Width - deltaLeft;
-            }
-            if (_resizeHandle.Contains('n'))
-            {
-                top = b.Top + deltaTop;
-                height = b.Height - deltaTop;
-            }
+            var b = CanvasGeometry.ResizedBounds(
+                _dragStartBounds, _resizeHandle, deltaLeft, deltaTop);
             if (primary.IsForm)
-                _session.SetBounds(primary, 0, 0, width, height);
+                _session.SetBounds(primary, 0, 0, b.Width, b.Height);
             else
-                _session.SetBounds(primary, left, top, width, height);
+                _session.SetBounds(primary, b.Left, b.Top,
+                    b.Width, b.Height);
         }
     }
 
     private void OnMouseUp(object? sender, MouseEventArgs e)
+    {
+        FinishGesture();
+    }
+
+    /// <summary>End any in-progress gesture (MouseUp, or a
+    /// button-less MouseMove after a lost MouseUp). Always clears
+    /// the gesture flags so no drag can get stuck on.</summary>
+    private void FinishGesture()
     {
         if (_rubberBand)
         {
@@ -730,28 +778,35 @@ public sealed class DesignCanvas : Panel
         if (e.Data?.GetData(typeof(PaletteItem)) is not PaletteItem item)
             return;
         var clientPoint = _client.PointToClient(new Point(e.X, e.Y));
-        // Drop into the container under the cursor, else the form.
+        // Drop into the innermost container under the cursor, else
+        // the form. Position is centered on the cursor in the
+        // parent's twip coordinates (CanvasGeometry, tested).
         var parent = _session.Document.Root;
-        var left = PxToTwips(clientPoint.X);
-        var top = PxToTwips(clientPoint.Y);
+        var origin = Point.Empty;
+        var bestArea = long.MaxValue;
         foreach (var candidate in _session.Document.AllControls()
                      .Where(ControlCatalog.IsContainer))
         {
             if (!_visuals.TryGetValue(candidate, out var visual)) continue;
-            var origin = _client.PointToClient(
+            var candidateOrigin = _client.PointToClient(
                 visual.PointToScreen(Point.Empty));
-            var rect = new Rectangle(origin, visual.Size);
-            if (rect.Contains(clientPoint))
+            var rect = new Rectangle(candidateOrigin, visual.Size);
+            var area = (long)rect.Width * rect.Height;
+            if (rect.Contains(clientPoint) && area < bestArea)
             {
+                bestArea = area;
                 parent = candidate;
-                left = PxToTwips(clientPoint.X - origin.X);
-                top = PxToTwips(clientPoint.Y - origin.Y);
+                origin = candidateOrigin;
             }
         }
         if (item.ShortType == "Menu")
             _session.AddControl(item);
         else
-            _session.AddControl(item, parent,
-                left - item.DefaultWidth / 2, top - item.DefaultHeight / 2);
+        {
+            var (left, top) = CanvasGeometry.DropPositionTwips(
+                clientPoint.X, clientPoint.Y, origin.X, origin.Y,
+                item.DefaultWidth, item.DefaultHeight, _zoom);
+            _session.AddControl(item, parent, left, top);
+        }
     }
 }
