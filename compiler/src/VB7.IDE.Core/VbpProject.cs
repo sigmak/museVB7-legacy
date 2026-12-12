@@ -97,6 +97,12 @@ public sealed class VbpProject
     public DeploymentMode Deployment { get; set; } =
         DeploymentMode.FrameworkDependent;
 
+    /// <summary>Keep generated C# in the Make output folder,
+    /// stored as VB7KeepGenerated=1. Default false: generated
+    /// sources go to obj/ next to the project so the output folder
+    /// holds only runnable files, and no key is written.</summary>
+    public bool KeepGenerated { get; set; }
+
     public List<ProjectItem> Items { get; } = new();
 
     public static VbpProject Parse(string text)
@@ -126,6 +132,14 @@ public sealed class VbpProject
                     line.OriginalValue = unquoted;
                     line.Quoted = value.StartsWith('"');
                     project.Deployment = deployMode;
+                    break;
+                case "vb7keepgenerated" when !seenKeys.Contains(key) &&
+                    TryParseBool(unquoted, out var keepGenerated):
+                    seenKeys.Add(key);
+                    line.Key = "VB7KeepGenerated";
+                    line.OriginalValue = unquoted;
+                    line.Quoted = value.StartsWith('"');
+                    project.KeepGenerated = keepGenerated;
                     break;
                 case "name" or "startup" or "exename32"
                     when seenKeys.Add(key):
@@ -260,6 +274,7 @@ public sealed class VbpProject
                         DeploymentMode.FrameworkDependent
                         ? null
                         : Deployment.CliName(),
+                    "VB7KeepGenerated" => KeepGenerated ? "1" : null,
                     _ => ExeName,
                 };
                 if (current is not null)
@@ -289,10 +304,24 @@ public sealed class VbpProject
             !emittedKeys.Contains("VB7Deploy") &&
             !_lines.Any(l => l.Key == "VB7Deploy"))
             output.Add("VB7Deploy=" + Deployment.CliName());
+        if (KeepGenerated &&
+            !emittedKeys.Contains("VB7KeepGenerated") &&
+            !_lines.Any(l => l.Key == "VB7KeepGenerated"))
+            output.Add("VB7KeepGenerated=1");
 
         var text = string.Join(_newline, output);
         if (_trailingNewline && output.Count > 0) text += _newline;
         return text;
+    }
+
+    private static bool TryParseBool(string value, out bool result)
+    {
+        result = value.Trim() is "1" or "-1" ||
+                 value.Trim().Equals("true",
+                     StringComparison.OrdinalIgnoreCase);
+        return result || value.Trim() is "0" ||
+               value.Trim().Equals("false",
+                   StringComparison.OrdinalIgnoreCase);
     }
 
     private static string FormatValue(string value, bool quoted) =>

@@ -1,4 +1,4 @@
-# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0)
+# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1)
 
 VB6 소스를 C#으로 생성하고 Roslyn으로 컴파일해, 프레임워크 종속
 작은 exe/dll을 만드는 커맨드 라인 컴파일러다. 전체 계획은
@@ -62,7 +62,8 @@ dotnet build VB7.slnx -c Release
 # 폼 프로젝트 → win-x64 WinForms exe (프레임워크 종속)
 dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out
 # /tmp/vb7out: Calculator.exe(160,768) + Calculator.dll + runtimeconfig/deps.json
-#              + VB7.Runtime.dll + VB7.WinForms.dll + 생성된 Calculator.cs
+#              + VB7.Runtime.dll + VB7.WinForms.dll (실행 파일만)
+# 생성된 Calculator.cs 등 중간 산출물은 프로젝트 옆 obj/ 폴더에 들어간다
 # Windows + .NET 10 Desktop Runtime에서 Calculator.exe 실행
 # 헤드리스 dll 모드 (스텁 컨트롤, 어디서든 실행):
 dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out --headless
@@ -78,8 +79,10 @@ publish\designer\VB7.Designer.exe ..\examples\01-Calculator\Form1.frm
 # 통합 IDE (Windows + .NET 10 Desktop Runtime에서 실행):
 dotnet publish src/VB7.IDE -c Release -r win-x64 --self-contained false -o publish/ide
 publish\ide\VB7.IDE.exe ..\examples\01-Calculator\Calculator.vbp
-# 인자 없이 실행하면 새 프로젝트 대화상자가 뜬다. IDE 안에서
+# 인자 없이 실행하면 새 프로젝트 대화상자가 뜬다 (Create /
+# Open Existing… / Cancel — 취소하면 빈 IDE가 열린다). IDE 안에서
 # 새 프로젝트 → 디자인 → 코드 → Make → 실행까지 명령줄 없이 된다.
+# Source Control 메뉴에서 Git 초기화/커밋/푸시/풀도 된다.
 # 배포 형태 바꾸기 (기본 framework; 나머지는 빌드 시 SDK 필요):
 dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out --deploy single-file
 dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out --deploy self-contained-compressed
@@ -88,9 +91,13 @@ dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculato
 ./package-release.sh        # release/VB7-v0.2.0-win-x64.zip
 ```
 
-생성된 C#이 출력 폴더에 남는다. 읽을 수 있는 코드가 나오는지
-직접 확인할 수 있다. `InitializeComponent`는 .frm 값을 그대로
-대입한다 (좌표는 twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
+생성된 C# 등 중간 산출물은 프로젝트 옆 `obj/` 폴더에 들어가고,
+출력 폴더(`bin/`)에는 실행에 필요한 파일만 남는다 (단일 파일
+배포도 exe 하나만 남는다). 생성 코드를 출력 폴더에서 보고
+싶으면 프로젝트 속성의 "Keep generated C#" 옵션
+(`VB7KeepGenerated=1`)이나 `vb7c --keep-generated`를 쓴다.
+`InitializeComponent`는 .frm 값을 그대로 대입한다 (좌표는
+twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
 
 ## 합격 검사
 
@@ -117,14 +124,18 @@ dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculato
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다.
-- IdeCheck 18/18: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+- IdeCheck 27/27: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
   프로시저 스캐너(개체/이벤트 분리), 찾기/바꾸기, 빌드 출력 파싱
   (파서 오류/단일 오류/생성 C# 오류 + 프로젝트 파일 해석), 최근
   프로젝트, 빌드 명령 구성, 배포 모드 이름/publish 인자/임시
-  프로젝트 생성, `VB7Deploy=` .vbp 키 왕복과 `--deploy` 빌드 명령.
+  프로젝트 생성, `VB7Deploy=` .vbp 키 왕복과 `--deploy` 빌드 명령,
+  시작 취소(빈 IDE)/기존 프로젝트 열기·누락 파일 메시지/덮어쓰기
+  결정, 출력 배치(obj/ 중간 산출물, bin/ 실행 파일만, 실제 vb7c
+  Make 실행으로 확인), Git 상태 파싱/.gitignore/명령 구성/임시
+  저장소 초기화·상태·커밋.
 - IDE 크기 (win-x64 프레임워크 종속 퍼블리시): 폴더 전체
   11,224,979 bytes/16개 파일, 대부분 Roslyn(9,727,568 bytes).
   5단계에서 Release PDB를 제거했다 (11,600,519/23개에서 감소).
@@ -156,6 +167,34 @@ dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculato
   framework이며, 추천과 근거는 `DEPLOYMENT.md` 마지막 절.
 - Windows 실행 검증은 `WINDOWS-CHECKLIST.md`로 통합했다.
 
+## Windows 첫 테스트 수정 + Git 연동 v1 (2026-12-13)
+
+- **시작 취소**: 새 프로젝트 대화상자를 취소하면 프로그램이
+  종료되지 않고 빈 IDE가 열린다. File 메뉴에서 New/Open/Recent를
+  쓸 수 있고, 빈 IDE를 닫으면 정상 종료된다.
+- **기존 프로젝트 열기**: File ▸ Open Project…(Ctrl+O)와 새
+  프로젝트 대화상자의 "Open Existing…" 버튼. `.vbp`가 참조하는
+  파일이 없으면 누락 파일 목록을 보여준다. 같은 이름의 프로젝트가
+  이미 있는 폴더에 새로 만들면 덮어쓸지 묻고, 취소하면 기존
+  파일은 그대로다.
+- **도구상자**: 오른쪽 Toolbox(컴포넌트 팔레트)+Object Inspector가
+  기본으로 항상 보인다 (View ▸ Toolbox, Ctrl+Alt+X로 토글).
+  디자인 탭이 아닐 때는 팔레트가 비활성화되고 안내 문구가 뜬다.
+  예전에는 디자인 탭에서만 패널이 보여서 도구상자가 없는 것처럼
+  보였다.
+- **출력 폴더**: 중간 산출물(생성 C#, 배포 publish 임시 프로젝트)은
+  프로젝트 옆 `obj/`에, `bin/`에는 실행 파일만 남는다. 예전
+  vb7c가 bin에 남긴 생성 .cs는 다음 빌드 때 정리된다 (손으로 쓴
+  .cs는 지우지 않는다). ExeName이 다르면 exe를 복사하지 않고
+  이름을 바꿔 중복 exe가 남지 않는다.
+- **Git 연동 v1**: 시스템 git CLI 사용 (무거운 라이브러리 없음).
+  프로젝트 폴더가 저장소 안이면 상태 표시줄에 브랜치+변경 수,
+  탐색기 파일에 `[M]`/`[?]`/`[A]` 마커가 뜬다. Source Control
+  메뉴: Initialize Repository(git init + bin/obj 제외 .gitignore),
+  Commit…(프로젝트 폴더 전체 스테이지 + 메시지), Push/Pull
+  (원격이 있을 때; Pull은 fast-forward만). git이 없으면 설치
+  안내 메시지가 뜬다. 충돌 해결 UI와 히스토리 그래프는 v1에 없다.
+
 ## 4단계 범위 (통합 IDE)
 
 델파이식 작업 흐름(디자이너와 코드가 한 도구에서 맞물림)을 현대
@@ -167,7 +206,7 @@ dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculato
   프로젝트 이름/exe 이름, 더티 추적, Save All), 새 프로젝트 템플릿
   (Standard EXE: Label+CommandButton+MsgBox 핸들러), VB6 토크나이저,
   프로시저 스캐너, 찾기/바꾸기, vb7c 빌드 명령 구성·실행·오류 목록
-  파싱, 최근 프로젝트. Linux에서 전부 테스트된다 (IdeCheck 16/16).
+  파싱, 최근 프로젝트. Linux에서 전부 테스트된다 (IdeCheck).
   파서 오류는 `{모듈}: line {줄}:{열} {메시지}` 형식이라 오류 목록에서
   파일/줄로 점프할 수 있다.
 - **디자이너 UI 공유**: 3단계 디자이너의 캔버스/팔레트/Object
@@ -175,7 +214,7 @@ dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculato
   디자이너와 통합 IDE가 같은 코드를 쓴다.
 - **IDE 셸** (`VB7.IDE`): 프로젝트 탐색기(Forms/Modules/Classes,
   더티 *, 시작 폼 ▶, 컨텍스트 메뉴), 문서 탭(폼은 디자인/코드 탭
-  F7/Shift+F7 전환), 오른쪽 팔레트+Object Inspector(디자인 탭에서만),
+  F7/Shift+F7 전환), 오른쪽 Toolbox+Object Inspector(항상 표시, View에서 토글),
   하단 출력/오류 목록(더블클릭으로 파일/줄 점프), 상태 표시줄.
 - **코드 편집기**: 자체 RichTextBox 편집기 (무거운 편집기 의존성
   없음 — AvalonEdit은 WPF 전용, ScintillaNET은 네이티브 dll).
@@ -186,7 +225,7 @@ dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculato
 - **Build/Make/Run**: Save All 후 vb7c 한 번이 전부다. Standalone
   런타임, 수동 퍼블리시 단계가 없다. F5 실행, Ctrl+Shift+B 빌드,
   Make는 폴더를 골라 exe를 만들고 경로/크기를 보고한다
-  (ExeName이 다르면 그 이름으로 복사). 새 프로젝트 대화상자,
+  (ExeName이 다르면 그 이름으로 변경). 새 프로젝트 대화상자,
   최근 프로젝트 메뉴, 프로젝트 속성 대화상자, 더티 확인.
   PerMonitorV2 DPI.
 - 범위 밖: 디버거, 코드 완성/리팩터링, 찾기 전체 파일, 플러그인,
@@ -293,6 +332,9 @@ Object Inspector를 빌려 왔다.
 - Windows 실행 검증이 남아 있다 (샘플 exe 창 표시, 타이머 틱, 메뉴,
   디자이너/IDE GUI 상호작용·DPI·Build/Make/Run, 편집기 강조·스크롤).
   Linux에서는 컴파일/생성 코드/크기/헤드리스 코어까지만 확인했다.
+- Git 연동은 v1이다: 충돌 해결 UI, 히스토리 그래프, 브랜치
+  전환 UI가 없다. Pull은 fast-forward만 하고, 충돌은 git 출력이
+  Output 패널에 그대로 뜬다.
 - IDE 편집기는 v1이다: 코드 접기/완성/미니맵/전체 파일 찾기 없음,
   현재 줄 표시는 거터만, 자동 들여쓰기는 기본 수준. 오류 목록에서
   `.frm` 디자이너 구간 오류와 생성 `.cs` 오류는 점프할 문서가 없다.

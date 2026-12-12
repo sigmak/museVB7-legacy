@@ -138,6 +138,10 @@ internal static class RemoveItemDialog
 /// location. The project is created in Location\ProjectName (the
 /// core's CreateNew takes the project folder itself), shown as a
 /// live preview so there is no surprise about where files land.
+/// "Open Existing…" picks a .vbp instead; Cancel leaves Choice as
+/// StartEmpty (the IDE opens empty, it does not exit). Creating
+/// over an existing project of the same name asks first and only
+/// then sets Overwrite — never a silent clobber.
 /// </summary>
 internal sealed class NewProjectDialog : Form
 {
@@ -218,7 +222,7 @@ internal sealed class NewProjectDialog : Form
         _preview.AutoSize = true;
         _error.Font = Theme.UiSmall;
         _error.ForeColor = Color.FromArgb(0xB9, 0x1C, 0x1C);
-        _error.Location = new Point(20, 300);
+        _error.Location = new Point(20, 318);
         _error.AutoSize = true;
 
         var create = DialogHelpers.MakeButton("Create", primary: true);
@@ -230,13 +234,45 @@ internal sealed class NewProjectDialog : Form
                 _error.Text = problem;
                 return;
             }
+            var conflicts = ProjectTemplate.FindConflicts(
+                ProjectDirectory, ProjectName);
+            if (conflicts.Count > 0)
+            {
+                var answer = MessageBox.Show(this,
+                    "A project already exists there:\n" +
+                    string.Join("\n", conflicts.Select(
+                        c => "- " + Path.GetFileName(c))) +
+                    "\n\nOverwrite it? The existing project file " +
+                    "and Form1.frm will be replaced.",
+                    "New Project — VB7",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                if (answer != DialogResult.Yes) return; // stay open
+                Overwrite = true;
+            }
+            Choice = StartupAction.CreateNew;
+            DialogResult = DialogResult.OK;
+            Close();
+        };
+        var openExisting = DialogHelpers.MakeButton("Open Existing…");
+        openExisting.Width = 128;
+        openExisting.Click += (_, _) =>
+        {
+            using var picker = new OpenFileDialog
+            {
+                Filter = "VB6 project (*.vbp)|*.vbp|All files (*.*)|*.*",
+                Title = "Open project",
+            };
+            if (picker.ShowDialog(this) != DialogResult.OK) return;
+            SelectedProjectPath = picker.FileName;
+            Choice = StartupAction.OpenExisting;
             DialogResult = DialogResult.OK;
             Close();
         };
         var cancel = DialogHelpers.MakeButton("Cancel");
         cancel.DialogResult = DialogResult.Cancel;
 
-        Controls.Add(DialogHelpers.ButtonBar(create, cancel));
+        Controls.Add(DialogHelpers.ButtonBar(
+            create, openExisting, cancel));
         Controls.AddRange(new Control[]
         {
             title, templateLabel, _templates, templateHint,
@@ -252,6 +288,18 @@ internal sealed class NewProjectDialog : Form
             _name.SelectAll();
         };
     }
+
+    /// <summary>What the user chose; StartEmpty when cancelled.</summary>
+    public StartupAction Choice { get; private set; } =
+        StartupAction.StartEmpty;
+
+    /// <summary>The .vbp picked via Open Existing (Choice =
+    /// OpenExisting), else null.</summary>
+    public string? SelectedProjectPath { get; private set; }
+
+    /// <summary>True when the user confirmed overwriting an
+    /// existing project of the same name.</summary>
+    public bool Overwrite { get; private set; }
 
     public string ProjectName => _name.Text.Trim();
     public string ProjectLocation => _location.Text.Trim();
@@ -276,19 +324,24 @@ internal sealed class NewProjectDialog : Form
             return $"'{ProjectName}' is not a valid VB6 project name.";
         if (ProjectLocation.Length == 0)
             return "Choose a location for the project.";
-        if (File.Exists(Path.Combine(ProjectDirectory,
-                ProjectName + ".vbp")))
-            return "A project already exists there — pick another " +
-                   "name or location.";
         return null;
     }
 
     private void UpdatePreview()
     {
         _error.Text = "";
-        _preview.Text = ProjectName.Length == 0
-            ? ""
-            : $"Creates {Path.Combine(ProjectDirectory, ProjectName + ".vbp")}";
+        if (ProjectName.Length == 0)
+        {
+            _preview.Text = "";
+            return;
+        }
+        _preview.Text =
+            $"Creates {Path.Combine(ProjectDirectory, ProjectName + ".vbp")}";
+        if (ProjectTemplate.FindConflicts(
+                ProjectDirectory, ProjectName).Count > 0)
+            _preview.Text +=
+                "\nA project already exists there — Create will " +
+                "ask before overwriting.";
     }
 }
 
@@ -299,6 +352,7 @@ internal sealed class ProjectPropertiesDialog : Form
     private readonly TextBox _exeName = new();
     private readonly ComboBox _startup = new();
     private readonly ComboBox _deployment = new();
+    private readonly CheckBox _keepGenerated = new();
     private const string FirstFormChoice = "(First form)";
     private const string SubMainChoice = "Sub Main";
 
@@ -307,8 +361,8 @@ internal sealed class ProjectPropertiesDialog : Form
         Text = "Project Properties";
         Font = Theme.Ui;
         BackColor = Theme.Surface;
-        Size = new Size(520, 362);
-        MinimumSize = new Size(520, 362);
+        Size = new Size(520, 404);
+        MinimumSize = new Size(520, 404);
         StartPosition = FormStartPosition.CenterParent;
         AutoScaleMode = AutoScaleMode.Dpi;
 
@@ -353,6 +407,15 @@ internal sealed class ProjectPropertiesDialog : Form
         _deployment.SelectedIndex =
             DeploymentModes.All.ToList().IndexOf(session.Project.Deployment);
 
+        _keepGenerated.Text =
+            "Keep generated C# in the output folder " +
+            "(default: obj\\ next to the project)";
+        _keepGenerated.Font = Theme.Ui;
+        _keepGenerated.ForeColor = Theme.Text;
+        _keepGenerated.Location = new Point(20, 268);
+        _keepGenerated.AutoSize = true;
+        _keepGenerated.Checked = session.Project.KeepGenerated;
+
         var ok = DialogHelpers.MakeButton("OK", primary: true);
         ok.DialogResult = DialogResult.OK;
         var cancel = DialogHelpers.MakeButton("Cancel");
@@ -363,6 +426,7 @@ internal sealed class ProjectPropertiesDialog : Form
             nameLabel, _name, exeLabel, _exeName,
             startupLabel, _startup,
             deploymentLabel, _deployment,
+            _keepGenerated,
         });
         AcceptButton = ok;
         CancelButton = cancel;
@@ -377,6 +441,7 @@ internal sealed class ProjectPropertiesDialog : Form
             : _startup.SelectedItem as string;
     public DeploymentMode Deployment =>
         DeploymentModes.All[Math.Max(0, _deployment.SelectedIndex)];
+    public bool KeepGenerated => _keepGenerated.Checked;
 }
 
 /// <summary>
@@ -534,6 +599,74 @@ internal sealed class FindReplaceDialog : Form
             ? $"Not found: {_search.Text}"
             : $"Replaced {count} occurrence(s).";
         _status(_message.Text);
+    }
+}
+
+/// <summary>
+/// Commit prompt (source control v1): shows the changed files and
+/// asks for a message. Committing stages the whole project folder;
+/// bin/obj are excluded by .gitignore.
+/// </summary>
+internal static class CommitDialog
+{
+    public static string? Show(IWin32Window owner,
+        IReadOnlyList<string> changedFiles)
+    {
+        using var dialog = DialogHelpers.BaseForm("Commit", 520, 380);
+        var label = DialogHelpers.MakeLabel(
+            changedFiles.Count == 0
+                ? "No changes to commit."
+                : $"{changedFiles.Count} changed file(s) will be " +
+                  "staged and committed:");
+        label.Location = new Point(16, 14);
+        var list = new ListBox
+        {
+            Font = Theme.UiSmall,
+            Location = new Point(16, 40),
+            Size = new Size(472, 150),
+            BorderStyle = BorderStyle.FixedSingle,
+        };
+        foreach (var file in changedFiles) list.Items.Add(file);
+        var messageLabel = DialogHelpers.MakeLabel("Commit message");
+        messageLabel.Location = new Point(16, 202);
+        var message = new TextBox
+        {
+            Font = Theme.Ui,
+            Location = new Point(16, 226),
+            Size = new Size(472, 56),
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+        };
+        var error = new Label
+        {
+            Font = Theme.UiSmall,
+            ForeColor = Color.FromArgb(0xB9, 0x1C, 0x1C),
+            Location = new Point(16, 288),
+            AutoSize = true,
+        };
+        var commit = DialogHelpers.MakeButton("Commit", primary: true);
+        commit.Enabled = changedFiles.Count > 0;
+        commit.Click += (_, _) =>
+        {
+            if (message.Text.Trim().Length == 0)
+            {
+                error.Text = "Enter a commit message.";
+                message.Focus();
+                return;
+            }
+            dialog.DialogResult = DialogResult.OK;
+            dialog.Close();
+        };
+        var cancel = DialogHelpers.MakeButton("Cancel");
+        cancel.DialogResult = DialogResult.Cancel;
+        dialog.Controls.Add(DialogHelpers.ButtonBar(commit, cancel));
+        dialog.Controls.AddRange(new Control[]
+            { label, list, messageLabel, message, error });
+        dialog.AcceptButton = commit;
+        dialog.CancelButton = cancel;
+        dialog.Shown += (_, _) => message.Focus();
+        return dialog.ShowDialog(owner) == DialogResult.OK
+            ? message.Text.Trim() : null;
     }
 }
 

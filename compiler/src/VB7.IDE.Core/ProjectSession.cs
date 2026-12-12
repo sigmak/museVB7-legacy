@@ -129,11 +129,30 @@ public sealed class ProjectSession
 
     // ---- opening / creating -------------------------------------------
 
+    /// <summary>Open an existing .vbp. Throws FileNotFoundException
+    /// with a clear message when the .vbp itself or any file it
+    /// references is missing (all missing files are listed).</summary>
     public static ProjectSession Open(string vbpPath)
     {
         var fullPath = Path.GetFullPath(vbpPath);
+        if (!File.Exists(fullPath))
+            throw new FileNotFoundException(
+                $"Project file not found:\n{fullPath}", fullPath);
         var project = VbpProject.Parse(File.ReadAllText(fullPath));
         var session = new ProjectSession(fullPath, project);
+        var missing = project.Items
+            .Select(item => (item, path: session.ResolveItemPath(item)))
+            .Where(x => !File.Exists(x.path))
+            .ToList();
+        if (missing.Count > 0)
+            throw new FileNotFoundException(
+                $"Cannot open {Path.GetFileName(fullPath)}: " +
+                "file(s) referenced by the project are missing:\n" +
+                string.Join("\n", missing.Select(x =>
+                    $"- {x.item.RelativePath}")) +
+                "\nRestore the missing file(s), or remove their " +
+                "entries from the .vbp.",
+                missing[0].path);
         foreach (var item in project.Items)
             session._documents.Add(session.LoadDocument(item));
         // Syncing a form's real name into Item.Name (LoadDocument)
@@ -143,11 +162,14 @@ public sealed class ProjectSession
     }
 
     /// <summary>Create a Standard EXE project on disk (see
-    /// ProjectTemplate) and open it. Throws IOException when the
-    /// project file already exists — never overwrites.</summary>
-    public static ProjectSession CreateNew(string directory, string projectName)
+    /// ProjectTemplate) and open it. When a project of the same name
+    /// already exists in the folder, throws IOException unless
+    /// overwrite is true (the shell asks the user first) — never
+    /// overwrites silently.</summary>
+    public static ProjectSession CreateNew(
+        string directory, string projectName, bool overwrite = false)
     {
-        ProjectTemplate.CreateStandardExe(directory, projectName);
+        ProjectTemplate.CreateStandardExe(directory, projectName, overwrite);
         return Open(Path.Combine(directory, projectName + ".vbp"));
     }
 
@@ -394,6 +416,16 @@ public sealed class ProjectSession
         RaiseChanged();
     }
 
+    /// <summary>Keep the generated C# in the Make output folder
+    /// instead of obj/ next to the project (default: obj/, so bin/
+    /// holds only the runnable files). Stored in the .vbp as
+    /// VB7KeepGenerated=1; the default writes no key.</summary>
+    public void SetKeepGenerated(bool keep)
+    {
+        Project.KeepGenerated = keep;
+        RaiseChanged();
+    }
+
     // ---- saving -------------------------------------------------------------
 
     public void SaveProject()
@@ -465,6 +497,23 @@ public sealed class ProjectSession
 /// <summary>The VB6 "Standard EXE" new-project template.</summary>
 public static class ProjectTemplate
 {
+    /// <summary>Template files that already exist in the target
+    /// folder (&lt;projectName&gt;.vbp and/or Form1.frm), as full
+    /// paths. Empty when creating there clobbers nothing. The shell
+    /// uses this to warn and offer overwrite/cancel.</summary>
+    public static IReadOnlyList<string> FindConflicts(
+        string directory, string projectName)
+    {
+        var conflicts = new List<string>();
+        foreach (var fileName in new[]
+                     { projectName.Trim() + ".vbp", "Form1.frm" })
+        {
+            var path = Path.Combine(directory, fileName);
+            if (File.Exists(path)) conflicts.Add(path);
+        }
+        return conflicts;
+    }
+
     /// <summary>
     /// Write &lt;projectName&gt;.vbp + Form1.frm into directory
     /// (created when missing): Name/Type=EXE/Form=Form1.frm/
@@ -472,21 +521,25 @@ public static class ProjectTemplate
     /// holding a Label and a CommandButton whose Click handler shows
     /// a MsgBox. Compiles with vb7c WinForms mode as-is. Throws
     /// ArgumentException on an invalid project name and IOException
-    /// when the project file already exists (never overwrites).
+    /// when template files already exist and overwrite is false
+    /// (never overwrites silently; the shell asks the user, using
+    /// <see cref="FindConflicts"/> to name the files at stake).
     /// </summary>
-    public static void CreateStandardExe(string directory, string projectName)
+    public static void CreateStandardExe(
+        string directory, string projectName, bool overwrite = false)
     {
         projectName = projectName.Trim();
         if (!Regex.IsMatch(projectName, @"^[A-Za-z_][A-Za-z0-9_]*$"))
             throw new ArgumentException(
                 $"'{projectName}' is not a valid VB6 project name");
+        var conflicts = FindConflicts(directory, projectName);
+        if (conflicts.Count > 0 && !overwrite)
+            throw new IOException(
+                "A project already exists there:\n" +
+                string.Join("\n", conflicts.Select(c => "- " + c)));
         Directory.CreateDirectory(directory);
         var vbpPath = Path.Combine(directory, projectName + ".vbp");
         var frmPath = Path.Combine(directory, "Form1.frm");
-        if (File.Exists(vbpPath))
-            throw new IOException($"Project already exists: {vbpPath}");
-        if (File.Exists(frmPath))
-            throw new IOException($"File already exists: {frmPath}");
 
         var form = DesignerSession.NewForm("Form1");
         form.SetProperty(form.Document.Root, "Caption",

@@ -16,6 +16,14 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 ## IDE 첫 실행
 
 - [ ] `VB7.IDE.exe` 실행 → 새 프로젝트 대화상자가 뜬다
+- [ ] 대화상자를 취소하면 종료되지 않고 빈 IDE가 열린다.
+      File ▸ New/Open/Recent가 동작하고, 빈 IDE를 닫으면 종료된다
+- [ ] 대화상자의 "Open Existing…"으로 기존 `.vbp`를 열 수 있다
+- [ ] 참조 파일이 없는 `.vbp`를 열면 누락 파일 목록이 뜬다
+- [ ] 같은 이름 프로젝트가 있는 폴더에 새로 만들면 덮어쓸지 묻고,
+      취소하면 기존 파일이 그대로다
+- [ ] 오른쪽 Toolbox가 항상 보인다 (View ▸ Toolbox / Ctrl+Alt+X
+      토글). 디자인 탭이 아닐 때는 안내 문구가 뜬다
 - [ ] 창이 흐리지 않다 (배율 125%/150%에서도 확인, PerMonitorV2)
 - [ ] 최근 프로젝트 메뉴가 동작한다 (두 번째 실행부터)
 
@@ -33,9 +41,24 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 - [ ] 디자인/코드 탭 전환 (F7 / Shift+F7)
 - [ ] F5 실행 → 만든 프로그램 창이 뜬다
 - [ ] Make → 폴더를 골라 exe 생성, 경로/크기 보고 확인
+- [ ] `bin/`에는 실행 파일만 있고(생성 .cs 없음), 중간 산출물은
+      프로젝트 옆 `obj/`에 있다. 프로젝트 속성 "Keep generated
+      C#"를 켜면 .cs가 출력 폴더에 남는다
 - [ ] 일부러 문법 오류를 내고 오류 목록 더블클릭 → 파일/줄로 점프
 - [ ] 프로젝트 속성: 이름/exe 이름/시작 폼/배포 형태 변경 후
       Save All → 다시 열면 유지된다
+
+## 소스 코드 버전 관리 (Git)
+
+- [ ] 저장소가 아닌 프로젝트: Source Control ▸ Initialize
+      Repository → `.gitignore`(bin/obj 제외)가 생기고 상태
+      표시줄에 브랜치가 뜬다
+- [ ] 파일 수정 후 탐색기에 `[M]`/`[?]` 마커와 상태 표시줄
+      변경 수가 뜬다
+- [ ] Commit… → 변경 목록+메시지 입력 → 커밋되고 상태가 clean
+- [ ] 원격이 있는 저장소에서 Push/Pull 동작 (Pull은
+      fast-forward만; 충돌 시 git 출력이 Output에 뜬다)
+- [ ] git이 설치되지 않은 PC에서는 설치 안내 메시지가 뜬다
 
 ## 샘플 프로젝트 10개
 
@@ -63,8 +86,8 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 프로젝트 속성에서 배포 형태를 바꿔 Make한다. 크기표는
 `DEPLOYMENT.md` 참조.
 
-- [ ] framework (기본): exe+dll 6개 파일, 약 264KB
-- [ ] single-file: exe 하나, 약 277KB (SDK 필요)
+- [ ] framework (기본): exe+dll 6개 파일, 약 264KB (생성 .cs는 obj/에)
+- [ ] single-file: exe 하나만, 약 277KB (SDK 필요, .cs도 안 남음)
 - [ ] self-contained: 폴더 약 114MB, 런타임 없는 PC에서 실행
 - [ ] self-contained-compressed: exe 하나 약 49MB, 런타임 없는
       PC에서 실행, 첫 실행 속도 체감 확인
