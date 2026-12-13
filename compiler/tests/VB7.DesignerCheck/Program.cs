@@ -1076,6 +1076,75 @@ Check("Esc cancel: bounds restored, no undo step, selection kept", () =>
         "one undo step returns to the pre-resize width");
 });
 
+
+Check("custom controls: palette add, inspector rows, handler stub, OCX", () =>
+{
+    var info = new CustomControlInfo(
+        "AcmeControls", "Acme.Controls.Gauge", IsVisual: true,
+        new CustomPropertyInfo[]
+        {
+            new("Value", "System.Int32", CanWrite: true),
+            new("Label", "System.String", CanWrite: true),
+            new("Style", "Acme.Controls.GaugeStyle", CanWrite: true,
+                new[] { "Flat", "Round" }),
+            new("Text", "System.String", CanWrite: true),
+            new("Enabled", "System.Boolean", CanWrite: true),
+        },
+        new[] { "Click", "ValueChanged" },
+        "/tmp/AcmeControls.dll");
+    var session = DesignerSession.NewForm();
+    session.CustomControls = new[] { info };
+    var gauge = session.AddControl(PaletteItem.ForCustom(info),
+        left: 240, top: 240);
+    Assert(gauge.TypeName == "VB7Ext.AcmeControls.Acme.Controls.Gauge",
+        "custom control stored with VB7 extension type");
+    Assert(gauge.Name == "Gauge1", "named after short type");
+    var rows = session.GetPropertyRows(gauge);
+    Assert(rows.Any(r => r.Descriptor.Name == "Value"),
+        "inspector shows custom property from type metadata");
+    Assert(rows.Any(r => r.Descriptor.Name == "Left" &&
+           r.Descriptor.Kind == PropertyKind.Integer),
+        "geometry rows in twips for custom control");
+    var styleRow = rows.First(r => r.Descriptor.Name == "Style");
+    Assert(styleRow.Descriptor.Kind == PropertyKind.Enum &&
+           styleRow.Descriptor.Choices!.Length == 2,
+        "enum property with choices");
+    session.SetPropertyFromText(gauge, "Value", "42");
+    Assert(gauge.GetInt("Value") == 42, "custom property set");
+    session.SetPropertyFromText(gauge, "Style", "Round");
+    Assert(gauge.GetInt("Style") == 1, "enum stored as ordinal");
+    var events = session.GetEventRows(gauge);
+    Assert(events.Any(r => r.Descriptor.Name == "ValueChanged"),
+        "custom event in inspector");
+    var handler = session.EnsureHandler(gauge, "ValueChanged");
+    Assert(handler == "Gauge1_ValueChanged" &&
+           session.Document.Code.Contains("Private Sub Gauge1_ValueChanged()"),
+        "event handler stub created");
+    // .frm round-trip byte-stable for the custom block.
+    var text = session.SaveToString();
+    var reparsed = FrmParser.Parse(text);
+    Assert(FrmSerializer.Serialize(reparsed) == text,
+        "custom control .frm round-trips byte-identical");
+    // Missing assembly: descriptor absent -> placeholder rows, no crash.
+    var orphan = DesignerSession.FromSource(text);
+    var orphanGauge = orphan.Document.AllControls()
+        .First(c => c.Name == "Gauge1");
+    Assert(orphan.GetPropertyRows(orphanGauge).Count > 0,
+        "missing assembly still shows geometry rows");
+    Assert(orphan.CustomInfoFor(orphanGauge) is null,
+        "descriptor absent when assembly not referenced");
+    // OCX placeholder from toolbox.
+    var ocx = session.AddControl(PaletteItem.ForOcx("MSFlexGrid"),
+        left: 240, top: 1800);
+    Assert(ocx.TypeName == "VB7Ocx.MSFlexGrid", "OCX extension type");
+    Assert(session.GetPropertyRows(ocx).Any(
+               r => r.Descriptor.Name == "Caption"),
+        "OCX common property rows");
+    Assert(session.GetEventRows(ocx).Any(
+               r => r.Descriptor.Name == "Click"),
+        "OCX common events");
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

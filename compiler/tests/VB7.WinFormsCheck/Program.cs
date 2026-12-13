@@ -283,13 +283,13 @@ Check("winforms-compile synthetic all-controls", () =>
     Console.WriteLine($"     Synthetic.dll {result.Dll.Length:N0} bytes");
 });
 
-Check("winforms unknown control type is a compile error", () =>
+Check("winforms unknown VB type errors; external OCX is placeholder", () =>
 {
-    var source = """
+    string Source(string type) => $"""
         VERSION 5.00
         Begin VB.Form Form1
            Caption = "X"
-           Begin AcmeLib.Widget wdg
+           Begin {type} wdg
               Height = 300
               Left = 120
               Top = 120
@@ -298,17 +298,32 @@ Check("winforms unknown control type is a compile error", () =>
         End
         Option Explicit
         """;
+    // Unknown VB./VB7. type: still a clear compile error.
     try
     {
         VbCompiler.CompileProject(
-            new[] { new ModuleInput(source, "Form1", ModuleKind.Form) },
-            "Bad", new CompileOptions(WinForms: true, StartupForm: "Form1"));
+            new[] { new ModuleInput(Source("VB.Widget"), "Form1",
+                ModuleKind.Form) },
+            "Bad", new CompileOptions(WinForms: true,
+                StartupForm: "Form1"));
         throw new InvalidOperationException("expected CompileException");
     }
     catch (CompileException ex)
     {
-        Assert(ex.Message.Contains("AcmeLib.Widget"), ex.Message);
+        Assert(ex.Message.Contains("VB.Widget"), ex.Message);
     }
+    // External dotted type (real VB6 OCX control): compiles to the
+    // labeled placeholder (AxHost hosting not implemented yet).
+    var result = VbCompiler.CompileProject(
+        new[] { new ModuleInput(Source("AcmeLib.Widget"), "Form1",
+            ModuleKind.Form) },
+        "OcxPlaceholder", new CompileOptions(WinForms: true,
+            StartupForm: "Form1"));
+    Assert(result.GeneratedCSharp.Contains("VbOcxPlaceholder wdg"),
+        "external OCX type -> placeholder field");
+    Assert(result.GeneratedCSharp.Contains(
+               "OcxTypeName = \"AcmeLib.Widget\""),
+        "placeholder carries the OCX type name");
 });
 
 Check("headless mode still compiles the synthetic form", () =>

@@ -106,8 +106,12 @@ try
     var version = project.Version;
     if (version is not null && project.AutoIncrementVersion)
         version = version.Incremented();
+    foreach (var comReference in project.ComReferences)
+        Console.WriteLine($"reference: {comReference} " +
+            "(COM/OCX: placeholder only, no AxHost hosting yet)");
     var result = VbCompiler.CompileProject(project.Inputs, project.AssemblyName,
-        new CompileOptions(winForms, startupForm, Version: version));
+        new CompileOptions(winForms, startupForm, Version: version,
+            ReferenceAssemblies: project.ReferenceAssemblies));
     var csPath = BuildOutputLayout.GeneratedSourcePath(
         inputPath, outDir, project.AssemblyName, keepGenerated);
     Directory.CreateDirectory(Path.GetDirectoryName(csPath)!);
@@ -123,7 +127,7 @@ try
         await File.WriteAllTextAsync(csPath, result.GeneratedCSharp);
         Console.WriteLine($"generated: {csPath}");
         await PublishDeployment(deploy, inputPath, project.AssemblyName,
-            result.GeneratedCSharp, outDir);
+            result.GeneratedCSharp, outDir, project.ReferenceAssemblies);
         await PersistIncrementedVersion(inputPath, project, version);
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
         return 0;
@@ -136,6 +140,14 @@ try
         VbCompiler.RuntimeConfigJson(winForms));
     var runtimeDest = Path.Combine(outDir, "VB7.Runtime.dll");
     File.Copy(typeof(VB7.VB).Assembly.Location, runtimeDest, overwrite: true);
+    // External .NET references are runtime files: copy to bin/.
+    foreach (var reference in project.ReferenceAssemblies)
+    {
+        var destination = Path.Combine(outDir, Path.GetFileName(reference));
+        File.Copy(reference, destination, overwrite: true);
+        Console.WriteLine($"reference: {destination}  " +
+                          $"{new FileInfo(destination).Length:N0} bytes");
+    }
 
     Console.WriteLine($"generated: {csPath}");
     if (winForms)
@@ -145,7 +157,9 @@ try
         await File.WriteAllBytesAsync(exePath, apphost);
         await File.WriteAllTextAsync(
             Path.Combine(outDir, project.AssemblyName + ".deps.json"),
-            VbCompiler.DepsJson(project.AssemblyName));
+            VbCompiler.DepsJson(project.AssemblyName,
+                project.ReferenceAssemblies
+                    .Select(Path.GetFileName).Cast<string>().ToList()));
         var winFormsDll = VbCompiler.FindWinFormsAssembly()
             ?? throw new CompileException("VB7.WinForms.dll not found");
         var winFormsDest = Path.Combine(outDir, "VB7.WinForms.dll");
@@ -195,7 +209,9 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
             new List<ModuleInput> { new(source, name, kind) }, name,
             StartupForm: null, StartupIsSubMain: false,
             DeploymentMode.FrameworkDependent, KeepGenerated: false,
-            Version: null, AutoIncrementVersion: false);
+            Version: null, AutoIncrementVersion: false,
+            ReferenceAssemblies: new List<string>(),
+            ComReferences: new List<string>());
     }
 
     // .vbp project file: Form=Form1.frm / Module=Mod1; Mod1.bas /
@@ -211,6 +227,8 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     var version = new VersionInfo();
     var hasVersionKeys = false;
     var autoIncrementVersion = false;
+    var referenceAssemblies = new List<string>();
+    var comReferences = new List<string>();
     foreach (var rawLine in await File.ReadAllLinesAsync(inputPath))
     {
         var line = rawLine.Trim();
@@ -272,6 +290,37 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
                     value.Equals("true", StringComparison.OrdinalIgnoreCase);
                 hasVersionKeys = true;
                 break;
+            case "reference":
+            case "object":
+            case "vb7reference":
+            case "vb7ocx":
+            {
+                // External references: .NET assemblies join the
+                // compile; COM/OCX are reported (placeholder only).
+                if (ProjectReference.TryParseVbpLine(key, value,
+                        out var reference))
+                {
+                    if (reference.Kind == ReferenceKind.DotNetAssembly)
+                    {
+                        var resolved = reference.ResolvePath(projectDir)
+                            ?? throw new CompileException(
+                                $"Reference has no path: {value}");
+                        if (!File.Exists(resolved))
+                            throw new CompileException(
+                                "Referenced assembly not found: " +
+                                $"{reference.Path} (resolved: {resolved}). " +
+                                "Restore the file or remove the " +
+                                "reference from the project.");
+                        referenceAssemblies.Add(resolved);
+                    }
+                    else
+                    {
+                        comReferences.Add(
+                            $"{reference.Name} ({reference.Path})");
+                    }
+                }
+                break;
+            }
             case "startup":
                 if (value.Equals("Sub Main", StringComparison.OrdinalIgnoreCase))
                     startupIsSubMain = true;
@@ -308,7 +357,8 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
         throw new CompileException($"No Form/Module/Class entries in {inputPath}");
     return new ProjectInputs(inputs, assemblyName, startupForm,
         startupIsSubMain, deployment, keepGenerated,
-        hasVersionKeys ? version : null, autoIncrementVersion);
+        hasVersionKeys ? version : null, autoIncrementVersion,
+        referenceAssemblies, comReferences);
 }
 
 static string ResolveProjectFile(string projectDir, string value)
@@ -331,7 +381,7 @@ static string ResolveProjectFile(string projectDir, string value)
 /// </summary>
 static async Task PublishDeployment(DeploymentMode deploy,
     string inputPath, string assemblyName, string generatedCSharp,
-    string outDir)
+    string outDir, IReadOnlyList<string> referenceAssemblies)
 {
     var dotnet = FindDotnet()
         ?? throw new CompileException(
@@ -353,7 +403,8 @@ static async Task PublishDeployment(DeploymentMode deploy,
             Path.Combine(tempDir, assemblyName + ".cs"), generatedCSharp);
         await File.WriteAllTextAsync(projectPath,
             DeploymentPublish.ProjectXml(
-                assemblyName, runtimeDll, winFormsDll));
+                assemblyName, runtimeDll, winFormsDll,
+                referenceAssemblies));
 
         var start = new ProcessStartInfo(dotnet)
         {
@@ -473,5 +524,6 @@ static async Task PersistIncrementedVersion(string inputPath,
 
 sealed record ProjectInputs(List<ModuleInput> Inputs, string AssemblyName,
     string? StartupForm, bool StartupIsSubMain, DeploymentMode Deployment,
-    bool KeepGenerated, VersionInfo? Version, bool AutoIncrementVersion);
+    bool KeepGenerated, VersionInfo? Version, bool AutoIncrementVersion,
+    List<string> ReferenceAssemblies, List<string> ComReferences);
 

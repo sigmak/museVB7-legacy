@@ -73,6 +73,33 @@ public sealed class DesignerSession
     /// <summary>Raised after any model or selection change.</summary>
     public event Action? Changed;
 
+    /// <summary>Custom .NET control descriptors available to this
+    /// form (from the project's references; set by the IDE shell /
+    /// ProjectSession). Drives inspector rows, events, tray vs
+    /// canvas placement, and canvas rendering. Empty when the form
+    /// is opened standalone — custom controls then render as
+    /// placeholders with generic rows.</summary>
+    public IReadOnlyList<CustomControlInfo> CustomControls { get; set; } =
+        Array.Empty<CustomControlInfo>();
+
+    public CustomControlInfo? CustomInfoFor(FrmControl control)
+    {
+        if (!CustomControlType.TryParse(control.TypeName,
+                out var assembly, out var fullType))
+            return null;
+        return CustomControls.FirstOrDefault(i =>
+                   i.AssemblyName.Equals(assembly,
+                       StringComparison.OrdinalIgnoreCase) &&
+                   i.FullTypeName.Equals(fullType,
+                       StringComparison.OrdinalIgnoreCase))
+               ?? CustomControls.FirstOrDefault(i =>
+                   i.FullTypeName.Equals(fullType,
+                       StringComparison.OrdinalIgnoreCase));
+    }
+
+    public bool IsCustomNonVisual(FrmControl control) =>
+        CustomInfoFor(control) is { IsVisual: false };
+
     // ---- opening / creating -------------------------------------------
 
     public static DesignerSession Open(string path) =>
@@ -259,12 +286,14 @@ public sealed class DesignerSession
         {
             control.SetProperty("Caption", new FrmValue.String(control.Name));
         }
-        else if (ControlCatalog.IsNonVisual(control))
+        else if (ControlCatalog.IsNonVisual(control) ||
+                 IsCustomNonVisual(control))
         {
             // Component tray slot: sequential positions under the
             // form (Left/Top are tray coordinates in twips).
             var slot = Document.AllControls()
-                .Count(c => ControlCatalog.IsNonVisual(c));
+                .Count(c => ControlCatalog.IsNonVisual(c) ||
+                            IsCustomNonVisual(c));
             control.SetProperty("Left",
                 FrmValue.Number.Of(left ?? 240 + 960 * (slot % 8)));
             control.SetProperty("Top",
@@ -311,6 +340,19 @@ public sealed class DesignerSession
                      "OptionButton" or "Frame" or "DataGrid":
                     control.SetProperty("Caption",
                         new FrmValue.String(control.Name));
+                    break;
+                default:
+                    // Custom .NET / OCX controls: seed Text (or
+                    // Caption for OCX) so the placed control is
+                    // labeled, when the type has such a property.
+                    if (item.IsOcx)
+                        control.SetProperty("Caption",
+                            new FrmValue.String(control.Name));
+                    else if (item.IsCustom &&
+                             CustomInfoFor(control)?.FindProperty("Text")
+                                 is { CanWrite: true })
+                        control.SetProperty("Text",
+                            new FrmValue.String(control.Name));
                     break;
                 case "TextBox" or "ComboBox" or "RichTextBox":
                     control.SetProperty("Text", new FrmValue.String(""));
@@ -396,7 +438,8 @@ public sealed class DesignerSession
         if (item.ShortType == "Menu")
             return selected is { IsMenu: true } ? selected : Document.Root;
         var probe = new FrmControl(item.TypeName, item.NameBase);
-        if (ControlCatalog.IsNonVisual(probe)) return Document.Root;
+        if (ControlCatalog.IsNonVisual(probe) ||
+            IsCustomNonVisual(probe)) return Document.Root;
         return selected is not null && ControlCatalog.IsContainer(selected)
             ? selected
             : Document.Root;
@@ -657,6 +700,78 @@ public sealed class DesignerSession
 
     // ---- property editing -------------------------------------------------------
 
+    /// <summary>Property descriptors for a control: catalog for
+    /// built-in types, metadata-driven for custom .NET controls,
+    /// common VB6 surface for OCX placeholders.</summary>
+    public IReadOnlyList<PropertyDescriptor> PropertyDescriptorsFor(
+        FrmControl control)
+    {
+        if (CustomControlType.IsCustom(control.TypeName))
+        {
+            var info = CustomInfoFor(control);
+            var list = new List<PropertyDescriptor>();
+            if (info is not { IsVisual: false })
+            {
+                list.Add(new PropertyDescriptor("Left", PropertyKind.Integer));
+                list.Add(new PropertyDescriptor("Top", PropertyKind.Integer));
+                list.Add(new PropertyDescriptor("Width", PropertyKind.Integer));
+                list.Add(new PropertyDescriptor("Height", PropertyKind.Integer));
+            }
+            if (info is not null)
+                foreach (var property in info.Properties)
+                {
+                    if (property.Name is "Left" or "Top" or "Width" or
+                        "Height" or "Name" or "Index")
+                        continue;
+                    if (CustomPropertyKind(property) is { } kind)
+                        list.Add(new PropertyDescriptor(property.Name, kind,
+                            property.EnumChoices));
+                }
+            return list;
+        }
+        if (CustomControlType.IsExternalOcxType(control.TypeName))
+        {
+            return new[]
+            {
+                new PropertyDescriptor("Caption", PropertyKind.Text),
+                new PropertyDescriptor("Left", PropertyKind.Integer),
+                new PropertyDescriptor("Top", PropertyKind.Integer),
+                new PropertyDescriptor("Width", PropertyKind.Integer),
+                new PropertyDescriptor("Height", PropertyKind.Integer),
+                new PropertyDescriptor("Enabled", PropertyKind.Boolean),
+                new PropertyDescriptor("Visible", PropertyKind.Boolean),
+                new PropertyDescriptor("TabIndex", PropertyKind.Integer),
+                new PropertyDescriptor("TabStop", PropertyKind.Boolean),
+                new PropertyDescriptor("BackColor", PropertyKind.Color),
+                new PropertyDescriptor("ForeColor", PropertyKind.Color),
+                new PropertyDescriptor("Tag", PropertyKind.Text),
+                new PropertyDescriptor("ToolTipText", PropertyKind.Text),
+                new PropertyDescriptor("Index", PropertyKind.Integer),
+            };
+        }
+        return ControlCatalog.PropertiesFor(control.ShortType);
+    }
+
+    private static PropertyKind? CustomPropertyKind(
+        CustomPropertyInfo property)
+    {
+        if (!property.CanWrite) return null;
+        if (property.IsEnum) return PropertyKind.Enum;
+        return property.TypeName switch
+        {
+            "System.String" or "System.Char" => PropertyKind.Text,
+            "System.Boolean" => PropertyKind.Boolean,
+            "System.Drawing.Color" => PropertyKind.Color,
+            "System.Byte" or "System.SByte" or "System.Int16" or
+            "System.UInt16" or "System.Int32" or "System.UInt32" or
+            "System.Int64" or "System.UInt64" => PropertyKind.Integer,
+            "System.Single" or "System.Double" or "System.Decimal" =>
+                PropertyKind.Number,
+            "System.Drawing.Font" => PropertyKind.Font,
+            _ => null, // complex type: not inspector-editable
+        };
+    }
+
     /// <summary>Inspector rows: catalog properties first (with current
     /// values or blank), then any extra properties present in the file
     /// that the catalog does not know (kind inferred from the value).</summary>
@@ -664,7 +779,7 @@ public sealed class DesignerSession
     {
         var rows = new List<PropertyRow>();
         var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var descriptor in ControlCatalog.PropertiesFor(control.ShortType))
+        foreach (var descriptor in PropertyDescriptorsFor(control))
         {
             known.Add(descriptor.Name);
             var property = control.GetProperty(descriptor.Name);
@@ -697,7 +812,8 @@ public sealed class DesignerSession
             Rename(control, text);
             return;
         }
-        var descriptor = ControlCatalog.FindProperty(control.ShortType, name)
+        var descriptor = PropertyDescriptorsFor(control).FirstOrDefault(p =>
+                p.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
             ?? new PropertyDescriptor(name,
                 control.GetProperty(name)?.Value is FrmValue.String
                     ? PropertyKind.Text : PropertyKind.Number);
@@ -819,8 +935,51 @@ public sealed class DesignerSession
         DefinedSubs().Any(s => s.Equals(
             HandlerName(control, eventName), StringComparison.OrdinalIgnoreCase));
 
+    public IReadOnlyList<EventDescriptor> EventDescriptorsFor(
+        FrmControl control)
+    {
+        if (CustomControlType.IsCustom(control.TypeName) &&
+            CustomInfoFor(control) is { } info)
+        {
+            var defaultEvent = new[]
+                { "Click", "ValueChanged", "SelectedIndexChanged" }
+                .FirstOrDefault(d => info.Events.Any(e =>
+                    e.Equals(d, StringComparison.OrdinalIgnoreCase)))
+                ?? info.Events.FirstOrDefault();
+            return info.Events
+                .Select(e => new EventDescriptor(e, "",
+                    e.Equals(defaultEvent,
+                        StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+        }
+        if (CustomControlType.IsExternalOcxType(control.TypeName))
+        {
+            // Common events the placeholder actually raises.
+            return new[]
+            {
+                new EventDescriptor("Click", "", true),
+                new EventDescriptor("DblClick", ""),
+                new EventDescriptor("MouseDown",
+                    "Button As Integer, Shift As Integer, X As Single, Y As Single"),
+                new EventDescriptor("MouseUp",
+                    "Button As Integer, Shift As Integer, X As Single, Y As Single"),
+                new EventDescriptor("MouseMove",
+                    "Button As Integer, Shift As Integer, X As Single, Y As Single"),
+                new EventDescriptor("KeyDown",
+                    "KeyCode As Integer, Shift As Integer"),
+                new EventDescriptor("KeyUp",
+                    "KeyCode As Integer, Shift As Integer"),
+                new EventDescriptor("KeyPress", "KeyAscii As Integer"),
+                new EventDescriptor("GotFocus", ""),
+                new EventDescriptor("LostFocus", ""),
+                new EventDescriptor("Resize", ""),
+            };
+        }
+        return ControlCatalog.EventsFor(control.ShortType);
+    }
+
     public IReadOnlyList<EventRow> GetEventRows(FrmControl control) =>
-        ControlCatalog.EventsFor(control.ShortType)
+        EventDescriptorsFor(control)
             .Select(e => new EventRow(e, HandlerName(control, e.Name),
                 HandlerExists(control, e.Name)))
             .ToList();
@@ -833,7 +992,7 @@ public sealed class DesignerSession
     /// </summary>
     public string EnsureHandler(FrmControl control, string eventName)
     {
-        var descriptor = ControlCatalog.EventsFor(control.ShortType)
+        var descriptor = EventDescriptorsFor(control)
             .FirstOrDefault(e => e.Name.Equals(eventName,
                 StringComparison.OrdinalIgnoreCase))
             ?? throw new ArgumentException(

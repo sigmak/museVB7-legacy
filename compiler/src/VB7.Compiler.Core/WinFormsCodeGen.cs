@@ -72,16 +72,56 @@ public sealed partial class CodeGen
             _ => null,
         };
 
-    private static bool IsContainer(FrmControl control) =>
+    /// <summary>Descriptor for a VB7Ext custom control, matched by
+    /// assembly + full type name (full name alone as fallback).</summary>
+    private CustomControlInfo? CustomInfoFor(FrmControl control)
+    {
+        if (!CustomControlType.TryParse(control.TypeName,
+                out var assembly, out var fullType))
+            return null;
+        var infos = _options.CustomControls ??
+                    Array.Empty<CustomControlInfo>();
+        return infos.FirstOrDefault(i =>
+                   i.AssemblyName.Equals(assembly,
+                       StringComparison.OrdinalIgnoreCase) &&
+                   i.FullTypeName.Equals(fullType,
+                       StringComparison.OrdinalIgnoreCase))
+               ?? infos.FirstOrDefault(i =>
+                   i.FullTypeName.Equals(fullType,
+                       StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsOcx(FrmControl control) =>
+        WrapperType(control) is null &&
+        CustomControlType.IsExternalOcxType(control.TypeName) &&
+        !CustomControlType.IsCustom(control.TypeName);
+
+    /// <summary>Generated field type: VB6/.NET wrapper, the real
+    /// custom-control type from its referenced assembly, or the OCX
+    /// placeholder. Null = unsupported VB./VB7. type.</summary>
+    private string? FieldType(FrmControl control)
+    {
+        if (WrapperType(control) is { } wrapper) return wrapper;
+        if (CustomControlType.TryParse(control.TypeName,
+                out _, out var fullType))
+            return fullType;
+        if (IsOcx(control)) return "VB7.WinForms.VbOcxPlaceholder";
+        return null;
+    }
+
+    private bool IsContainer(FrmControl control) =>
         control.IsForm || control.ShortType is
-            "Frame" or "PictureBox" or "TabPage" or "SplitterPanel";
+            "Frame" or "PictureBox" or "TabPage" or "SplitterPanel" ||
+        IsOcx(control) ||
+        (CustomInfoFor(control) is { IsVisual: true });
 
     /// <summary>Non-visual components (component tray): instantiated
     /// as fields, never added to a Controls collection.</summary>
-    private static bool IsNonVisual(FrmControl control) =>
+    private bool IsNonVisual(FrmControl control) =>
         control.ShortType is "NotifyIcon" or "OpenFileDialog" or
             "SaveFileDialog" or "FolderBrowserDialog" or
-            "ColorDialog" or "FontDialog";
+            "ColorDialog" or "FontDialog" ||
+        (CustomInfoFor(control) is { IsVisual: false });
 
     private static bool IsStripItem(FrmControl control) =>
         control.ShortType is "ToolStripButton" or "ToolStripStatusLabel";
@@ -107,8 +147,17 @@ public sealed partial class CodeGen
                 "WinForms codegen needs the .frm Begin/End block");
         var distinct = DistinctControls(designer);
         foreach (var control in designer.AllControls())
-            if (WrapperType(control) is null &&
-                control.ShortType != "SplitterPanel")
+        {
+            if (control.ShortType == "SplitterPanel") continue;
+            if (CustomControlType.TryParse(control.TypeName,
+                    out var assembly, out var fullType) &&
+                CustomInfoFor(control) is null)
+                throw new CompileException(
+                    $"Custom control {control.Name} ({fullType}) needs a " +
+                    $"project reference to assembly '{assembly}' " +
+                    "(Project > Add Reference). The reference is " +
+                    "missing or the type was not found in it.");
+            if (FieldType(control) is null)
                 throw new CompileException(
                     $"Control type '{control.TypeName}' ({control.Name}) is not " +
                     "supported by WinForms codegen yet (VB6 mapping: " +
@@ -117,7 +166,10 @@ public sealed partial class CodeGen
                     "Menu/DataGrid/Shape/Line; .NET mapping: VB7.TreeView/" +
                     "ListView/TabControl/TabPage/DateTimePicker/NumericUpDown/" +
                     "RichTextBox/ProgressBar/TrackBar/MonthCalendar/" +
-                    "SplitContainer/ToolStrip/StatusStrip/NotifyIcon/dialogs)");
+                    "SplitContainer/ToolStrip/StatusStrip/NotifyIcon/dialogs; " +
+                    "custom .NET controls via VB7Ext.<Assembly>.<Type>; " +
+                    "OCX controls compile to a placeholder)");
+        }
 
         // VB6 default instance: Form2.Show / Form2.Caption use it;
         // after Unload the next reference creates a fresh instance.
@@ -139,7 +191,7 @@ public sealed partial class CodeGen
             sb.AppendLine("    private System.Windows.Forms.ToolTip __toolTip = null!;");
         foreach (var control in distinct)
         {
-            var type = WrapperType(control)!;
+            var type = FieldType(control)!;
             var arraySize = ControlArraySize(module, control.Name);
             sb.AppendLine(arraySize > 0
                 ? $"    public {type}[] {control.Name} = null!;"
@@ -178,19 +230,30 @@ public sealed partial class CodeGen
             sb.AppendLine(pad + "__toolTip = new System.Windows.Forms.ToolTip();");
         foreach (var control in distinct)
         {
-            var type = WrapperType(control)!;
+            var type = FieldType(control)!;
             var arraySize = ControlArraySize(module, control.Name);
+            // Custom .NET controls have no VB6 Index member, and a
+            // non-visual component may have no Name either.
+            var isCustom = CustomControlType.IsCustom(control.TypeName);
+            var nameInit = isCustom && IsNonVisual(control)
+                ? ""
+                : $" {{ Name = \"{control.Name}\" }}";
             if (arraySize > 0)
             {
                 sb.AppendLine(pad + $"{control.Name} = new {type}[{arraySize}];");
                 sb.AppendLine(pad + $"for (int __i = 0; __i < {arraySize}; __i++)");
-                sb.AppendLine(pad + $"    {control.Name}[__i] = new {type} " +
-                              $"{{ Name = \"{control.Name}\", Index = __i }};");
+                sb.AppendLine(pad + (isCustom
+                    ? $"    {control.Name}[__i] = new {type}{nameInit};"
+                    : $"    {control.Name}[__i] = new {type} " +
+                      $"{{ Name = \"{control.Name}\", Index = __i }};"));
             }
             else
             {
-                sb.AppendLine(pad + $"{control.Name} = new {type} " +
-                              $"{{ Name = \"{control.Name}\" }};");
+                sb.AppendLine(pad + $"{control.Name} = new {type}{nameInit};");
+                if (IsOcx(control))
+                    sb.AppendLine(pad + $"{control.Name}.OcxTypeName = " +
+                                  $"{StrLit(control.TypeName)}; " +
+                                  "// OCX placeholder (no AxHost hosting yet)");
             }
         }
         sb.AppendLine();
@@ -498,6 +561,16 @@ public sealed partial class CodeGen
     private void ApplyControlProperties(StringBuilder sb, ModuleAst module,
         FrmControl control, string pad)
     {
+        if (CustomControlType.IsCustom(control.TypeName))
+        {
+            ApplyCustomProperties(sb, module, control, pad);
+            return;
+        }
+        if (IsOcx(control))
+        {
+            ApplyOcxProperties(sb, module, control, pad);
+            return;
+        }
         var target = TargetExpr(module, control);
         var shortType = control.ShortType;
         foreach (var property in control.Properties)
@@ -882,6 +955,168 @@ public sealed partial class CodeGen
         return false;
     }
 
+
+    /// <summary>Custom .NET control properties: geometry is stored
+    /// in twips like every .frm control but the real control takes
+    /// pixels; Caption maps to Text; other properties are assigned
+    /// by metadata type. Unknown/read-only properties become
+    /// not-mapped comments, never silent drops.</summary>
+    private void ApplyCustomProperties(StringBuilder sb, ModuleAst module,
+        FrmControl control, string pad)
+    {
+        var target = TargetExpr(module, control);
+        var info = CustomInfoFor(control);
+        foreach (var property in control.Properties)
+        {
+            var name = property.Name;
+            if (property.IsBlock)
+            {
+                if (name.Equals("Font", StringComparison.OrdinalIgnoreCase) &&
+                    info is { IsVisual: true })
+                    ApplyFont(sb, pad, target, property);
+                else
+                    Unmapped(sb, pad, control, property);
+                continue;
+            }
+            switch (name.ToLowerInvariant())
+            {
+                case "left": case "top": case "width": case "height":
+                    if (info is { IsVisual: true })
+                        sb.AppendLine(pad + $"{target}.{Canonical(name)} = " +
+                            $"{TwipsToPx(control.GetInt(name) ?? 0)}; // {control.GetInt(name)} twips");
+                    break;
+                case "index":
+                    break; // array slot; custom controls have no Index
+                case "caption":
+                    if (info?.FindProperty("Text") is { CanWrite: true })
+                        sb.AppendLine(pad + $"{target}.Text = " +
+                            $"{StrLit(control.GetString(name) ?? "")}; // Caption");
+                    else if (info?.FindProperty("Caption") is { CanWrite: true })
+                        sb.AppendLine(pad + $"{target}.Caption = " +
+                            $"{StrLit(control.GetString(name) ?? "")};");
+                    else
+                        Unmapped(sb, pad, control, property);
+                    break;
+                case "tooltiptext":
+                    if (info is { IsVisual: true })
+                        sb.AppendLine(pad + $"__toolTip.SetToolTip({target}, " +
+                            $"{StrLit(control.GetString(name) ?? "")});");
+                    else
+                        Unmapped(sb, pad, control, property);
+                    break;
+                default:
+                {
+                    var descriptor = info?.FindProperty(name);
+                    if (descriptor is null || !descriptor.CanWrite ||
+                        CustomLiteral(descriptor, property) is not { } literal)
+                    {
+                        Unmapped(sb, pad, control, property);
+                        break;
+                    }
+                    sb.AppendLine(pad + $"{target}.{descriptor.Name} = {literal};");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>C# literal for a custom-control property value, by
+    /// metadata type; null when the value kind cannot be assigned
+    /// (caller emits the not-mapped comment).</summary>
+    private string? CustomLiteral(CustomPropertyInfo descriptor,
+        FrmProperty property)
+    {
+        switch (property.Value)
+        {
+            case FrmValue.String text:
+                return descriptor.TypeName is "System.String" or
+                       "System.Object"
+                    ? StrLit(text.Value)
+                    : descriptor.TypeName == "System.Char" &&
+                      text.Value.Length > 0 &&
+                      text.Value[0] is not ('\'' or '\\')
+                        ? $"'{text.Value[0]}'"
+                        : null;
+            case FrmValue.Number number:
+            {
+                var value = number.Value;
+                if (descriptor.IsEnum)
+                    return $"({descriptor.TypeName}){(int)value}";
+                return descriptor.TypeName switch
+                {
+                    "System.Boolean" => value != 0 ? "true" : "false",
+                    "System.Drawing.Color" =>
+                        $"VB7.WinForms.VbConvert.FromOle({(int)value})",
+                    "System.Byte" or "System.SByte" or "System.Int16" or
+                    "System.UInt16" or "System.Int32" or "System.UInt32" =>
+                        ((long)value).ToString(CultureInfo.InvariantCulture),
+                    "System.Int64" or "System.UInt64" =>
+                        ((long)value).ToString(CultureInfo.InvariantCulture) + "L",
+                    "System.Single" =>
+                        value.ToString("R", CultureInfo.InvariantCulture) + "F",
+                    "System.Double" =>
+                        value.ToString("R", CultureInfo.InvariantCulture),
+                    "System.Decimal" =>
+                        value.ToString("R", CultureInfo.InvariantCulture) + "M",
+                    "System.String" => StrLit(
+                        value.ToString(CultureInfo.InvariantCulture)),
+                    "System.Object" =>
+                        value.ToString(CultureInfo.InvariantCulture),
+                    _ => null,
+                };
+            }
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>OCX placeholder properties: the common VB6 surface
+    /// in twips/OLE units; OCX-specific properties are not-mapped
+    /// comments (no AxHost hosting yet — documented limit).</summary>
+    private void ApplyOcxProperties(StringBuilder sb, ModuleAst module,
+        FrmControl control, string pad)
+    {
+        var target = TargetExpr(module, control);
+        foreach (var property in control.Properties)
+        {
+            var name = property.Name;
+            if (property.IsBlock)
+            {
+                if (name.Equals("Font", StringComparison.OrdinalIgnoreCase))
+                    ApplyFont(sb, pad, target, property);
+                else
+                    Unmapped(sb, pad, control, property);
+                continue;
+            }
+            switch (name.ToLowerInvariant())
+            {
+                case "left": case "top": case "width": case "height":
+                case "backcolor": case "forecolor":
+                case "tabindex": case "mousepointer":
+                    sb.AppendLine(pad + $"{target}.{Canonical(name)} = {control.GetInt(name)};");
+                    break;
+                case "caption": case "text":
+                    sb.AppendLine(pad + $"{target}.Caption = " +
+                        $"{StrLit(control.GetString(name) ?? "")};");
+                    break;
+                case "enabled": case "visible": case "tabstop":
+                    sb.AppendLine(pad + $"{target}.{Canonical(name)} = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "tag":
+                    sb.AppendLine(pad + $"{target}.Tag = {StrLit(control.GetString(name) ?? "")};");
+                    break;
+                case "tooltiptext":
+                    sb.AppendLine(pad + $"__toolTip.SetToolTip({target}, {StrLit(control.GetString(name) ?? "")});");
+                    break;
+                case "index":
+                    break;
+                default:
+                    Unmapped(sb, pad, control, property);
+                    break;
+            }
+        }
+    }
+
     private void ApplyAlignment(StringBuilder sb, string pad, string target,
         FrmControl control)
     {
@@ -1078,26 +1313,39 @@ public sealed partial class CodeGen
         // Longest control name first so cmdAdd_Click matches cmdAdd,
         // not a shorter cmd control; "Form" is the form itself.
         var names = DistinctControls(designer)
-            .Select(c => (Name: c.Name, ShortType: c.ShortType))
-            .Append((Name: "Form", ShortType: "Form"))
+            .Select(c => (Name: c.Name, ShortType: c.ShortType,
+                Control: (FrmControl?)c))
+            .Append((Name: "Form", ShortType: "Form",
+                Control: (FrmControl?)null))
             .OrderByDescending(n => n.Name.Length)
             .ToList();
 
         var handlers = new List<(ProcDecl Proc, string ControlName,
-            string ShortType, string VbEvent)>();
+            string ShortType, string VbEvent, FrmControl? Control)>();
         foreach (var proc in module.Procs.Where(p => p.Kind == ProcKind.Sub))
         {
-            foreach (var (controlName, shortType) in names)
+            foreach (var (controlName, shortType, control) in names)
             {
                 if (!proc.Name.StartsWith(controlName + "_",
                         StringComparison.OrdinalIgnoreCase))
                     continue;
                 var vbEvent = proc.Name[(controlName.Length + 1)..];
-                if (!KnownVbEvents.Contains(vbEvent)) break;
+                // Custom .NET controls: any event the type declares
+                // (metadata) is a handler. OCX placeholders: any
+                // suffix is accepted as a handler; only common
+                // events actually wire (see below).
+                var isCustomEvent = control is not null &&
+                    CustomInfoFor(control) is { } info &&
+                    info.Events.Any(e => e.Equals(vbEvent,
+                        StringComparison.OrdinalIgnoreCase));
+                var isOcxHandler = control is not null && IsOcx(control);
+                if (!KnownVbEvents.Contains(vbEvent) &&
+                    !isCustomEvent && !isOcxHandler)
+                    break;
                 if (vbEvent.Equals("Initialize", StringComparison.OrdinalIgnoreCase) &&
                     shortType == "Form")
                     break; // called directly from the constructor
-                handlers.Add((proc, controlName, shortType, vbEvent));
+                handlers.Add((proc, controlName, shortType, vbEvent, control));
                 break;
             }
         }
@@ -1108,12 +1356,48 @@ public sealed partial class CodeGen
                 StringComparison.OrdinalIgnoreCase) ? 0 : 1)
             .ToList();
 
-        foreach (var (proc, controlName, shortType, vbEvent) in handlers)
+        foreach (var (proc, controlName, shortType, vbEvent, control) in handlers)
         {
-            var winEvent = WinFormsEvent(shortType, vbEvent)
-                ?? throw new CompileException(
-                    $"Event handler {proc.Name}: VB6 {vbEvent} event on " +
-                    $"{controlName} ({shortType}) is not mapped to WinForms yet");
+            string? winEvent;
+            if (control is not null &&
+                CustomControlType.IsCustom(control.TypeName))
+            {
+                // Real .NET event names pass through; VB6 spellings
+                // map (DblClick -> DoubleClick, Change -> the
+                // type's own Change/ValueChanged/TextChanged).
+                var info = CustomInfoFor(control);
+                winEvent = vbEvent.ToLowerInvariant() switch
+                {
+                    "dblclick" => "DoubleClick",
+                    "change" when info is not null &&
+                        info.Events.Any(e => e.Equals("Change",
+                            StringComparison.OrdinalIgnoreCase)) => "Change",
+                    "change" => "TextChanged",
+                    _ => info?.Events.FirstOrDefault(e => e.Equals(vbEvent,
+                        StringComparison.OrdinalIgnoreCase)) ?? vbEvent,
+                };
+            }
+            else if (control is not null && IsOcx(control))
+            {
+                // Placeholder has the common WinForms events only;
+                // OCX-specific handlers stay unwired with a comment
+                // (documented limit, never a silent drop).
+                winEvent = WinFormsEvent(shortType, vbEvent);
+                if (winEvent is null)
+                {
+                    sb.AppendLine(pad + $"// {proc.Name}: OCX event " +
+                        $"{vbEvent} on {controlName} not wired " +
+                        "(OCX placeholder; no AxHost hosting yet)");
+                    continue;
+                }
+            }
+            else
+            {
+                winEvent = WinFormsEvent(shortType, vbEvent)
+                    ?? throw new CompileException(
+                        $"Event handler {proc.Name}: VB6 {vbEvent} event on " +
+                        $"{controlName} ({shortType}) is not mapped to WinForms yet");
+            }
             var arraySize = shortType == "Form"
                 ? 0 : ControlArraySize(module, controlName);
             if (arraySize > 0)

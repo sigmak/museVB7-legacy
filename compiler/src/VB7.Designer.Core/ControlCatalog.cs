@@ -47,12 +47,31 @@ public sealed record PropertyDescriptor(
 public sealed record PaletteItem(
     string TypeName,          // as written in .frm, e.g. "VB.CommandButton"
     string DisplayName,       // palette label, e.g. "CommandButton"
-    string Group,             // "Standard" / "Additional"
+    string Group,             // "Standard" / "Additional" / ".NET" / "Custom"
     string NameBase,          // VB6 default naming base: Command -> Command1
     int DefaultWidth,         // twips
-    int DefaultHeight)        // twips
+    int DefaultHeight,        // twips
+    // Custom .NET control (Custom group): identity for the
+    // descriptor lookup; TypeName is VB7Ext.<Assembly>.<FullType>.
+    string? AssemblyName = null,
+    string? FullTypeName = null,
+    string? AssemblyPath = null)
 {
     public string ShortType => TypeName[(TypeName.LastIndexOf('.') + 1)..];
+
+    public bool IsCustom => CustomControlType.IsCustom(TypeName);
+    public bool IsOcx => CustomControlType.IsOcxPlaceholder(TypeName);
+
+    /// <summary>Palette entry for a custom .NET control type.</summary>
+    public static PaletteItem ForCustom(CustomControlInfo info) => new(
+        info.FrmTypeName, info.ShortTypeName, ControlCatalog.CustomGroup,
+        info.ShortTypeName, 2415, 1215,
+        info.AssemblyName, info.FullTypeName, info.AssemblyPath);
+
+    /// <summary>Palette entry for an OCX placeholder control.</summary>
+    public static PaletteItem ForOcx(string name) => new(
+        CustomControlType.OcxPrefix + name, name,
+        ControlCatalog.CustomGroup, name, 2415, 1215);
 }
 
 /// <summary>One event a control can raise, with its VB6 handler signature.</summary>
@@ -67,6 +86,7 @@ public static class ControlCatalog
     public const string AdditionalGroup = "Additional";
     public const string NetGroup = ".NET";
     public const string DialogsGroup = "Dialogs";
+    public const string CustomGroup = "Custom";
 
     /// <summary>Palette contents, grouped. Sizes are VB6-ish defaults
     /// in twips (15 twips = 1px at 96 DPI).</summary>
@@ -128,7 +148,9 @@ public static class ControlCatalog
     /// generic containers.</summary>
     public static bool IsContainer(FrmControl control) =>
         control.IsForm || control.ShortType is
-            "Frame" or "PictureBox" or "TabPage" or "SplitterPanel";
+            "Frame" or "PictureBox" or "TabPage" or "SplitterPanel" ||
+        CustomControlType.IsCustom(control.TypeName) ||
+        CustomControlType.IsExternalOcxType(control.TypeName);
 
     /// <summary>Non-visual components: rendered in the component
     /// tray under the form, not on the form surface. Left/Top are

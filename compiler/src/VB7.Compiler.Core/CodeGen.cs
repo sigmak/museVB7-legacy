@@ -8,7 +8,14 @@ namespace VB7.Compiler;
 /// phase-2 mode (VBControl stubs); WinForms=true generates real
 /// WinForms forms and a Program.Main running StartupForm (or Sub Main
 /// when StartupForm is null).</summary>
-public sealed record CodeGenOptions(bool WinForms = false, string? StartupForm = null);
+public sealed record CodeGenOptions(
+    bool WinForms = false,
+    string? StartupForm = null,
+    // External .NET reference assemblies (full paths). Their types
+    // join the DotNet allow-list (the project opted in by adding the
+    // reference) and their controls can appear on forms.
+    IReadOnlyList<string>? ReferenceAssemblies = null,
+    IReadOnlyList<CustomControlInfo>? CustomControls = null);
 
 /// <summary>
 /// Semantic analysis + C# code generation, roadmap phases 1-2.
@@ -3078,25 +3085,84 @@ public sealed partial class CodeGen
         return list;
     });
 
+    // External reference assemblies, loaded into a collectible
+    // context from bytes (no file lock, a rebuilt dll is picked up
+    // next compile) purely so DotNet.Call/New member selection can
+    // reflect over their types. Cataloging/designer work uses
+    // metadata only (AssemblyCatalog) and never loads them.
+    private List<Assembly>? _referenceAssemblies;
+    private System.Runtime.Loader.AssemblyLoadContext? _referenceContext;
+
+    private List<Assembly> ReferenceAssembliesLoaded()
+    {
+        if (_referenceAssemblies is not null) return _referenceAssemblies;
+        _referenceAssemblies = new List<Assembly>();
+        var paths = _options.ReferenceAssemblies ??
+                    Array.Empty<string>();
+        if (paths.Count == 0) return _referenceAssemblies;
+        var directories = paths
+            .Select(p => Path.GetDirectoryName(Path.GetFullPath(p))!)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        _referenceContext = new System.Runtime.Loader.AssemblyLoadContext(
+            "VB7References", isCollectible: true);
+        _referenceContext.Resolving += (context, name) =>
+        {
+            foreach (var dir in directories)
+            {
+                var candidate = Path.Combine(dir, name.Name + ".dll");
+                if (!File.Exists(candidate)) continue;
+                using var stream = File.OpenRead(candidate);
+                return context.LoadFromStream(stream);
+            }
+            return null;
+        };
+        foreach (var path in paths)
+        {
+            try
+            {
+                using var stream = File.OpenRead(path);
+                _referenceAssemblies.Add(
+                    _referenceContext.LoadFromStream(stream));
+            }
+            catch (Exception ex) when (ex is BadImageFormatException or
+                                       IOException)
+            {
+                throw new CompileException(
+                    $"Referenced assembly '{path}' could not be loaded: " +
+                    ex.Message);
+            }
+        }
+        return _referenceAssemblies;
+    }
+
     private Type ResolveDotNetType(string name)
     {
         var type = TryResolveDotNetType(name.Trim());
         if (type is null)
             throw new CompileException(
-                $"DotNet type '{name}' not found (VB6 error 429 at run time in the interpreter)");
+                $"DotNet type '{name}' not found (VB6 error 429 at run time in the interpreter). " +
+                "Types from external dlls need a project reference " +
+                "(Project > Add Reference).");
         if (!IsAllowedDotNetType(type))
             throw new CompileException(
-                $"DotNet type '{name}' is not in the System.* allow-list (VB6 error 429)");
+                $"DotNet type '{name}' is not in the System.* allow-list " +
+                "and not in a referenced assembly (VB6 error 429)");
         return type;
     }
 
-    private static bool IsAllowedDotNetType(Type type)
+    private bool IsAllowedDotNetType(Type type)
     {
         if (type.IsGenericType && !type.IsGenericTypeDefinition)
             return IsAllowedDotNetType(type.GetGenericTypeDefinition()) &&
                    type.GetGenericArguments().All(IsAllowedDotNetType);
-        return type.FullName is not null &&
-               type.FullName.StartsWith("System.", StringComparison.Ordinal);
+        if (type.FullName is not null &&
+            type.FullName.StartsWith("System.", StringComparison.Ordinal))
+            return true;
+        // The project explicitly referenced this assembly: its types
+        // are allowed, exactly like a VB6/Delphi reference.
+        return ReferenceAssembliesLoaded().Any(a =>
+            a == type.Assembly ||
+            a.GetName().Name == type.Assembly.GetName().Name);
     }
 
     private Type? TryResolveDotNetType(string name)
@@ -3113,6 +3179,23 @@ public sealed partial class CodeGen
         }
         var direct = Type.GetType(name);
         if (direct is not null) return direct;
+        foreach (var assembly in ReferenceAssembliesLoaded())
+        {
+            try
+            {
+                var t = assembly.GetType(name);
+                if (t is not null) return t;
+            }
+            catch (Exception ex) when (ex is TypeLoadException or
+                                       FileNotFoundException)
+            {
+                // e.g. a WinForms control type cataloged on Linux:
+                // its base type cannot load here. Custom controls on
+                // forms do not need reflection (metadata descriptors
+                // drive codegen); DotNet.Call on such a type needs
+                // Windows. Keep looking in other assemblies.
+            }
+        }
         foreach (var assembly in PlatformAssemblies.Value)
         {
             var t = assembly.GetType(name);

@@ -803,3 +803,250 @@ internal static class GoToLineDialog
             ? (int)number.Value : null;
     }
 }
+
+/// <summary>
+/// Add Reference dialog (external DLL/OCX, 2026-12-13), VB6/Delphi
+/// style with three tabs:
+///   .NET      browse a .dll, see its assembly name/version/types,
+///             check WinForms controls to add to the toolbox Custom
+///             group, Add Reference applies immediately.
+///   COM / OCX browse an .ocx/.dll/.tlb and register it; OCX
+///             controls get a toolbox entry and render/compile as
+///             placeholders (real AxHost hosting is not implemented
+///             yet — the tab says so).
+///   Current   the project's references with remove.
+/// Changes apply through ProjectSession immediately (project dirty
+/// until Save), like Add Form/Module/Class.
+/// </summary>
+internal sealed class AddReferenceDialog : Form
+{
+    private readonly ProjectSession _project;
+    private readonly Label _netInfo;
+    private readonly CheckedListBox _netControls;
+    private readonly TextBox _ocxName;
+    private readonly ListBox _current;
+    private string? _netPath;
+    private AssemblyCatalogInfo? _netCatalog;
+    private string? _ocxPath;
+
+    public AddReferenceDialog(ProjectSession project)
+    {
+        _project = project;
+        Text = "Add Reference";
+        Font = Theme.Ui;
+        BackColor = Theme.Surface;
+        Size = new Size(560, 520);
+        MinimumSize = new Size(560, 520);
+        StartPosition = FormStartPosition.CenterParent;
+        AutoScaleMode = AutoScaleMode.Dpi;
+
+        var tabs = new TabControl { Dock = DockStyle.Fill, Font = Theme.Ui };
+
+        // ---- .NET tab -------------------------------------------------
+        var netPage = new TabPage(".NET");
+        var netBrowse = DialogHelpers.MakeButton("Browse…", primary: true);
+        netBrowse.Location = new Point(16, 14);
+        netBrowse.Width = 120;
+        netBrowse.Click += (_, _) => BrowseDotNet();
+        _netInfo = DialogHelpers.MakeLabel(
+            "Choose a .NET assembly (.dll). Its types become usable " +
+            "from VB6 code via DotNet.Call/New, and checked WinForms " +
+            "controls join the toolbox Custom group.");
+        _netInfo.Location = new Point(16, 56);
+        _netInfo.MaximumSize = new Size(500, 0);
+        _netInfo.AutoSize = true;
+        var netListLabel = DialogHelpers.MakeLabel(
+            "WinForms controls in this assembly (check to add to toolbox):");
+        netListLabel.Location = new Point(16, 108);
+        _netControls = new CheckedListBox
+        {
+            Location = new Point(16, 134),
+            Size = new Size(500, 220),
+            Font = Theme.Ui,
+            CheckOnClick = true,
+        };
+        var netAdd = DialogHelpers.MakeButton("Add Reference", primary: true);
+        netAdd.Location = new Point(16, 366);
+        netAdd.Width = 150;
+        netAdd.Click += (_, _) => AddDotNet();
+        netPage.Controls.AddRange(new Control[]
+            { netBrowse, _netInfo, netListLabel, _netControls, netAdd });
+
+        // ---- COM / OCX tab ---------------------------------------------
+        var comPage = new TabPage("COM / OCX");
+        var comBrowse = DialogHelpers.MakeButton("Browse…", primary: true);
+        comBrowse.Location = new Point(16, 14);
+        comBrowse.Width = 120;
+        comBrowse.Click += (_, _) => BrowseOcx();
+        var comInfo = DialogHelpers.MakeLabel(
+            "Choose an OCX control library (.ocx), COM dll, or type " +
+            "library (.tlb). It is registered in the project " +
+            "(Object=/VB7Ocx=) and gets a toolbox entry.\n\n" +
+            "Note: real ActiveX hosting (AxHost) is not implemented " +
+            "yet — OCX controls render and compile as labeled " +
+            "placeholders; common properties/events work, " +
+            "OCX-specific ones are reported as not mapped.");
+        comInfo.Location = new Point(16, 56);
+        comInfo.MaximumSize = new Size(500, 0);
+        comInfo.AutoSize = true;
+        var nameLabel = DialogHelpers.MakeLabel("Control / library name:");
+        nameLabel.Location = new Point(16, 196);
+        _ocxName = new TextBox
+        {
+            Location = new Point(16, 222),
+            Width = 320,
+            Font = Theme.Ui,
+        };
+        var comAdd = DialogHelpers.MakeButton("Add Reference", primary: true);
+        comAdd.Location = new Point(16, 262);
+        comAdd.Width = 150;
+        comAdd.Click += (_, _) => AddOcx();
+        comPage.Controls.AddRange(new Control[]
+            { comBrowse, comInfo, nameLabel, _ocxName, comAdd });
+
+        // ---- Current tab -------------------------------------------------
+        var currentPage = new TabPage("Current");
+        _current = new ListBox
+        {
+            Location = new Point(16, 14),
+            Size = new Size(500, 330),
+            Font = Theme.Ui,
+        };
+        var remove = DialogHelpers.MakeButton("Remove");
+        remove.Location = new Point(16, 356);
+        remove.Width = 120;
+        remove.Click += (_, _) => RemoveSelected();
+        currentPage.Controls.AddRange(new Control[] { _current, remove });
+
+        tabs.TabPages.AddRange(new[] { netPage, comPage, currentPage });
+        var close = DialogHelpers.MakeButton("Close", primary: true);
+        close.DialogResult = DialogResult.OK;
+        Controls.Add(tabs);
+        Controls.Add(DialogHelpers.ButtonBar(close));
+        AcceptButton = close;
+        CancelButton = close;
+        RefreshCurrent();
+    }
+
+    private void BrowseDotNet()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Filter = ".NET assembly (*.dll)|*.dll|All files (*.*)|*.*",
+            Title = "Add .NET reference",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            _netCatalog = AssemblyCatalog.Read(dialog.FileName);
+            _netPath = dialog.FileName;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or
+                                       IOException)
+        {
+            MessageBox.Show(this, ex.Message, "Add Reference",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        _netInfo.Text =
+            $"{_netCatalog.AssemblyName}  {_netCatalog.Version}\n" +
+            $"{dialog.FileName}\n" +
+            $"{_netCatalog.Types.Count} public type(s), " +
+            $"{_netCatalog.ControlTypes.Count} designable control(s).";
+        _netControls.Items.Clear();
+        foreach (var type in _netCatalog.ControlTypes)
+            _netControls.Items.Add(type.FullName,
+                _project.IsToolboxControlChosen(
+                    dialog.FileName, type.FullName));
+    }
+
+    private void AddDotNet()
+    {
+        if (_netPath is null || _netCatalog is null)
+        {
+            MessageBox.Show(this, "Browse for a .NET assembly first.",
+                "Add Reference", MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+        try
+        {
+            var reference = _project.AddDotNetReference(_netPath);
+            var storedPath = reference.Path;
+            for (var i = 0; i < _netControls.Items.Count; i++)
+            {
+                var fullType = (string)_netControls.Items[i];
+                _project.SetToolboxControl(
+                    new ToolboxControlEntry(storedPath, fullType),
+                    _netControls.GetItemChecked(i));
+            }
+            RefreshCurrent();
+            MessageBox.Show(this,
+                $"Reference added: {reference.Name}. " +
+                "Checked controls are in the toolbox Custom group.",
+                "Add Reference", MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or
+                                       IOException)
+        {
+            MessageBox.Show(this, ex.Message, "Add Reference",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void BrowseOcx()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Filter = "OCX / COM library (*.ocx;*.dll;*.tlb)|" +
+                     "*.ocx;*.dll;*.tlb|All files (*.*)|*.*",
+            Title = "Add COM / OCX reference",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        _ocxPath = dialog.FileName;
+        if (_ocxName.Text.Trim().Length == 0)
+            _ocxName.Text = ProjectReference.FileStem(dialog.FileName);
+    }
+
+    private void AddOcx()
+    {
+        if (_ocxPath is null)
+        {
+            MessageBox.Show(this, "Browse for an OCX/COM file first.",
+                "Add Reference", MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+        var reference = _project.AddOcxReference(_ocxPath, _ocxName.Text);
+        RefreshCurrent();
+        MessageBox.Show(this,
+            $"OCX reference added: {reference.Name}. " +
+            "It is in the toolbox Custom group as a placeholder.",
+            "Add Reference", MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
+    }
+
+    private void RefreshCurrent()
+    {
+        _current.Items.Clear();
+        foreach (var reference in _project.Project.References)
+        {
+            var exists = reference.FileExists(_project.ProjectDirectory);
+            _current.Items.Add(
+                $"{reference.Name}  [{reference.Kind}]  " +
+                $"{reference.Path}" + (exists ? "" : "  (missing)"));
+        }
+        if (_current.Items.Count == 0)
+            _current.Items.Add("(no references)");
+    }
+
+    private void RemoveSelected()
+    {
+        var index = _current.SelectedIndex;
+        if (index < 0 ||
+            index >= _project.Project.References.Count) return;
+        _project.RemoveReference(_project.Project.References[index]);
+        RefreshCurrent();
+    }
+}

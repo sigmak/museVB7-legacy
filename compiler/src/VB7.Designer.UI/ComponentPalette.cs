@@ -16,6 +16,9 @@ public sealed class ComponentPalette : Panel
     /// active form (host decides which session that is).</summary>
     public event Action<PaletteItem>? AddRequested;
 
+    private IReadOnlyList<PaletteItem> _customItems =
+        Array.Empty<PaletteItem>();
+
     public ComponentPalette()
     {
         Width = 214;
@@ -26,10 +29,20 @@ public sealed class ComponentPalette : Panel
         Build();
     }
 
+    /// <summary>Replace the Custom group contents (chosen .NET
+    /// controls + OCX entries from the project's references).</summary>
+    public void SetCustomItems(IReadOnlyList<PaletteItem> items)
+    {
+        _customItems = items;
+        Controls.Clear();
+        Build();
+    }
+
     private void Build()
     {
         var y = 8;
-        foreach (var group in ControlCatalog.Palette.GroupBy(p => p.Group))
+        foreach (var group in ControlCatalog.Palette
+                     .Concat(_customItems).GroupBy(p => p.Group))
         {
             var header = new Label
             {

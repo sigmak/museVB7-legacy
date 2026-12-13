@@ -139,7 +139,7 @@ public sealed class DesignCanvas : Panel
         var topMenus = root.Children.Where(c => c.IsMenu).ToList();
         var menuH = topMenus.Count > 0 ? 24 : 0;
         var trayControls = _session.Document.AllControls()
-            .Where(ControlCatalog.IsNonVisual).ToList();
+            .Where(IsTray).ToList();
         var trayH = trayControls.Count > 0 ? 84 : 0;
 
         _surface = new Panel
@@ -290,7 +290,7 @@ public sealed class DesignCanvas : Panel
         foreach (var child in parent.Children.AsEnumerable().Reverse())
         {
             if (child.IsMenu) continue;
-            if (ControlCatalog.IsNonVisual(child))
+            if (IsTray(child))
             {
                 var trayVisual = CreateVisual(child);
                 _visuals[child] = trayVisual;
@@ -393,10 +393,102 @@ public sealed class DesignCanvas : Panel
         }
     }
 
+    private bool IsTray(FrmControl control) =>
+        ControlCatalog.IsNonVisual(control) ||
+        _session.IsCustomNonVisual(control);
+
+    private string PlaceholderText(FrmControl control)
+    {
+        if (CustomControlType.IsCustom(control.TypeName))
+        {
+            var info = _session.CustomInfoFor(control);
+            return control.Name + "\n" + control.ShortType +
+                   (info is null
+                       ? "\n(assembly missing)"
+                       : "\n(" + info.AssemblyName + ")");
+        }
+        if (CustomControlType.IsExternalOcxType(control.TypeName))
+            return control.Name + "\n" + control.TypeName +
+                   "\n(OCX placeholder)";
+        return IsTray(control)
+            ? control.Name + "\n" + control.ShortType
+            : control.Name;
+    }
+
+    // Custom-control assemblies loaded for design-time rendering,
+    // one collectible context per assembly path. Cataloging and
+    // codegen never load them (metadata only); only placing/
+    // rendering a control on the canvas does, isolated so a broken
+    // dll yields a placeholder, not a crashed IDE.
+    private static readonly Dictionary<string,
+        System.Runtime.Loader.AssemblyLoadContext> CustomContexts =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private Control? TryCreateCustomVisual(FrmControl control)
+    {
+        var info = _session.CustomInfoFor(control);
+        if (info?.AssemblyPath is not { } path || !File.Exists(path))
+            return null;
+        try
+        {
+            if (!CustomContexts.TryGetValue(path, out var context))
+            {
+                context = new CustomLoadContext(
+                    Path.GetDirectoryName(Path.GetFullPath(path))!);
+                CustomContexts[path] = context;
+            }
+            System.Reflection.Assembly assembly;
+            using (var stream = File.OpenRead(path))
+                assembly = context.LoadFromStream(stream);
+            var type = assembly.GetType(info.FullTypeName);
+            if (type is null ||
+                Activator.CreateInstance(type) is not Control visual)
+                return null;
+            return visual;
+        }
+        catch
+        {
+            return null; // placeholder + message, never a crash
+        }
+    }
+
+    private sealed class CustomLoadContext
+        : System.Runtime.Loader.AssemblyLoadContext
+    {
+        private readonly string _directory;
+        public CustomLoadContext(string directory)
+            : base("VB7Custom:" + directory, isCollectible: true) =>
+            _directory = directory;
+
+        protected override System.Reflection.Assembly? Load(
+            System.Reflection.AssemblyName name)
+        {
+            var candidate = Path.Combine(_directory, name.Name + ".dll");
+            if (!File.Exists(candidate)) return null; // framework fallback
+            using var stream = File.OpenRead(candidate);
+            return LoadFromStream(stream);
+        }
+    }
+
     private Control CreateVisual(FrmControl control)
     {
-        Control visual = control.ShortType switch
+        Control visual;
+        if (CustomControlType.IsCustom(control.TypeName))
         {
+            visual = TryCreateCustomVisual(control) ?? new Panel();
+        }
+        else if (CustomControlType.IsExternalOcxType(control.TypeName))
+        {
+            visual = new VbOcxPlaceholder
+            {
+                OcxTypeName = control.TypeName,
+                Caption = control.GetString("Caption") ?? control.Name,
+            };
+        }
+        else
+        {
+            visual = control.ShortType switch
+            {
             "Label" => new VbLabel(),
             "TextBox" => new VbTextBox(),
             "CommandButton" => new VbButton(),
@@ -425,13 +517,14 @@ public sealed class DesignCanvas : Panel
             "SplitContainer" => new VbSplitContainer(),
             "ToolStrip" => new VbToolStrip(),
             "StatusStrip" => new VbStatusStrip(),
-            _ => new Panel(), // Timer / tray placeholder + unknown
-        };
+                _ => new Panel(), // Timer / tray placeholder + unknown
+            };
+        }
         visual.Tag = control;
         visual.Font = FontFrom(control) ?? Theme.Ui;
         ApplyDesignProperties(control, visual);
         var bounds = _session.GetBounds(control);
-        visual.Bounds = ControlCatalog.IsNonVisual(control)
+        visual.Bounds = IsTray(control)
             ? new Rectangle(TwipsToPx(bounds.Left),
                 18 + TwipsToPx(bounds.Top), 92, 52)
             : new Rectangle(
@@ -606,14 +699,15 @@ public sealed class DesignCanvas : Panel
                 calendar.ShowWeekNumbers =
                     control.GetBool("ShowWeekNumbers") ?? false;
                 break;
-            case Panel placeholder: // Timer / tray component
+            case VbOcxPlaceholder ocx:
+                ocx.Caption = caption ?? control.Name;
+                break;
+            case Panel placeholder: // Timer / tray / missing custom
                 placeholder.BorderStyle = BorderStyle.FixedSingle;
                 placeholder.BackColor = Theme.AccentSoft;
                 var placeholderLabel = new Label
                 {
-                    Text = ControlCatalog.IsNonVisual(control)
-                        ? control.Name + "\n" + control.ShortType
-                        : control.Name,
+                    Text = PlaceholderText(control),
                     Font = Theme.UiSmall,
                     ForeColor = Theme.Accent,
                     Dock = DockStyle.Fill,
@@ -633,6 +727,49 @@ public sealed class DesignCanvas : Panel
                 visual.BackColor = VbConvert.FromOle(back);
             if (control.GetInt("ForeColor") is { } fore)
                 visual.ForeColor = VbConvert.FromOle(fore);
+        }
+        // Custom .NET control rendered for real: apply the simple
+        // stored properties by reflection (design-time only; the
+        // model stays the source of truth). Failures are ignored —
+        // a misbehaving setter must not break the designer.
+        if (CustomControlType.IsCustom(control.TypeName) &&
+            visual is not Panel &&
+            _session.CustomInfoFor(control) is { } info)
+        {
+            foreach (var property in control.Properties)
+            {
+                var descriptor = info.FindProperty(
+                    property.Name.Equals("Caption",
+                        StringComparison.OrdinalIgnoreCase)
+                        ? "Text" : property.Name);
+                if (descriptor is not { CanWrite: true }) continue;
+                try
+                {
+                    var member = visual.GetType().GetProperty(
+                        descriptor.Name);
+                    if (member is null || !member.CanWrite) continue;
+                    object? value = property.Value switch
+                    {
+                        FrmValue.String text => text.Value,
+                        FrmValue.Number number =>
+                            descriptor.IsEnum
+                                ? Enum.ToObject(member.PropertyType,
+                                    (int)number.Value)
+                                : member.PropertyType == typeof(bool)
+                                    ? number.Value != 0
+                                    : member.PropertyType ==
+                                      typeof(System.Drawing.Color)
+                                        ? VbConvert.FromOle(
+                                            (int)number.Value)
+                                        : Convert.ChangeType(number.Value,
+                                            member.PropertyType),
+                        _ => null,
+                    };
+                    if (value is not null)
+                        member.SetValue(visual, value);
+                }
+                catch { /* design-time only */ }
+            }
         }
     }
 
@@ -659,7 +796,7 @@ public sealed class DesignCanvas : Panel
                 visual.Dock != DockStyle.None)
                 continue;
             var bounds = _session.GetBounds(control);
-            visual.Bounds = ControlCatalog.IsNonVisual(control)
+            visual.Bounds = IsTray(control)
                 ? new Rectangle(TwipsToPx(bounds.Left),
                     18 + TwipsToPx(bounds.Top), 92, 52)
                 : new Rectangle(
@@ -932,7 +1069,7 @@ public sealed class DesignCanvas : Panel
         primary = _session.PrimarySelection;
         if (primary is null || primary.IsMenu ||
             CanvasOverlay.IsLayoutOwned(primary.ShortType) ||
-            ControlCatalog.IsNonVisual(primary))
+            IsTray(primary))
             return null;
         if (!primary.IsForm &&
             (!_visuals.TryGetValue(primary, out var visual) ||
@@ -1328,9 +1465,9 @@ public sealed class DesignCanvas : Panel
 
     private void RequestDefaultHandler(FrmControl control)
     {
-        var defaultEvent = ControlCatalog.EventsFor(control.ShortType)
+        var defaultEvent = _session.EventDescriptorsFor(control)
             .FirstOrDefault(e => e.IsDefault)
-            ?? ControlCatalog.EventsFor(control.ShortType).FirstOrDefault();
+            ?? _session.EventDescriptorsFor(control).FirstOrDefault();
         if (defaultEvent is not null)
             HandlerRequested?.Invoke(control, defaultEvent.Name);
     }

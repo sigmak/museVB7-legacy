@@ -326,8 +326,20 @@ public static class VBNet
         if (type.IsGenericType)
             return IsAllowed(type.GetGenericTypeDefinition()) &&
                    type.GetGenericArguments().All(IsAllowed);
-        return type.FullName is not null &&
-               type.FullName.StartsWith("System.", StringComparison.Ordinal);
+        if (type.FullName is not null &&
+            type.FullName.StartsWith("System.", StringComparison.Ordinal))
+            return true;
+        // External reference assemblies: vb7c copies referenced dlls
+        // next to the exe, so a type that resolves from an app-local
+        // assembly is one the project explicitly referenced. (The
+        // compile-time literal path lowers to a direct call and does
+        // not come through here; this is the variable-name fallback.)
+        var location = type.Assembly.Location;
+        return location.Length > 0 &&
+               string.Equals(Path.GetDirectoryName(location),
+                   AppContext.BaseDirectory.TrimEnd(
+                       Path.DirectorySeparatorChar),
+                   StringComparison.OrdinalIgnoreCase);
     }
 
     private static Type? TryResolveType(string name)
@@ -349,6 +361,22 @@ public static class VBNet
             var t = assembly.GetType(name);
             if (t is not null) return t;
         }
+        // App-local reference assemblies (copied to bin/ by vb7c).
+        try
+        {
+            foreach (var path in Directory.GetFiles(
+                         AppContext.BaseDirectory, "*.dll"))
+            {
+                try
+                {
+                    var assembly = Assembly.LoadFrom(path);
+                    var t = assembly.GetType(name);
+                    if (t is not null) return t;
+                }
+                catch { /* native or unloadable dll: keep looking */ }
+            }
+        }
+        catch { /* no app directory listing: fall through */ }
         // Trusted platform assemblies not yet loaded.
         var tpa = (string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES");
         if (tpa is not null)

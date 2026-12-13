@@ -1264,5 +1264,314 @@ Check("version info: embedded in compiled dll metadata", () =>
         "publish project disables SDK assembly-info generation");
 });
 
+
+// ---- external references (DLL/OCX, 2026-12-13) ---------------------------
+
+static string BuildTestControlAssembly(string directory)
+{
+    // A real external .NET control assembly, built in-test with
+    // Roslyn against the WindowsDesktop targeting pack: one WinForms
+    // control (enum/string/int properties + custom event) and one
+    // plain type for DotNet.Call.
+    var source = """
+        using System;
+        using System.Windows.Forms;
+        namespace Acme.Controls
+        {
+            public enum GaugeStyle { Flat, Round }
+            public class Gauge : Control
+            {
+                public int Value { get; set; }
+                public string Label { get; set; } = "";
+                public GaugeStyle Style { get; set; }
+                public event EventHandler? ValueChanged;
+                public void RaiseValueChanged() =>
+                    ValueChanged?.Invoke(this, EventArgs.Empty);
+            }
+            public class Calculator
+            {
+                public static int Add(int a, int b) => a + b;
+                public int Multiply(int a, int b) => a * b;
+            }
+        }
+        """;
+    var references = ((string)AppContext.GetData(
+            "TRUSTED_PLATFORM_ASSEMBLIES")!)
+        .Split(Path.PathSeparator)
+        .Select(p => (Microsoft.CodeAnalysis.MetadataReference)
+            Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(p))
+        .ToList();
+    var refDir = VbCompiler.FindWindowsDesktopRefDir()
+        ?? throw new InvalidOperationException(
+            "WindowsDesktop ref pack not found for test assembly");
+    foreach (var dll in Directory.GetFiles(refDir, "*.dll"))
+        references.Add(Microsoft.CodeAnalysis.MetadataReference
+            .CreateFromFile(dll));
+    var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+        "AcmeControls",
+        new[] { Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree
+            .ParseText(source) },
+        references,
+        new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(
+            Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+    var path = Path.Combine(directory, "AcmeControls.dll");
+    using (var stream = File.Create(path))
+    {
+        var emit = compilation.Emit(stream);
+        if (!emit.Success)
+            throw new InvalidOperationException(
+                "test assembly failed: " + string.Join("; ",
+                    emit.Diagnostics
+                        .Where(d => d.Severity ==
+                            Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
+                        .Select(d => d.ToString())));
+    }
+    return path;
+}
+
+var refTempDir = Directory.CreateDirectory(Path.Combine(
+    Path.GetTempPath(), "vb7-refs-" + Guid.NewGuid().ToString("N"))).FullName;
+var acmeDll = BuildTestControlAssembly(refTempDir);
+
+Check("references: VB6 Reference/Object + VB7 lines round-trip", () =>
+{
+    var text =
+        "Type=Exe\n" +
+        "Reference=*\\G{00020430-0000-0000-C000-000000000046}#2.0#0#" +
+            "C:\\WINDOWS\\system32\\stdole2.tlb#OLE Automation\n" +
+        "Object={831FDD16-0C5C-11D2-A9FC-0000F8754DA1}#2.0#0; MSCOMCTL.OCX\n" +
+        "VB7Reference=libs\\AcmeControls.dll\n" +
+        "VB7Ocx=libs\\MSFLXGRD.OCX;MSFlexGrid\n" +
+        "VB7Toolbox=libs\\AcmeControls.dll;Acme.Controls.Gauge\n" +
+        "Form=Form1.frm\n" +
+        "Name=\"Project1\"\n" +
+        "Startup=\"Form1\"\n";
+    var project = VbpProject.Parse(text);
+    Assert(project.References.Count == 4,
+        $"4 references parsed (got {project.References.Count})");
+    var com = project.References[0];
+    Assert(com.Kind == ReferenceKind.ComTypeLibrary &&
+           com.Guid == "{00020430-0000-0000-C000-000000000046}" &&
+           com.Version == "2.0" && com.Name == "OLE Automation",
+        "VB6 Reference= parsed (guid/version/description)");
+    var ocx = project.References[1];
+    Assert(ocx.Kind == ReferenceKind.OcxControl &&
+           ocx.Name == "MSCOMCTL" && ocx.Path == "MSCOMCTL.OCX",
+        "VB6 Object= parsed as OCX reference");
+    Assert(project.References[2].Kind == ReferenceKind.DotNetAssembly,
+        "VB7Reference= parsed as .NET assembly");
+    Assert(project.References[3].Kind == ReferenceKind.OcxControl &&
+           project.References[3].Name == "MSFlexGrid",
+        "VB7Ocx= parsed with control name");
+    Assert(project.ToolboxControls.Count == 1 &&
+           project.ToolboxControls[0].FullTypeName == "Acme.Controls.Gauge" &&
+           project.ToolboxControls[0].FrmTypeName ==
+               "VB7Ext.AcmeControls.Acme.Controls.Gauge",
+        "VB7Toolbox= parsed, .frm type name formed");
+    Assert(project.Serialize() == text,
+        "unmodified references round-trip byte-for-byte");
+    project.References.Remove(com);
+    project.ToolboxControls.Clear();
+    var edited = project.Serialize();
+    Assert(!edited.Contains("stdole2") && !edited.Contains("VB7Toolbox"),
+        "removed reference/toolbox lines disappear");
+    project.References.Add(new ProjectReference(
+        ReferenceKind.DotNetAssembly, "Other", "Other.dll"));
+    Assert(project.Serialize().Contains("VB7Reference=Other.dll"),
+        "added reference serialized");
+});
+
+Check("references: assembly catalog from metadata (no loading)", () =>
+{
+    var catalog = AssemblyCatalog.Read(acmeDll);
+    Assert(catalog.AssemblyName == "AcmeControls", "assembly name");
+    var gauge = catalog.FindType("Acme.Controls.Gauge");
+    Assert(gauge is not null && gauge.IsControl && gauge.IsDesignable,
+        "Gauge detected as designable WinForms control");
+    Assert(gauge!.Properties.Any(p => p.Name == "Value" &&
+           p.TypeName == "System.Int32"), "Value property from metadata");
+    var style = gauge.Properties.First(p => p.Name == "Style");
+    Assert(style.EnumChoices is ["Flat", "Round"],
+        "enum property choices from metadata");
+    Assert(gauge.Events.Contains("ValueChanged") &&
+           gauge.Events.Contains("Click"),
+        "custom + inherited WinForms events listed");
+    Assert(gauge.Properties.Any(p => p.Name == "Text"),
+        "inherited WinForms Text property listed");
+    var calculator = catalog.FindType("Acme.Controls.Calculator");
+    Assert(calculator is not null && !calculator.IsControl &&
+           !calculator.IsDesignable, "plain type is not a control");
+    var native = Path.Combine(refTempDir, "native.dll");
+    File.WriteAllText(native, "not a PE file");
+    AssertThrows<InvalidDataException>(
+        () => AssemblyCatalog.Read(native),
+        "native/corrupt dll rejected with clear error");
+});
+
+Check("references: session add/remove + toolbox + persistence", () =>
+{
+    var dir = Directory.CreateDirectory(Path.Combine(
+        refTempDir, "proj")).FullName;
+    var session = ProjectSession.CreateNew(dir, "RefProj");
+    File.Copy(acmeDll, Path.Combine(dir, "AcmeControls.dll"));
+    var reference = session.AddDotNetReference(
+        Path.Combine(dir, "AcmeControls.dll"));
+    Assert(reference.Path == "AcmeControls.dll",
+        $"stored relative (got {reference.Path})");
+    session.SetToolboxControl(new ToolboxControlEntry(
+        reference.Path, "Acme.Controls.Gauge"), chosen: true);
+    session.AddOcxReference(Path.Combine(dir, "MSFLXGRD.OCX"),
+        "MSFlexGrid");
+    var palette = session.CustomPaletteItems();
+    Assert(palette.Any(i => i.IsCustom &&
+           i.DisplayName == "Gauge" && i.Group == "Custom"),
+        "chosen .NET control in Custom palette group");
+    Assert(palette.Any(i => i.IsOcx && i.DisplayName == "MSFlexGrid"),
+        "OCX entry in Custom palette group");
+    var form = session.Documents.First(
+        d => d.Designer is not null).Designer!;
+    Assert(form.CustomControls.Any(i =>
+           i.FullTypeName == "Acme.Controls.Gauge"),
+        "descriptors synced into designer session");
+    session.SaveAll();
+    var reopened = ProjectSession.Open(
+        Path.Combine(dir, "RefProj.vbp"));
+    Assert(reopened.Project.References.Count == 2 &&
+           reopened.Project.ToolboxControls.Count == 1,
+        "references + toolbox choice persisted in .vbp");
+    Assert(reopened.CustomPaletteItems().Count == 2,
+        "palette rebuilt after reopen");
+    var dotNet = reopened.Project.References.First(r =>
+        r.Kind == ReferenceKind.DotNetAssembly);
+    Assert(reopened.RemoveReference(dotNet),
+        "remove .NET reference");
+    Assert(reopened.Project.ToolboxControls.Count == 0,
+        "toolbox entries of removed assembly go with it");
+    Assert(reopened.CustomPaletteItems().Count == 1,
+        "only the OCX entry remains");
+});
+
+Check("references: custom + OCX controls compile (WinForms)", () =>
+{
+    var formSource =
+        "VERSION 5.00\n" +
+        "Begin VB.Form Form1\n" +
+        "   Caption         =   \"Form1\"\n" +
+        "   ClientHeight    =   3600\n" +
+        "   ClientWidth     =   4800\n" +
+        "   Begin VB7Ext.AcmeControls.Acme.Controls.Gauge Gauge1\n" +
+        "      Height          =   1215\n" +
+        "      Left            =   240\n" +
+        "      Top             =   240\n" +
+        "      Width           =   2415\n" +
+        "      Value           =   7\n" +
+        "      Label           =   \"Speed\"\n" +
+        "      Style           =   1\n" +
+        "      NoSuchProp      =   3\n" +
+        "   End\n" +
+        "   Begin MSFlexGridLib.MSFlexGrid MSFlexGrid1\n" +
+        "      Height          =   1215\n" +
+        "      Left            =   240\n" +
+        "      Top             =   1680\n" +
+        "      Width           =   3615\n" +
+        "      Caption         =   \"Grid\"\n" +
+        "      Rows            =   5\n" +
+        "   End\n" +
+        "End\n" +
+        "Attribute VB_Name = \"Form1\"\n" +
+        "Option Explicit\n" +
+        "Private Sub Gauge1_ValueChanged()\n" +
+        "    Gauge1.Value = Gauge1.Value + 1\n" +
+        "End Sub\n" +
+        "Private Sub MSFlexGrid1_Click()\n" +
+        "End Sub\n" +
+        "Private Sub MSFlexGrid1_RowColChange()\n" +
+        "End Sub\n";
+    // .frm round-trip of the custom/OCX blocks.
+    var doc = FrmParser.Parse(formSource);
+    Assert(FrmSerializer.Serialize(doc).Contains(
+               "Begin VB7Ext.AcmeControls.Acme.Controls.Gauge Gauge1"),
+        "custom control block round-trips");
+    var result = VbCompiler.CompileProject(
+        new[] { new ModuleInput(formSource, "Form1", ModuleKind.Form) },
+        "RefForm",
+        new CompileOptions(WinForms: true, StartupForm: "Form1",
+            ReferenceAssemblies: new[] { acmeDll }));
+    var cs = result.GeneratedCSharp;
+    Assert(cs.Contains("public Acme.Controls.Gauge Gauge1"),
+        "field is the real custom type");
+    Assert(cs.Contains("Gauge1.Value = 7"), "custom int property applied");
+    Assert(cs.Contains("Gauge1.Label = \"Speed\""),
+        "custom string property applied");
+    Assert(cs.Contains("Gauge1.Style = (Acme.Controls.GaugeStyle)1"),
+        "custom enum property applied");
+    Assert(cs.Contains("Gauge1.Left = 16"),
+        "geometry converted twips -> px for custom control");
+    Assert(cs.Contains("NoSuchProp") && cs.Contains("not mapped"),
+        "unknown custom property is a comment, not dropped");
+    Assert(cs.Contains("VbOcxPlaceholder MSFlexGrid1") &&
+           cs.Contains("OcxTypeName = \"MSFlexGridLib.MSFlexGrid\""),
+        "OCX control compiles to placeholder");
+    Assert(cs.Contains("MSFlexGrid1.Caption = \"Grid\""),
+        "OCX common property applied");
+    Assert(cs.Contains("Gauge1.ValueChanged +="),
+        "custom event wired");
+    Assert(cs.Contains("MSFlexGrid1.Click +="),
+        "OCX common event wired");
+    Assert(cs.Contains("RowColChange") && cs.Contains("not wired"),
+        "OCX-specific event reported unwired, not faked");
+    Assert(result.Dll.Length > 0, "compiled dll produced");
+    // Missing reference = clear compile error, not a crash.
+    AssertThrows<CompileException>(() => VbCompiler.CompileProject(
+        new[] { new ModuleInput(formSource, "Form1", ModuleKind.Form) },
+        "RefForm2",
+        new CompileOptions(WinForms: true, StartupForm: "Form1")),
+        "custom control without reference is a clear error");
+});
+
+Check("references: DotNet.Call/New on referenced assembly types", () =>
+{
+    var source =
+        "Sub Main()\n" +
+        "    Debug.Print DotNet.Call(\"Acme.Controls.Calculator\", \"Add\", 20, 22)\n" +
+        "    Dim calc As Object\n" +
+        "    Set calc = DotNet.New(\"Acme.Controls.Calculator\")\n" +
+        "    Debug.Print calc.Multiply(6, 7)\n" +
+        "End Sub\n";
+    var result = VbCompiler.CompileProject(
+        new[] { new ModuleInput(source, "Mod1", ModuleKind.Standard) },
+        "RefCall",
+        new CompileOptions(ReferenceAssemblies: new[] { acmeDll }));
+    Assert(result.GeneratedCSharp.Contains(
+               "Acme.Controls.Calculator.Add"),
+        "lowered to a direct call, no reflection");
+    var context = new System.Runtime.Loader.AssemblyLoadContext(
+        "vb7-refcall", isCollectible: true);
+    context.Resolving += (ctx, name) =>
+    {
+        var candidate = Path.Combine(refTempDir, name.Name + ".dll");
+        if (!File.Exists(candidate)) return null;
+        using var stream = File.OpenRead(candidate);
+        return ctx.LoadFromStream(stream);
+    };
+    var assembly = context.LoadFromStream(
+        new MemoryStream(result.Dll));
+    var main = assembly.GetType("Program")!.GetMethod("Main")!;
+    var oldOut = Console.Out;
+    var capture = new StringWriter();
+    try
+    {
+        Console.SetOut(capture);
+        main.Invoke(null, null);
+    }
+    finally
+    {
+        Console.SetOut(oldOut);
+    }
+    var output = capture.ToString();
+    Assert(output.Contains("42"),
+        $"referenced static + instance calls ran (got: {output.Trim()})");
+});
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;
