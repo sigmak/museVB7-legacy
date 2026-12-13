@@ -734,6 +734,178 @@ Check("inspector model: categories, font row, modified state", () =>
         "empty font text resets to default");
 });
 
+
+// ---- 8. canvas overlay policy (TabControl Panel crash, 2026-12-13) ------
+Check("overlay: adornments never parented into a designed control", () =>
+{
+    // Every catalog type: overlay host is the surface, so a
+    // selection frame/grip/guide Panel can never land inside a
+    // child-restricting control (TabControl threw ArgumentException
+    // on a child Panel when clicked).
+    foreach (var item in ControlCatalog.Palette)
+        Assert(CanvasOverlay.HostFor(item.ShortType) ==
+               OverlayHost.Surface,
+            $"overlay host for {item.ShortType} is the surface");
+    Assert(CanvasOverlay.HostFor("Form") == OverlayHost.Surface,
+        "overlay host for Form is the surface");
+
+    // Child restrictions audited per type.
+    Assert(CanvasOverlay.RestrictionFor("TabControl") ==
+           ChildRestriction.TabPagesOnly, "TabControl: TabPages only");
+    Assert(CanvasOverlay.RestrictionFor("SplitContainer") ==
+           ChildRestriction.SplitterPanelsOnly,
+        "SplitContainer: splitter panels only");
+    Assert(CanvasOverlay.RestrictionFor("ToolStrip") ==
+           ChildRestriction.StripItemsOnly, "ToolStrip: items only");
+    Assert(CanvasOverlay.RestrictionFor("StatusStrip") ==
+           ChildRestriction.StripItemsOnly, "StatusStrip: items only");
+    foreach (var leaf in new[]
+             { "DataGrid", "MonthCalendar", "TreeView", "ListView",
+               "Frame", "PictureBox", "TabPage", "SplitterPanel" })
+        Assert(CanvasOverlay.RestrictionFor(leaf) ==
+               ChildRestriction.None, $"{leaf}: no child restriction");
+
+    // Visual-parenting matrix the canvas routing relies on.
+    Assert(CanvasOverlay.CanParentVisual("TabControl", "TabPage"),
+        "TabPage may parent into TabControl");
+    Assert(!CanvasOverlay.CanParentVisual("TabControl", "Label"),
+        "Label may not parent into TabControl (routed to page)");
+    Assert(!CanvasOverlay.CanParentVisual("TabControl", "Timer"),
+        "Timer placeholder Panel may not parent into TabControl");
+    Assert(CanvasOverlay.CanParentVisual("TabPage", "Label"),
+        "Label may parent into TabPage");
+    Assert(CanvasOverlay.CanParentVisual("SplitContainer",
+               "SplitterPanel"),
+        "SplitterPanel may parent into SplitContainer");
+    Assert(!CanvasOverlay.CanParentVisual("SplitContainer", "Label"),
+        "Label may not parent into SplitContainer (routed to Panel1)");
+    Assert(CanvasOverlay.CanParentVisual("ToolStrip",
+               "ToolStripButton"),
+        "ToolStripButton may parent into ToolStrip");
+    Assert(!CanvasOverlay.CanParentVisual("ToolStrip", "Label"),
+        "Label may not parent into ToolStrip");
+    Assert(CanvasOverlay.IsLayoutOwned("TabPage") &&
+           CanvasOverlay.IsLayoutOwned("SplitterPanel") &&
+           !CanvasOverlay.IsLayoutOwned("TabControl"),
+        "TabPage/SplitterPanel layout-owned, TabControl framed");
+
+    // Frame = four thin edges around the rect, center uncovered.
+    var rect = new PxRect(100, 50, 200, 120);
+    var edges = CanvasOverlay.FrameEdges(rect);
+    Assert(edges.Count == 4, "frame has four edges");
+    Assert(edges.All(e => e.Width <= 2 || e.Height <= 2),
+        "frame edges are thin (control stays visible/clickable)");
+    Assert(edges[0] == new PxRect(98, 48, 204, 2), "top edge");
+    Assert(edges[1] == new PxRect(98, 170, 204, 2), "bottom edge");
+    var grips = CanvasOverlay.GripPoints(rect);
+    Assert(grips.Count == 8 && grips[0] == ("nw", 100, 50) &&
+           grips[4] == ("se", 300, 170), "grip points at corners");
+    var (xs, ys) = CanvasOverlay.GuidePositions(rect,
+        new PxRect(100, 300, 200, 40));
+    Assert(xs.Contains(100) && xs.Contains(300) && ys.Count == 0,
+        "guides align on shared vertical edges only");
+});
+
+Check("TabControl: click-select, drag, TabPage selection (model)", () =>
+{
+    var session = DesignerSession.NewForm();
+    var tabs = session.AddControl(
+        ControlCatalog.FindPaletteItem("TabControl")!);
+    var pages = tabs.Children
+        .Where(c => c.ShortType == "TabPage").ToList();
+    Assert(pages.Count == 2, "TabControl placed with two TabPages");
+
+    // Click the TabControl: selection only, no movement, and the
+    // adornment policy puts its frame in the overlay (the crash
+    // was a Panel parented into the TabControl on click).
+    var before = session.GetBounds(tabs);
+    session.Select(tabs);
+    Assert(session.PrimarySelection == tabs, "TabControl selected");
+    Assert(session.GetBounds(tabs) == before,
+        "click-select does not move the TabControl");
+    Assert(CanvasOverlay.HostFor(tabs.ShortType) ==
+           OverlayHost.Surface, "TabControl frame lives in overlay");
+
+    // Drag it: bounds follow the delta, pages stay attached.
+    session.BeginTransaction();
+    session.MoveSelection(240, 120);
+    session.EndTransaction();
+    var after = session.GetBounds(tabs);
+    Assert(after.Left == before.Left + 240 &&
+           after.Top == before.Top + 120, "TabControl dragged");
+    Assert(tabs.Children.Count(c => c.ShortType == "TabPage") == 2,
+        "TabPages still children after drag");
+
+    // TabPage selection still works (inspector shows it; no frame).
+    session.Select(pages[1]);
+    Assert(session.PrimarySelection == pages[1],
+        "second TabPage selectable");
+    Assert(CanvasOverlay.IsLayoutOwned(pages[1].ShortType),
+        "TabPage gets no frame (layout-owned)");
+
+    // Control inside the page: selectable, framed via overlay.
+    var button = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!);
+    Assert(button.Parent == pages[1],
+        "button added into selected TabPage");
+    session.Select(button);
+    Assert(session.PrimarySelection == button,
+        "in-page control selectable");
+    Assert(CanvasOverlay.HostFor(button.ShortType) ==
+           OverlayHost.Surface,
+        "in-page frame lives in overlay, not in the TabPage");
+    AssertCompilesWinForms(session.SaveToString(), "Form1",
+        "TabControl form compiles after select/drag");
+});
+
+Check("foreign child in TabControl block: routed, round-trips", () =>
+{
+    // Hand-edited/legacy file: a Label nested directly in the
+    // TabControl block. The canvas must not parent its visual
+    // into the TabControl (ArgumentException); policy routes it
+    // into a TabPage, and the file itself round-trips as-is.
+    var source = """
+        VERSION 5.00
+        Begin VB.Form Form1
+           Caption         =   "Form1"
+           ClientHeight    =   3600
+           ClientLeft      =   0
+           ClientTop       =   0
+           ClientWidth     =   4800
+           Begin VB7.TabControl TabControl1
+              Height          =   1815
+              Left            =   240
+              Top             =   240
+              Width           =   3615
+              Begin VB7.TabPage TabPage1
+                 Caption         =   "TabPage1"
+              End
+              Begin VB.Label Label1
+                 Caption         =   "stray"
+                 Height          =   255
+                 Left            =   120
+                 Top             =   120
+                 Width           =   1215
+              End
+           End
+        End
+        Attribute VB_Name = "Form1"
+        Option Explicit
+        """ + "\n";
+    var session = DesignerSession.FromSource(source);
+    var tabs = session.Document.AllControls()
+        .First(c => c.ShortType == "TabControl");
+    var stray = tabs.Children.First(c => c.ShortType == "Label");
+    Assert(!CanvasOverlay.CanParentVisual(
+               tabs.ShortType, stray.ShortType),
+        "stray Label visual must be routed, not parented in");
+    session.Select(stray);
+    Assert(session.PrimarySelection == stray,
+        "stray control still selectable");
+    Assert(session.SaveToString() == source,
+        "file with stray child round-trips byte-for-byte");
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");
