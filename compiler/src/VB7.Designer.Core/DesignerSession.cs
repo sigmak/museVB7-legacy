@@ -170,6 +170,22 @@ public sealed class DesignerSession
         RaiseChanged();
     }
 
+    /// <summary>Abandon the current transaction (Esc during a
+    /// drag/resize): the caller has already restored the original
+    /// bounds inside the transaction, so this just drops the undo
+    /// snapshot BeginTransaction pushed — cancelling must not
+    /// leave a no-op undo step, and the selection (unlike a
+    /// Restore-based undo) is preserved. Note PushUndo cleared the
+    /// redo stack at drag start; that is not restored.</summary>
+    public void CancelTransaction()
+    {
+        if (_transactionDepth == 0) return;
+        _transactionDepth--;
+        if (_transactionDepth == 0 && _undoStack.Count > 0)
+            _undoStack.RemoveAt(_undoStack.Count - 1);
+        RaiseChanged();
+    }
+
     private void PushUndo()
     {
         _undoStack.Add(FrmSerializer.Serialize(Document));
