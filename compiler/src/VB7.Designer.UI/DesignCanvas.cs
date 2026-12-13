@@ -120,53 +120,91 @@ public sealed class DesignCanvas : Panel, IMessageFilter
     private void LogOcx(string line) =>
         _diagnosticLog?.Invoke(line);
 
+    /// <summary>Live-value getter for snapshot/sync: Font as
+    /// StdFont values, Picture as image bytes, everything else
+    /// via IDispatch get.</summary>
+    private static object? ReadLiveOcxValue(VbAxHost host,
+        AxProperty property)
+    {
+        if (property.Type.IsFont)
+            return host.GetOcxFont(property.Name,
+                    property.DispId) is { } font
+                ? new AxFontValue(font.Name, font.Size,
+                    font.Bold, font.Italic,
+                    font.Underline, font.Strikethrough,
+                    font.Weight, font.Charset)
+                : null;
+        if (property.Type.IsPicture)
+            return host.GetOcxPictureBytes(
+                property.Name, property.DispId);
+        return host.GetOcxProperty(property.Name,
+            property.DispId);
+    }
+
+    /// <summary>Persisted-state capture for snapshot/sync:
+    /// IPersistStream blob, else IPersistPropertyBag as a VB7
+    /// bag blob. May throw — callers isolate (non-fatal).</summary>
+    private byte[]? CaptureLiveOcxBlob(FrmControl control,
+        VbAxHost host)
+    {
+        if (host.SaveOcxBlob() is { Length: > 0 } blob)
+            return blob;
+        if (host.TrySaveOcxPropertyBag() is { } entries)
+        {
+            var diagnostics = new List<string>();
+            var bag = OcxPropertySync
+                .BagBytesFromEntries(entries, diagnostics);
+            foreach (var line in diagnostics)
+                LogOcx($"ActiveX: {control.Name}." + line);
+            return bag;
+        }
+        return null;
+    }
+
+    /// <summary>Snapshot the live OCX BEFORE its property pages /
+    /// a verb opens, so the post-dialog sync persists only what
+    /// the dialog actually changed. Isolated: a snapshot
+    /// failure logs and returns null (sync then falls back to
+    /// model comparison) — it never blocks the dialog.</summary>
+    private OcxPropertySnapshot? CaptureOcxSnapshot(
+        FrmControl control, VbAxHost host)
+    {
+        try
+        {
+            return _session.CaptureOcxSnapshot(control,
+                property => ReadLiveOcxValue(host, property),
+                () => CaptureLiveOcxBlob(control, host));
+        }
+        catch (Exception ex)
+            when (ex is not OutOfMemoryException)
+        {
+            LogOcx(
+                $"ActiveX: {control.Name} pre-dialog snapshot " +
+                $"failed: {ex.Message.Split('\n')[0]}");
+            return null;
+        }
+    }
+
     /// <summary>Read the live OCX back into the designer model
-    /// after its property pages / a verb closed: every
-    /// type-library property via IDispatch (Font as StdFont
-    /// values, Picture as image bytes) plus the persisted state
-    /// (IPersistStream, else IPersistPropertyBag as a VB7 bag
-    /// blob). DesignerSession.SyncOcxProperties applies the
-    /// changed values to .frm/.frx as one undo step and marks
-    /// the document dirty; the Changed notification rebuilds
-    /// canvas + inspector from the synced model.</summary>
-    private void SyncOcxFromLive(FrmControl control, VbAxHost host)
+    /// after its property pages / a verb closed: sync-eligible
+    /// type-library properties via IDispatch plus the persisted
+    /// state, diffed against the pre-dialog
+    /// <paramref name="snapshot"/> so only dialog edits reach
+    /// .frm/.frx (one undo step, document dirty; the Changed
+    /// notification rebuilds canvas + inspector). ANY sync
+    /// failure is isolated here: the control stays hosted, the
+    /// designer continues, the error goes to Output only —
+    /// never a placeholder swap (fpSpread font-dialog
+    /// regression, 2026-12-14).</summary>
+    private void SyncOcxFromLive(FrmControl control, VbAxHost host,
+        OcxPropertySnapshot? snapshot)
     {
         try
         {
             var result = _session.SyncOcxProperties(control,
-                property =>
-                {
-                    if (property.Type.IsFont)
-                        return host.GetOcxFont(property.Name,
-                                property.DispId) is { } font
-                            ? new AxFontValue(font.Name, font.Size,
-                                font.Bold, font.Italic,
-                                font.Underline, font.Strikethrough,
-                                font.Weight, font.Charset)
-                            : null;
-                    if (property.Type.IsPicture)
-                        return host.GetOcxPictureBytes(
-                            property.Name, property.DispId);
-                    return host.GetOcxProperty(property.Name,
-                        property.DispId);
-                },
-                () =>
-                {
-                    if (host.SaveOcxBlob() is { Length: > 0 } blob)
-                        return blob;
-                    if (host.TrySaveOcxPropertyBag() is { } entries)
-                    {
-                        var diagnostics = new List<string>();
-                        var bag = OcxPropertySync
-                            .BagBytesFromEntries(entries,
-                                diagnostics);
-                        foreach (var line in diagnostics)
-                            LogOcx($"ActiveX: {control.Name}." +
-                                   line);
-                        return bag;
-                    }
-                    return null;
-                });
+                property => ReadLiveOcxValue(host, property),
+                () => CaptureLiveOcxBlob(control, host),
+                snapshot);
             foreach (var line in result.Diagnostics)
                 LogOcx("ActiveX: " + line);
             if (result.AnyChange)
@@ -176,13 +214,12 @@ public sealed class DesignCanvas : Panel, IMessageFilter
                     string.Join(", ", result.Changed) +
                     " (document dirty; undo available)");
         }
-        catch (Exception ex) when (
-            ex is InvalidOperationException or
-            System.Runtime.InteropServices.COMException)
+        catch (Exception ex)
+            when (ex is not OutOfMemoryException)
         {
             LogOcx(
                 $"ActiveX: {control.Name} read-back sync " +
-                $"failed: {ex.Message}");
+                $"failed: {ex.Message.Split('\n')[0]}");
         }
     }
 
@@ -534,22 +571,34 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             case DesignerMenuCommand.OcxPropertyPages:
                 try
                 {
-                    if (host is not null &&
-                        host.ShowPropertyPages(this,
-                            control.Name + " Properties"))
-                        // Read the edits back into the model
-                        // (.frm/.frx) — without this they lived
-                        // only on the live control and vanished
-                        // on reopen (2026-12-14 half-feature).
-                        SyncOcxFromLive(control, host);
+                    if (host is not null)
+                    {
+                        // Snapshot BEFORE the dialog: only values
+                        // the dialog changes may reach .frm/.frx
+                        // (defaults/volatile state written by the
+                        // pre-snapshot sync broke fpSpread
+                        // activation, 2026-12-14).
+                        var snapshot =
+                            CaptureOcxSnapshot(control, host);
+                        if (host.ShowPropertyPages(this,
+                                control.Name + " Properties"))
+                            // Read the edits back into the model
+                            // (.frm/.frx) — without this they
+                            // lived only on the live control and
+                            // vanished on reopen (2026-12-14
+                            // half-feature).
+                            SyncOcxFromLive(control, host,
+                                snapshot);
+                    }
                 }
-                catch (Exception ex) when (
-                    ex is InvalidOperationException or
-                    System.Runtime.InteropServices.COMException)
+                catch (Exception ex)
+                    when (ex is not OutOfMemoryException)
                 {
+                    // Isolated: control stays hosted, designer
+                    // continues, error in Output only.
                     LogOcxOnce(control.Name + "\npages",
                         $"ActiveX: {control.Name} property pages " +
-                        $"failed: {ex.Message}");
+                        $"failed: {ex.Message.Split('\n')[0]}");
                 }
                 break;
             case DesignerMenuCommand.OcxVerb:
@@ -557,19 +606,21 @@ public sealed class DesignCanvas : Panel, IMessageFilter
                 {
                     if (host is not null)
                     {
+                        var snapshot =
+                            CaptureOcxSnapshot(control, host);
                         host.ExecuteOcxVerb(entry.VerbId, this);
                         // A verb (custom designer, About with
                         // settings) may change properties too.
-                        SyncOcxFromLive(control, host);
+                        SyncOcxFromLive(control, host, snapshot);
                     }
                 }
-                catch (Exception ex) when (
-                    ex is InvalidOperationException or
-                    System.Runtime.InteropServices.COMException)
+                catch (Exception ex)
+                    when (ex is not OutOfMemoryException)
                 {
                     LogOcxOnce(control.Name + "\nverb" + entry.VerbId,
                         $"ActiveX: {control.Name} verb " +
-                        $"{entry.VerbId} failed: {ex.Message}");
+                        $"{entry.VerbId} failed: " +
+                        ex.Message.Split('\n')[0]);
                 }
                 break;
         }
@@ -1302,9 +1353,13 @@ public sealed class DesignCanvas : Panel, IMessageFilter
                 {
                     // VB7 bag (array property / property-bag
                     // persistence): apply entries late-bound.
+                    // Volatile runtime entries (a .frm polluted
+                    // by the pre-snapshot sync) are never
+                    // re-applied.
                     foreach (var (entryName, entryValue) in
                              bag.Entries)
-                        if (entryValue.Value is string or bool or
+                        if (!OcxPropertySync.IsVolatile(entryName) &&
+                            entryValue.Value is string or bool or
                             IConvertible)
                             host.TrySetMember(entryName,
                                 entryValue.Value);
@@ -1342,6 +1397,22 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             if (property.IsBlock ||
                 property.Value is FrmValue.FrxReference)
                 continue;
+            // Volatile runtime state stored in the .frm (the
+            // pre-snapshot sync wrote fpSpread's ActiveCol/hWnd/
+            // Action/...): never re-apply at design time —
+            // setting ActiveCol failed activation with
+            // 0x8000FFFF and dropped the control to a
+            // placeholder. Skipping keeps an already-polluted
+            // .frm opening hosted.
+            if (OcxPropertySync.IsVolatile(property.Name))
+            {
+                LogOcxOnce(
+                    control.Name + "\nvolatile" + property.Name,
+                    $"ActiveX: {control.Name}.{property.Name} " +
+                    "is volatile runtime state; stored value " +
+                    "not applied (not an activation failure).");
+                continue;
+            }
             var descriptor = model.CoClass.FindProperty(property.Name);
             var writable = descriptor is { IsIndexed: false } &&
                 (descriptor.CanPut || descriptor.CanPutRef);

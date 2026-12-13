@@ -668,16 +668,24 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   UserMode=False, 전 속성 인스펙터 행(열거형 콤보, hidden/
   인덱스/읽기 전용은 이유와 함께 표시)을 지원하고, 디자인
   타임 값은 .frx 가방에 전 Variant 타입으로 저장된다.
-  속성 페이지/동사(DoVerb)를 닫으면 라이브 컨트롤의 전
-  타입 라이브러리 속성을 IDispatch로 되읽어 모델과 동기화한다
-  (2026-12-14): 스칼라/열거형/OLE 색상은 .frm 텍스트 줄,
-  Font는 BeginProperty 블록, Picture/배열은 .frx 블롭,
-  복잡한 상태는 OleObjectBlob(IPersistStream, 없으면
-  IPersistPropertyBag를 VB7 가방 블롭으로)으로 저장되어
-  저장·재열기·Make를 거쳐 유지된다. 동기화는 하나의 실행
-  취소 단계이고 문서를 dirty로 만들며 인스펙터가 새 값을
-  보여준다. 인덱스/읽기 전용/extender 속성은 건너뛰고,
-  속성별 읽기 실패는 진단으로 격리된다(나머지는 동기화).
+  속성 페이지/동사(DoVerb)를 열기 전에 라이브 값을
+  스냅샷으로 뜨고, 닫으면 IDispatch로 되읽어 **다이얼로그에서
+  실제로 바뀐 값만** 모델과 동기화한다(2026-12-14; 모델과
+  비교하던 첫 구현은 fpSpread 기본값·휘발성 런타임 상태
+  약 300개를 .frm에 쓰고 재적용 때 ActiveCol에서 활성화가
+  실패해 플레이스홀더로 떨어졌다): 스칼라/열거형/OLE 색상은
+  .frm 텍스트 줄, Font는 BeginProperty 블록, Picture/배열은
+  .frx 블롭, 복잡한 상태는 OleObjectBlob(IPersistStream,
+  없으면 IPersistPropertyBag를 VB7 가방 블롭으로)으로
+  저장되어 저장·재열기·Make를 거쳐 유지된다. 동기화는
+  하나의 실행 취소 단계이고 문서를 dirty로 만들며
+  인스펙터가 새 값을 보여준다. 인덱스/읽기 전용/쓰기 전용/
+  hidden/restricted/non-browsable/extender/휘발성(ActiveCol,
+  hWnd, Action 등) 속성은 읽지도 저장하지도 않고, 저장된
+  휘발성 값은 재적용도 하지 않는다(이미 오염된 .frm도 실제
+  컨트롤로 열린다). 속성별 읽기 실패와 OleObjectBlob 캡처
+  실패는 진단으로만 격리된다(나머지는 동기화, 컨트롤은
+  호스팅 유지, 플레이스홀더 교체 없음).
   .NET 커스텀 컨트롤은 상속 포함 전체 표면(속성/이벤트 전체
   시그니처/메서드/필드, 실제 열거형 값, Browsable/Category/
   DefaultValue/TypeConverter/UITypeEditor 메타데이터)이

@@ -1712,24 +1712,47 @@ public sealed class DesignerSession
             control.Properties.Add(font);
     }
 
-    /// <summary>Read-back sync after the OCX's own property pages
-    /// or a verb closes (2026-12-14: without this the edit lived
-    /// only on the live control and vanished on reopen — a half
-    /// feature). Reads every type-library property through
-    /// <paramref name="getter"/> plus the persisted state through
-    /// <paramref name="blobGetter"/> (IPersistStream/
-    /// IPersistPropertyBag), and applies the changed values to
-    /// the model as ONE undo step: scalars to .frm lines, Font
-    /// to a BeginProperty block, Picture/array/OleObjectBlob to
-    /// .frx blobs referenced from the .frm. Marks the document
-    /// dirty (serialization/.frx comparison) and raises Changed
-    /// once so canvas + inspector refresh. No changes = no undo
-    /// step, no notification. Per-property failures are isolated
-    /// into the result's diagnostics.</summary>
-    public OcxSyncResult SyncOcxProperties(
+    /// <summary>Capture the pre-dialog snapshot for an OCX
+    /// control (call BEFORE opening its property pages / running
+    /// a verb). The post-dialog sync persists only values that
+    /// changed versus this snapshot. Null when there is no
+    /// type-library model. Per-property read failures are
+    /// recorded in the snapshot, never thrown.</summary>
+    public OcxPropertySnapshot? CaptureOcxSnapshot(
         FrmControl control,
         Func<AxProperty, object?> getter,
         Func<byte[]?>? blobGetter = null)
+    {
+        if (ActiveXInfoFor(control) is not { } model)
+            return null;
+        return OcxPropertySync.CaptureSnapshot(
+            model.CoClass, getter, blobGetter);
+    }
+
+    /// <summary>Read-back sync after the OCX's own property pages
+    /// or a verb closes (2026-12-14: without this the edit lived
+    /// only on the live control and vanished on reopen — a half
+    /// feature). Reads the sync-eligible type-library properties
+    /// through <paramref name="getter"/> plus the persisted
+    /// state through <paramref name="blobGetter"/>
+    /// (IPersistStream/IPersistPropertyBag), and applies ONLY
+    /// the values that changed versus the pre-dialog
+    /// <paramref name="snapshot"/> (defaults/unchanged/volatile
+    /// state never reach the .frm — the fpSpread ~300-line
+    /// regression) to the model as ONE undo step: scalars to
+    /// .frm lines, Font to a BeginProperty block,
+    /// Picture/array/OleObjectBlob to .frx blobs referenced
+    /// from the .frm. Marks the document dirty
+    /// (serialization/.frx comparison) and raises Changed once
+    /// so canvas + inspector refresh. No changes = no undo step,
+    /// no notification. Per-property and blob-capture failures
+    /// are isolated into the result's diagnostics — they never
+    /// fail activation or placeholder the control.</summary>
+    public OcxSyncResult SyncOcxProperties(
+        FrmControl control,
+        Func<AxProperty, object?> getter,
+        Func<byte[]?>? blobGetter = null,
+        OcxPropertySnapshot? snapshot = null)
     {
         if (ActiveXInfoFor(control) is not { } model)
             return new OcxSyncResult(
@@ -1743,7 +1766,7 @@ public sealed class DesignerSession
                 BlobChanged: false);
         var (edits, result) = OcxPropertySync.Plan(
             control, model.Library, model.CoClass, getter,
-            blobGetter, ReadFrxBlob);
+            blobGetter, ReadFrxBlob, snapshot);
         if (edits.Count == 0) return result;
         BeforeEdit();
         foreach (var edit in edits)
