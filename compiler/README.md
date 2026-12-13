@@ -630,6 +630,32 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   호스팅(AxHost 활성화, 이벤트 싱크, OleObjectBlob 로드)은
   Windows + 실제 등록 OCX에서만 확인할 수 있다
   (`WINDOWS-CHECKLIST.md`의 ActiveX 항목).
+- **참조 컨트롤 전체 기능 (기능 제한 없음, 2026-12-13)**:
+  레퍼런스로 불러온 컨트롤은 원래 기능을 전부 쓸 수 있다.
+  OCX는 타입 라이브러리의 **모든** 속성(인덱스, 열거형 이름
+  값, hidden 포함)/메서드(선택 파라미터의 IsMissing 의미,
+  ByRef, 배열, Variant, 객체 반환)/이벤트(전 파라미터 타입,
+  ByRef Cancel, 상속·복수 source 인터페이스)가 래퍼로
+  생성되고, 열거형/상수는 코드에서 이름으로 쓴다
+  (`ScrollBarsBoth`, `SpreadLib.ScrollBarsVertical`).
+  비컨트롤 coclass도 `Dim x As New Lib.Class`로 만든다.
+  모델에 없는 멤버는 늦은 바인딩(`SetMember`/`CallMember`)으로
+  동작하고, .frm의 미지 속성도 주석이 아니라 늦은 바인딩
+  대입으로 적용된다. 디자이너에서는 OCX 자체 속성 페이지
+  (우클릭 Properties..., ISpecifyPropertyPages), ambient
+  UserMode=False, 전 속성 인스펙터 행(열거형 콤보, hidden/
+  인덱스/읽기 전용은 이유와 함께 표시)을 지원하고, 디자인
+  타임 값은 .frx 가방에 전 Variant 타입으로 저장된다.
+  .NET 커스텀 컨트롤은 상속 포함 전체 표면(속성/이벤트 전체
+  시그니처/메서드/필드, 실제 열거형 값, Browsable/Category/
+  DefaultValue/TypeConverter/UITypeEditor 메타데이터)이
+  카탈로그·인스펙터·직렬화에 반영되고, 복합 타입 값은
+  TypeConverter 문자열로 무손실 저장·복원되며, 선언된
+  UITypeEditor는 디자이너에서 실제로 실행된다. 남은 진짜
+  제한은 플랫폼 제한뿐이다: 비트수(위), open generic
+  컨트롤은 타입 인자 없이 배치 불가, OCX 레코드(UDT)
+  VT_RECORD 마샬링 미지원, 라이선스 키 훅 없음(AxHost 제한),
+  명시적 인터페이스 구현 멤버는 인터페이스 캐스트로만 호출.
 - 어셈블리 탐색은 메타데이터만 읽는다 (로드/실행 없음). 그래서
   네이티브 dll/ocx를 .NET 탭에서 고르면 명확한 오류가 나고,
   깨진 dll을 둘러보는 것만으로 코드가 실행되지 않는다.

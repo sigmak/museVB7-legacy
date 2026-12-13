@@ -648,7 +648,11 @@ public sealed class ProjectSession
     }
 
     /// <summary>Custom-control descriptors from all referenced .NET
-    /// assemblies (metadata only).</summary>
+    /// assemblies (metadata only). Every control/component type is
+    /// included — not only toolbox-placeable ones — so a form that
+    /// already contains an abstract/generic/no-parameterless-ctor
+    /// custom control still gets its full inspector/event surface
+    /// instead of placeholder rows.</summary>
     public IReadOnlyList<CustomControlInfo> CustomControlInfos()
     {
         var result = new List<CustomControlInfo>();
@@ -656,7 +660,8 @@ public sealed class ProjectSession
                      r.Kind == ReferenceKind.DotNetAssembly))
         {
             if (CatalogFor(reference) is not { } catalog) continue;
-            foreach (var type in catalog.ControlTypes)
+            foreach (var type in catalog.Types.Where(t =>
+                         t.IsControl || t.IsComponent))
                 result.Add(catalog.ToCustomControlInfo(type.FullName)!);
         }
         return result;

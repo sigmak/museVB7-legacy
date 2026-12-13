@@ -1746,8 +1746,9 @@ Check("activex: inspector rows + event stubs from type library", () =>
     Assert(rows.Any(r => r.Descriptor.Name == "Font" &&
            r.Descriptor.Kind == PropertyKind.Font),
         "IFontDisp property is a font row");
-    Assert(!rows.Any(r => r.Descriptor.Name == "TextMatrix"),
-        "indexed property is code-only, not an inspector row");
+    Assert(rows.Any(r => r.Descriptor.Name == "TextMatrix" &&
+           r.Descriptor.ReadOnly),
+        "indexed property shown read-only (no feature hiding)");
     Assert(rows.Any(r => r.Descriptor.Name == "Dock") &&
            rows.Any(r => r.Descriptor.Name == "Anchors"),
         "Dock/Anchors rows still present");
@@ -1802,6 +1803,494 @@ Check("stackoverflow: re-entrant Changed handler terminates", () =>
         $"re-entrant select bounded (calls={calls})");
     Assert(session.PrimarySelection == session.Document.Root,
         "selection intact after coalesced notifications");
+});
+
+
+// ---- custom .NET controls: full-feature audit (2026-12-13) -----------
+//
+// User directive: reference controls must expose ALL original
+// features, no limiting. A rich fixture control assembly is compiled
+// in-test (Roslyn, WindowsDesktop targeting pack) and cataloged from
+// metadata: inherited TextBox/Control/Component surface, attributes,
+// enum actual values, flags, custom delegate signatures, methods
+// (ByRef/out/params/static/generic), fields, indexer, read-only,
+// static, Browsable(false), nested + generic types. Then inspector
+// rows, serialization round-trip for every feasible type, event
+// stubs, and the codec's C# literals.
+
+static string BuildRichControlAssembly(string directory)
+{
+    var source = """
+        using System;
+        using System.Collections.Generic;
+        using System.Collections.Specialized;
+        using System.ComponentModel;
+        using System.Drawing;
+        using System.Drawing.Design;
+        using System.Globalization;
+        using System.Windows.Forms;
+
+        namespace Acme.Rich
+        {
+            [Flags]
+            public enum GaugeFlags { None = 0, Border = 1, Ticks = 4, Labels = 8 }
+            public enum GaugeStyle { Flat = 0, Round = 5, Square = -2 }
+
+            public class GaugeEventArgs : EventArgs
+            {
+                public int Level { get; set; }
+                public bool Cancel { get; set; }
+            }
+            public delegate void GaugeChangedHandler(object sender, GaugeEventArgs e);
+
+            public struct Threshold
+            {
+                public int Low;
+                public int High;
+            }
+            public class ThresholdConverter : TypeConverter
+            {
+                public override bool CanConvertFrom(
+                    ITypeDescriptorContext? context, Type sourceType) =>
+                    sourceType == typeof(string);
+                public override object? ConvertFrom(
+                    ITypeDescriptorContext? context, CultureInfo? culture,
+                    object value)
+                {
+                    var parts = ((string)value).Split(',');
+                    return new Threshold
+                    {
+                        Low = int.Parse(parts[0].Trim()),
+                        High = int.Parse(parts[1].Trim()),
+                    };
+                }
+                public override object? ConvertTo(
+                    ITypeDescriptorContext? context, CultureInfo? culture,
+                    object? value, Type destinationType) =>
+                    value is Threshold t ? t.Low + ", " + t.High : null;
+            }
+            public class DummyEditor : UITypeEditor { }
+
+            [DefaultEvent("GaugeChanged")]
+            [DefaultProperty("Value")]
+            [Description("Rich gauge")]
+            [Category("Acme")]
+            public class RichGauge : TextBox
+            {
+                [Category("Gauge")]
+                [Description("The value")]
+                [DefaultValue(42)]
+                public int Value { get; set; }
+                public GaugeStyle Style { get; set; }
+                public GaugeFlags Flags { get; set; }
+                public Color Accent { get; set; }
+                public Font HeaderFont { get; set; } = new Font("Segoe UI", 9);
+                public DateTime When { get; set; }
+                public int? Maybe { get; set; }
+                public string[] Names { get; set; } = Array.Empty<string>();
+                public List<int> Scores { get; set; } = new();
+                public StringCollection Tags { get; set; } = new();
+                public Point Offset { get; set; }
+                public Padding InnerPadding { get; set; }
+                public Guid Id { get; set; }
+                public TimeSpan Span { get; set; }
+                public long Big { get; set; }
+                public decimal Money { get; set; }
+                public double Ratio { get; set; }
+                public char Mark { get; set; }
+                public int Index { get; set; }
+                [Browsable(false)]
+                public string Secret { get; set; } = "";
+                public string ReadOnlyProp { get; } = "ro";
+                public static int SharedCount { get; set; }
+                public string this[int i]
+                {
+                    get => "";
+                    set { }
+                }
+                [DesignerSerializationVisibility(
+                    DesignerSerializationVisibility.Content)]
+                public List<string> ContentItems { get; } = new();
+                [Editor(typeof(DummyEditor), typeof(UITypeEditor))]
+                [TypeConverter(typeof(ThresholdConverter))]
+                public Threshold Limit { get; set; }
+
+                public event GaugeChangedHandler? GaugeChanged;
+                public event EventHandler<GaugeEventArgs>? GenericChanged;
+
+                public int Compute(int x, ref int y, out string label,
+                    params string[] rest)
+                {
+                    label = "";
+                    return x + y;
+                }
+                public void Reset() { }
+                public T Echo<T>(T value) => value;
+                public static RichGauge Create() => new();
+                public const int MaxValue = 100;
+                public readonly string Kind = "gauge";
+                public void Raise() =>
+                    GaugeChanged?.Invoke(this, new GaugeEventArgs());
+
+                public class NestedGauge : Control
+                {
+                    public int NestedValue { get; set; }
+                }
+            }
+
+            public class RichComponent : Component
+            {
+                public string Title { get; set; } = "";
+                public event EventHandler? Ping;
+                public void RaisePing() => Ping?.Invoke(this, EventArgs.Empty);
+            }
+
+            public class GenericGauge<T> : Control
+            {
+                public T? Data { get; set; }
+            }
+        }
+        """;
+    var references = ((string)AppContext.GetData(
+            "TRUSTED_PLATFORM_ASSEMBLIES")!)
+        .Split(Path.PathSeparator)
+        .Select(p => (Microsoft.CodeAnalysis.MetadataReference)
+            Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(p))
+        .ToList();
+    var refDir = VbCompiler.FindWindowsDesktopRefDir()
+        ?? throw new InvalidOperationException(
+            "WindowsDesktop ref pack not found for fixture assembly");
+    foreach (var dll in Directory.GetFiles(refDir, "*.dll"))
+        references.Add(Microsoft.CodeAnalysis.MetadataReference
+            .CreateFromFile(dll));
+    var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+        "AcmeRich",
+        new[] { Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree
+            .ParseText(source) },
+        references,
+        new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(
+            Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+    var path = Path.Combine(directory, "AcmeRich.dll");
+    using (var stream = File.Create(path))
+    {
+        var emit = compilation.Emit(stream);
+        if (!emit.Success)
+            throw new InvalidOperationException(
+                "fixture assembly failed: " + string.Join("; ",
+                    emit.Diagnostics
+                        .Where(d => d.Severity ==
+                            Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
+                        .Select(d => d.ToString())));
+    }
+    return path;
+}
+
+var richDir = Directory.CreateDirectory(Path.Combine(
+    Path.GetTempPath(), "vb7-rich-" + Guid.NewGuid().ToString("N"))).FullName;
+var richDll = BuildRichControlAssembly(richDir);
+var richCatalog = AssemblyCatalog.Read(richDll);
+var richType = richCatalog.FindType("Acme.Rich.RichGauge")!;
+var richInfo = richCatalog.ToCustomControlInfo("Acme.Rich.RichGauge")!;
+
+Check("custom full: catalog completeness (inherited, attributes, signatures)", () =>
+{
+    Assert(richType.IsControl && richType.IsDesignable,
+        "RichGauge is a designable control");
+    Assert(richType.DefaultEvent == "GaugeChanged" &&
+           richType.DefaultProperty == "Value" &&
+           richType.Description == "Rich gauge",
+        "type design metadata (DefaultEvent/Property/Description)");
+    // Inherited surface from the real framework metadata, not a
+    // hand-written subset: TextBox + TextBoxBase + Control +
+    // Component + Object.
+    foreach (var name in new[]
+             {
+                 "Value", "Lines", "Multiline", "PasswordChar",
+                 "MaxLength", "SelectionStart", "Anchor", "Location",
+                 "Size", "Margin", "Padding", "Cursor",
+                 "ContextMenuStrip", "DataBindings", "AccessibleName",
+                 "RightToLeft", "ImeMode", "Site", "Container",
+                 "Secret", "ReadOnlyProp", "SharedCount", "Item",
+                 "ContentItems", "Limit", "HeaderFont",
+             })
+        Assert(richType.Properties.Any(p => p.Name == name),
+            $"property catalogued: {name}");
+    Assert(richType.Properties.Count > 100,
+        $"full inherited property surface ({richType.Properties.Count})");
+    var value = richType.Properties.First(p => p.Name == "Value");
+    Assert(value.Category == "Gauge" &&
+           value.Description == "The value" &&
+           value.DefaultValueText == "42",
+        "Category/Description/DefaultValue attributes");
+    var secret = richType.Properties.First(p => p.Name == "Secret");
+    Assert(!secret.Browsable, "Browsable(false) recorded, not filtered");
+    var readOnly = richType.Properties.First(p => p.Name == "ReadOnlyProp");
+    Assert(readOnly.CanRead && !readOnly.CanWrite,
+        "read-only property catalogued");
+    var shared = richType.Properties.First(p => p.Name == "SharedCount");
+    Assert(shared.IsStatic, "static property catalogued");
+    var indexer = richType.Properties.First(p => p.Name == "Item");
+    Assert(indexer.IsIndexer &&
+           indexer.IndexParameters is [{ TypeName: "System.Int32" }],
+        "indexer catalogued with index parameters");
+    var content = richType.Properties.First(p => p.Name == "ContentItems");
+    Assert(content.SerializationVisibility == "Content",
+        "DesignerSerializationVisibility.Content recorded");
+    var limit = richType.Properties.First(p => p.Name == "Limit");
+    Assert(limit.TypeConverterTypeName == "Acme.Rich.ThresholdConverter" &&
+           limit.EditorTypeName == "Acme.Rich.DummyEditor",
+        "TypeConverter/UITypeEditor metadata");
+    var style = richType.Properties.First(p => p.Name == "Style");
+    Assert(style.EffectiveEnumValues.Any(v =>
+               v.Name == "Round" && v.Value == 5) &&
+           style.EffectiveEnumValues.Any(v =>
+               v.Name == "Square" && v.Value == -2),
+        "enum actual values (not ordinals)");
+    var flags = richType.Properties.First(p => p.Name == "Flags");
+    Assert(flags.IsFlagsEnum, "flags enum detected");
+    var dock = richType.Properties.First(p => p.Name == "Dock");
+    Assert(dock.IsEnum && dock.EnumChoices!.Contains("Fill"),
+        "framework enum choices resolved (DockStyle)");
+
+    // Events with full delegate signatures.
+    var gaugeChanged = richType.EventInfos!
+        .First(e => e.Name == "GaugeChanged");
+    Assert(gaugeChanged.Parameters.Count == 2 &&
+           gaugeChanged.Parameters[1].TypeName ==
+               "Acme.Rich.GaugeEventArgs",
+        "custom delegate signature with custom EventArgs");
+    var generic = richType.EventInfos!
+        .First(e => e.Name == "GenericChanged");
+    Assert(generic.Parameters[1].TypeName == "Acme.Rich.GaugeEventArgs",
+        "EventHandler<T> signature");
+    foreach (var name in new[]
+             { "TextChanged", "MouseClick", "KeyDown", "Disposed",
+               "BindingContextChanged" })
+        Assert(richType.Events.Contains(name),
+            $"inherited event catalogued: {name}");
+
+    // Methods / fields / constructors.
+    var compute = richType.Methods!.First(m => m.Name == "Compute");
+    Assert(compute.Parameters[1].IsByRef &&
+           compute.Parameters[2].IsOut &&
+           compute.Parameters[3].IsParams,
+        "method ByRef/out/params parameters");
+    Assert(richType.Methods!.Any(m => m.Name == "Create" && m.IsStatic),
+        "static method catalogued");
+    Assert(richType.Methods!.Any(m => m.Name == "Echo" && m.IsGeneric),
+        "generic method catalogued");
+    Assert(richType.Methods!.Any(m => m.Name == "Focus") &&
+           richType.Methods!.Any(m => m.Name == "ToString"),
+        "inherited methods catalogued");
+    Assert(richType.Fields!.Any(f => f.Name == "MaxValue" &&
+               f.IsConstant && f.ConstantValueText == "100"),
+        "const field with value");
+    Assert(richType.Fields!.Any(f => f.Name == "Kind" && f.IsReadOnly),
+        "readonly field catalogued");
+    Assert(richType.Constructors!.Count >= 1,
+        "constructors catalogued");
+
+    // Nested + generic + component types.
+    var nested = richCatalog.FindType("Acme.Rich.RichGauge+NestedGauge");
+    Assert(nested is not null && nested.IsDesignable,
+        "nested public control catalogued and designable");
+    var genericType = richCatalog.Types.First(t =>
+        t.Name.StartsWith("GenericGauge"));
+    Assert(genericType.IsGeneric && !genericType.IsDesignable &&
+           genericType.IsControl,
+        "open generic catalogued, not placeable");
+    var component = richCatalog.FindType("Acme.Rich.RichComponent")!;
+    Assert(component.IsComponent && !component.IsControl &&
+           component.Properties.Any(p => p.Name == "Site") &&
+           component.Events.Contains("Disposed"),
+        "component with inherited Component surface");
+});
+
+Check("custom full: inspector rows for every property", () =>
+{
+    var session = DesignerSession.NewForm();
+    session.CustomControls = new[] { richInfo };
+    var gauge = session.AddControl(PaletteItem.ForCustom(richInfo),
+        left: 240, top: 240);
+    var rows = session.GetPropertyRows(gauge);
+    // Every catalog property except the represented geometry/Name/
+    // Dock/Anchor has a row.
+    foreach (var property in richInfo.Properties)
+    {
+        if (property.Name is "Left" or "Top" or "Width" or "Height" or
+            "Name" or "Dock" or "Anchor")
+            continue;
+        Assert(rows.Any(r => r.Descriptor.Name == property.Name),
+            $"inspector row present: {property.Name}");
+    }
+    Assert(rows.Count > 100, $"inspector row count ({rows.Count})");
+    var secret = rows.First(r => r.Descriptor.Name == "Secret");
+    Assert(secret.Enabled && !secret.Descriptor.Browsable,
+        "Browsable(false) row shown and editable");
+    foreach (var name in new[] { "ReadOnlyProp", "SharedCount", "Item" })
+    {
+        var row = rows.First(r => r.Descriptor.Name == name);
+        Assert(!row.Enabled && row.Descriptor.ReadOnly,
+            $"{name} row shown disabled (set in code)");
+    }
+    AssertThrows<FormatException>(
+        () => session.SetPropertyFromText(gauge, "ReadOnlyProp", "x"),
+        "read-only edit rejected with reason");
+    var value = rows.First(r => r.Descriptor.Name == "Value");
+    Assert(value.Descriptor.EffectiveCategory == "Gauge" &&
+           value.Text == "42" && !value.IsSet,
+        "category + DefaultValue shown unset");
+    var style = rows.First(r => r.Descriptor.Name == "Style");
+    Assert(style.Descriptor.ChoiceValues is [0, 5, -2],
+        "enum row carries actual values");
+    var events = session.GetEventRows(gauge);
+    var gaugeChanged = events.First(e =>
+        e.Descriptor.Name == "GaugeChanged");
+    Assert(gaugeChanged.Descriptor.IsDefault,
+        "DefaultEvent marked as double-click default");
+    Assert(gaugeChanged.Descriptor.Parameters ==
+           "sender As Object, e As Object",
+        "event stub signature: " + gaugeChanged.Descriptor.Parameters);
+    var handler = session.EnsureHandler(gauge, "GaugeChanged");
+    Assert(session.Document.Code.Contains(
+               "Private Sub " + handler +
+               "(sender As Object, e As Object)"),
+        "handler stub carries the delegate signature");
+});
+
+Check("custom full: serialization round-trip of all feasible types", () =>
+{
+    var session = DesignerSession.NewForm();
+    session.CustomControls = new[] { richInfo };
+    var gauge = session.AddControl(PaletteItem.ForCustom(richInfo),
+        left: 240, top: 240);
+    void Set(string name, string text) =>
+        session.SetPropertyFromText(gauge, name, text);
+
+    Set("Value", "7");
+    Set("Style", "Round");
+    Set("Flags", "Border, Labels");
+    Set("Accent", "#80FF0000");
+    Set("When", "2026-01-02 03:04:05");
+    Set("Maybe", "(none)");
+    Set("Names", "alpha\nbeta,gamma");
+    Set("Scores", "1\n2\n3");
+    Set("Tags", "one\ntwo");
+    Set("Offset", "10, 20");
+    Set("InnerPadding", "1, 2, 3, 4");
+    Set("Id", "{11111111-2222-3333-4444-555555555555}");
+    Set("Span", "01:30:00");
+    Set("Big", "9223372036854775807");
+    Set("Money", "1234.5678");
+    Set("Ratio", "0.125");
+    Set("Mark", "Q");
+    Set("Secret", "hidden-but-set");
+    Set("Index", "3");
+    Set("Limit", "1, 9");
+    Set("ContentItems", "x\ny");
+    Set("HeaderFont", "Consolas, 12, Bold");
+    Set("Text", "\"\""); // explicit empty string
+
+    var text = session.SaveToString();
+    Assert(text.Contains("Style") && gauge.GetInt("Style") == 5,
+        "enum stored as actual value 5");
+    Assert(gauge.GetInt("Flags") == 9, "flags stored combined (1|8)");
+    Assert(gauge.GetString("Accent") == "#80FF0000",
+        "alpha color stored as #AARRGGBB");
+    Assert(gauge.GetProperty("Maybe")!.Value is FrmValue.Raw,
+        "nullable Nothing stored as Nothing token");
+    Assert(text.Contains("BeginProperty HeaderFont"),
+        "font block under its own property name");
+    Assert(text.Contains("VB7Index"),
+        "custom Index stored as VB7Index (array Index untouched)");
+    Assert(gauge.GetProperty("Big")!.Value is FrmValue.Number big &&
+           big.SourceText == "9223372036854775807",
+        "Int64 exact digits preserved");
+    Assert(CustomValueCodec.DecodeCollectionItems(
+               gauge.GetProperty("Names")!.Value) is
+           ["alpha", "beta,gamma"],
+        "string collection items with commas survive");
+
+    // Round-trip: reparse, reattach catalog, rows show same values.
+    var reopened = DesignerSession.FromSource(text);
+    reopened.CustomControls = new[] { richInfo };
+    var gauge2 = reopened.Document.AllControls()
+        .First(c => c.Name == gauge.Name);
+    string RowText(string name) => reopened.GetPropertyRows(gauge2)
+        .First(r => r.Descriptor.Name == name).Text;
+    Assert(RowText("Style") == "5 - Round", "enum row round-trips");
+    Assert(RowText("Flags") == "9 - Border, Labels",
+        "flags row round-trips");
+    Assert(RowText("Accent") == "#80FF0000", "alpha color round-trips");
+    Assert(RowText("Maybe") == "(none)", "Nothing round-trips");
+    Assert(RowText("Names") == "alpha\nbeta,gamma",
+        "collection round-trips");
+    Assert(RowText("Offset") == "10, 20", "Point round-trips");
+    Assert(RowText("HeaderFont") == "Consolas, 12, Bold",
+        "HeaderFont block round-trips");
+    Assert(RowText("Big") == "9223372036854775807",
+        "Int64 round-trips exactly");
+    Assert(RowText("Limit") == "1, 9",
+        "complex TypeConverter string round-trips");
+    Assert(RowText("Text") == "\"\"", "empty string round-trips");
+    Assert(FrmSerializer.Serialize(FrmParser.Parse(text)) == text,
+        ".frm byte-stable with all encodings");
+
+    // Named color + reset-to-default.
+    Set("Accent", "Red");
+    Assert(gauge.GetString("Accent") == "Red",
+        "named color stored by name");
+    Set("Value", "");
+    Assert(gauge.GetProperty("Value") is null,
+        "empty text resets to default (line removed)");
+    Set("Names", "[]");
+    Assert(CustomValueCodec.DecodeCollectionItems(
+               gauge.GetProperty("Names")!.Value) is { Count: 0 },
+        "[] stores an empty collection");
+});
+
+Check("custom full: codec C# literals for codegen", () =>
+{
+    string Literal(string name, string inspectorText)
+    {
+        var property = richInfo.FindProperty(name)!;
+        var value = CustomValueCodec.ParseInspectorText(
+            property, inspectorText, out _);
+        return CustomValueCodec.CSharpLiteral(property, value)!;
+    }
+    Assert(Literal("Style", "Round") ==
+           "Acme.Rich.GaugeStyle.Round", "enum named literal");
+    Assert(Literal("Flags", "Border, Labels") ==
+           "Acme.Rich.GaugeFlags.Border | Acme.Rich.GaugeFlags.Labels",
+        "flags literal");
+    Assert(Literal("Accent", "#80FF0000").Contains("FromArgb"),
+        "alpha color literal");
+    Assert(Literal("Accent", "Red").Contains("FromName(\"Red\")"),
+        "named color literal");
+    Assert(Literal("When", "2026-01-02").Contains("DateTime.Parse"),
+        "DateTime literal");
+    Assert(Literal("Maybe", "(none)") == "null", "Nothing literal");
+    Assert(Literal("Names", "a\nb") ==
+           "new System.String[] { \"a\", \"b\" }", "string[] literal");
+    Assert(Literal("Scores", "1\n2").Contains(
+               "List<System.Int32> { 1, 2 }"), "List<int> literal");
+    Assert(Literal("Offset", "10, 20") ==
+           "new System.Drawing.Point(10, 20)", "Point literal");
+    Assert(Literal("InnerPadding", "1, 2, 3, 4") ==
+           "new System.Windows.Forms.Padding(1, 2, 3, 4)",
+        "Padding literal");
+    Assert(Literal("Big", "9223372036854775807") ==
+           "9223372036854775807L", "Int64 literal");
+    Assert(Literal("Money", "1.5") == "1.5M", "decimal literal");
+    Assert(Literal("Mark", "Q") == "'Q'", "char literal");
+    var limit = Literal("Limit", "1, 9");
+    Assert(limit.Contains("ThresholdConverter") &&
+           limit.Contains("ConvertFromInvariantString(\"1, 9\")"),
+        "complex literal via its TypeConverter: " + limit);
+    Assert(CustomValueCodec.CSharpTypeName(
+               "System.Collections.Generic.List[System.String]") ==
+           "System.Collections.Generic.List<System.String>",
+        "generic C# type spelling");
 });
 
 Console.WriteLine(failures == 0

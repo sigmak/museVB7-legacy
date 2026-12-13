@@ -224,6 +224,7 @@ public sealed partial class CodeGen
             // implementing instances (VB6 Implements dispatch).
             VbTypeKind.UserType or VbTypeKind.EnumType =>
                 IsAdoType(t.Name) ? AdoCsName(t.Name!)
+                : OcxWrapperTypeFor(t.Name) is { } ocxType ? ocxType
                 : t.Name is not null && _implemented.Contains(t.Name) ? "I" + t.Name : t.Name!,
             VbTypeKind.Void => "void",
             _ => "object",
@@ -245,7 +246,8 @@ public sealed partial class CodeGen
         VbTypeKind.Variant => "VB7.VB.Empty",
         VbTypeKind.Object => "null",
         VbTypeKind.UserType => IsClassType(t.Name) || IsFormType(t.Name) ||
-                               IsAdoType(t.Name)
+                               IsAdoType(t.Name) ||
+                               OcxWrapperTypeFor(t.Name) is not null
             ? "null"
             : $"new {t.Name}()",
         _ => "0",
@@ -844,9 +846,7 @@ public sealed partial class CodeGen
         if (dims > 0)
             init = NewArray(f.Type, f.Bounds ?? new List<(Expr?, Expr)>(), ctx);
         else if (f.AsNew)
-            init = IsAdoType(f.Type.Name)
-                ? $"new {AdoCsName(f.Type.Name!)}()"
-                : $"new {f.Type.Name}()";
+            init = $"new {CsType(f.Type)}()";
         else
             init = DefaultValue(f.Type);
         var nullable = dims == 0 && (IsClassType(f.Type.Name) || IsFormType(f.Type.Name) ||
@@ -1226,9 +1226,7 @@ public sealed partial class CodeGen
                 : decl is not null && DimsOf(decl.Bounds, decl.Type) > 0
                 ? NewArray(decl.Type, decl.Bounds ?? new List<(Expr?, Expr)>(), ctx)
                 : decl is { AsNew: true }
-                    ? IsAdoType(decl.Type.Name)
-                        ? $"new {AdoCsName(decl.Type.Name!)}()"
-                        : $"new {decl.Type.Name}()"
+                    ? $"new {CsType(decl.Type)}()"
                     : DefaultValue(sym.Type);
             var nullable = sym.Dims == 0 && sym.RefType is not null &&
                            decl is not { AsNew: true };
@@ -1499,9 +1497,8 @@ public sealed partial class CodeGen
                     if (dims > 0)
                         sb.AppendLine($"{pad}{d.Name} = {NewArray(d.Type, d.Bounds ?? new List<(Expr?, Expr)>(), ctx)};");
                     else if (d.AsNew)
-                        sb.AppendLine(IsAdoType(d.Type.Name)
-                            ? $"{pad}{d.Name} = new {AdoCsName(d.Type.Name!)}();"
-                            : $"{pad}{d.Name} = new {d.Type.Name}();");
+                        sb.AppendLine(
+                            $"{pad}{d.Name} = new {CsType(d.Type)}();");
                 }
                 break;
             case ConstStmt c:
@@ -2256,6 +2253,8 @@ public sealed partial class CodeGen
         if (BuiltIns.Contains(n.Name)) return BuiltInReturnType(n.Name);
         if (VbConstants.TryGetValue(n.Name, out var constCode))
             return constCode.StartsWith("\"") ? VbType.String : VbType.Long;
+        if (OcxConstantCode(n.Name) is not null)
+            return VbType.Long;
         if (_forms.ContainsKey(n.Name))
             return new VbType(VbTypeKind.UserType, n.Name);
         if (FindProc(n.Name, ctx) is { } found
@@ -2281,6 +2280,10 @@ public sealed partial class CodeGen
 
     private VbType InferMember(MemberExpr m, Ctx ctx)
     {
+        if (m.Target is NameExpr ocxQual &&
+            Lookup(ocxQual.Name, ctx) is null &&
+            OcxQualifiedCode(ocxQual.Name, m.Name) is not null)
+            return VbType.Long;
         if (m.Target is NameExpr enumName &&
             _modules.Any(mod => mod.Enums.Any(e =>
                 string.Equals(e.Name, enumName.Name, StringComparison.OrdinalIgnoreCase))))
@@ -2312,6 +2315,10 @@ public sealed partial class CodeGen
 
         if (IsControlRef(targetSym?.RefType))
             return ControlMemberType(m.Name, ControlTypeOf(targetSym?.RefType));
+        if (targetType.Kind == VbTypeKind.UserType &&
+            targetType.Name is not null &&
+            OcxMemberVbType(targetType.Name, m.Name) is { } ocxMember)
+            return ocxMember;
         if (targetType.Kind == VbTypeKind.UserType && targetType.Name is not null)
         {
             if (_modules.Any(mod => mod.Types.Any(t =>
@@ -2397,6 +2404,29 @@ public sealed partial class CodeGen
         // assignments/conversions match the generated facade.
         if (OcxMemberVbType(controlType, name) is { } ocxType)
             return ocxType;
+        if (CustomInfoForType(controlType) is { } customInfo)
+        {
+            var typeName = customInfo.FindProperty(name)?.TypeName ??
+                customInfo.FindField(name)?.TypeName ??
+                customInfo.FindMethods(name)
+                    .FirstOrDefault()?.ReturnTypeName;
+            if (typeName is not null)
+                return CustomValueCodec.VbTypeNameFor(typeName)
+                    .ToLowerInvariant() switch
+                {
+                    "string" => VbType.String,
+                    "boolean" => VbType.Boolean,
+                    "integer" => new VbType(VbTypeKind.Integer),
+                    "long" => VbType.Long,
+                    "single" => new VbType(VbTypeKind.Single),
+                    "double" => VbType.Double,
+                    "date" => VbType.Date,
+                    "byte" => new VbType(VbTypeKind.Byte),
+                    "currency" => new VbType(VbTypeKind.Currency),
+                    "object" => VbType.Object,
+                    _ => VbType.Variant,
+                };
+        }
         var shortType = controlType[(controlType.LastIndexOf('.') + 1)..];
         // Value differs per control: OptionButton/CommandButton Boolean,
         // CheckBox 0/1/2 and scroll bars Integer/Long. Headless
@@ -2606,6 +2636,8 @@ public sealed partial class CodeGen
         CallExpr c => GenCall(c, ctx),
         NewExpr n => IsAdoType(n.TypeName)
             ? $"new {AdoCsName(n.TypeName)}()"
+            : OcxWrapperTypeFor(n.TypeName) is { } ocxNew
+            ? $"new {ocxNew}()"
             : IsClassType(n.TypeName) || IsFormType(n.TypeName)
             ? $"new {n.TypeName}()"
             : throw new CompileException($"New {n.TypeName}: no such class module"),
@@ -2657,6 +2689,8 @@ public sealed partial class CodeGen
         if (string.Equals(n.Name, "Empty", StringComparison.OrdinalIgnoreCase))
             return "VB7.VB.Empty";
         if (VbConstants.TryGetValue(n.Name, out var constant)) return constant;
+        if (OcxConstantCode(n.Name) is { } ocxConstant)
+            return ocxConstant;
         if (_forms.TryGetValue(n.Name, out var form))
             return $"{form.Name}.Default";
         if (BuiltIns.Contains(n.Name))
@@ -2671,6 +2705,10 @@ public sealed partial class CodeGen
 
     private string GenMember(MemberExpr m, Ctx ctx)
     {
+        if (m.Target is NameExpr ocxQual &&
+            Lookup(ocxQual.Name, ctx) is null &&
+            OcxQualifiedCode(ocxQual.Name, m.Name) is { } qualified)
+            return qualified;
         if (m.Target is NameExpr enumName &&
             _modules.Any(mod => mod.Enums.Any(e =>
                 string.Equals(e.Name, enumName.Name, StringComparison.OrdinalIgnoreCase))))
@@ -2973,6 +3011,17 @@ public sealed partial class CodeGen
             var dotNetType = ResolveDotNetType(AdoCsName(targetType.Name!));
             return GenDirectDotNetCall(dotNetType, targetCode, m.Name, c.Args, ctx,
                 isStatic: false, genericTypeArgs: null);
+        }
+        if (targetType.Kind == VbTypeKind.UserType &&
+            OcxWrapperTypeFor(targetType.Name) is not null)
+        {
+            // OCX coclass variable: direct typed wrapper call
+            // (indexed property -> get_ when the model says so).
+            if (OcxModelForType(targetType.Name!) is { } ocxModel &&
+                ocxModel.CoClass.FindProperty(m.Name) is
+                    { IsIndexed: true })
+                return $"{targetCode}.get_{m.Name}({GenPlainArgs(c, ctx)})";
+            return $"{targetCode}.{m.Name}({GenPlainArgs(c, ctx)})";
         }
         if (m.Target is MemberExpr inner &&
             IsControlRef(SymbolOfExpr(inner.Target!, ctx)?.RefType))

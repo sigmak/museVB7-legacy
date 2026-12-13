@@ -11,9 +11,15 @@ namespace VB7.Compiler.ActiveX;
 // (TypeLibReader, COM ITypeLib APIs) and hosting the control itself
 // (VB7.WinForms.VbAxHost, AxHost + IDispatch).
 //
-// The model deliberately mirrors what VB6 shows for an OCX control:
-// one coclass, its default (dispatch) interface split into
-// properties and methods, and its default source (event) interface.
+// The model carries EVERYTHING the type library declares (full-
+// feature audit, 2026-12-13): all coclasses (controls and plain
+// helper objects), hidden/restricted members (VB6 hides them in the
+// Object Browser but they stay callable), enum definitions with
+// member values, module/interface constants, records, typed
+// SAFEARRAY element types, optional/ParamArray parameters with
+// their defaults, and bindable/request-edit flags. Anything the
+// reader cannot model is named in AxTypeLibrary.Diagnostics —
+// never silently dropped.
 // ---------------------------------------------------------------------
 
 /// <summary>COM VARTYPE of a property/parameter/return value, reduced
@@ -49,13 +55,17 @@ public enum AxVarType
 /// <summary>One typed slot: property type, parameter type, or return
 /// type. TypeName carries the typedef/enum/interface name when the
 /// type library named one (e.g. "OLE_COLOR", "IFontDisp",
-/// "MSFlexGridLib.ScrollBarsSettings"); it is documentation for the
-/// inspector, the facade still uses the underlying VARTYPE.</summary>
+/// "ScrollBarsSettings"). EnumName is set when the slot is typed by
+/// a TKIND_ENUM (possibly through an alias): the facade then uses
+/// the generated C# enum type. ElementType is the SAFEARRAY element
+/// type when IsArray (null = element unknown, facade object[]).</summary>
 public sealed record AxType(
     AxVarType Kind,
     string? TypeName = null,
     bool ByRef = false,
-    bool IsArray = false)
+    bool IsArray = false,
+    AxType? ElementType = null,
+    string? EnumName = null)
 {
     public static readonly AxType Void = new(AxVarType.Empty);
     public static readonly AxType Variant = new(AxVarType.Variant);
@@ -67,8 +77,19 @@ public sealed record AxType(
     /// and Long are both C# int in VB7 (see CodeGen), so every
     /// integral VARTYPE up to 32 bits maps to int; Single widens to
     /// double so VB6 numeric literals/variables assign without casts.
-    /// Object-ish kinds (dispatch/unknown/variant/array) are object.</summary>
-    public string CSharpType => IsArray ? "object" : Kind switch
+    /// SAFEARRAYs are typed arrays of the element type (object[]
+    /// when the element is unknown/Variant). Enum-typed slots stay
+    /// "int" here because the enum's C# name needs the library;
+    /// AxWrapperGenerator.CSharpTypeFor(library, type) resolves it.
+    /// Object-ish kinds (dispatch/unknown/variant) are object.</summary>
+    public string CSharpType => IsArray
+        ? (ElementType is { } element && !element.IsArray
+              ? element.CSharpType : "object") + "[]"
+        : ScalarCSharpType;
+
+    /// <summary>C# type ignoring IsArray (the element type's type
+    /// for arrays, the slot type otherwise).</summary>
+    public string ScalarCSharpType => Kind switch
     {
         AxVarType.Short or AxVarType.Long or AxVarType.Byte or
         AxVarType.UInt16 or AxVarType.UInt32 or AxVarType.Int or
@@ -84,7 +105,9 @@ public sealed record AxType(
     };
 
     /// <summary>VB6 type name for handler stubs / inspector text.</summary>
-    public string VbTypeName => IsArray ? "Variant" : Kind switch
+    public string VbTypeName => IsArray
+        ? (ElementType?.VbTypeName ?? "Variant") + "()"
+        : EnumName ?? Kind switch
     {
         AxVarType.Short => "Integer",
         AxVarType.Long or AxVarType.Int or AxVarType.UInt32 or
@@ -115,6 +138,14 @@ public sealed record AxType(
     public bool IsPicture =>
         TypeName is not null &&
         (TypeName.Contains("Picture", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>True when the slot is typed by a type-library enum;
+    /// the definition is AxTypeLibrary.FindEnum(EnumName).</summary>
+    public bool IsEnum => EnumName is not null;
+
+    /// <summary>Short (unqualified) type name: "Lib.Foo" -> "Foo".</summary>
+    public string? ShortTypeName => TypeName is null ? null
+        : TypeName[(TypeName.LastIndexOf('.') + 1)..];
 }
 
 /// <summary>One method/event/indexed-property parameter.</summary>
@@ -123,7 +154,8 @@ public sealed record AxParameter(
     AxType Type,
     bool Optional = false,
     object? DefaultValue = null,
-    bool HasDefault = false);
+    bool HasDefault = false,
+    bool IsParamArray = false);
 
 /// <summary>One property of the default interface. IndexParameters is
 /// non-empty for indexed properties (MSFlexGrid.TextMatrix(row, col)),
@@ -137,7 +169,13 @@ public sealed record AxProperty(
     bool CanPutRef = false,
     IReadOnlyList<AxParameter>? IndexParameters = null,
     bool IsDefault = false,
-    bool Hidden = false)
+    bool Hidden = false,
+    bool Restricted = false,
+    bool Bindable = false,
+    bool RequestEdit = false,
+    bool DefaultBind = false,
+    bool DisplayBind = false,
+    bool NonBrowsable = false)
 {
     public IReadOnlyList<AxParameter> Index =>
         IndexParameters ?? Array.Empty<AxParameter>();
@@ -150,7 +188,8 @@ public sealed record AxMethod(
     int DispId,
     AxType ReturnType,
     IReadOnlyList<AxParameter>? Parameters = null,
-    bool Hidden = false)
+    bool Hidden = false,
+    bool Restricted = false)
 {
     public IReadOnlyList<AxParameter> Params =>
         Parameters ?? Array.Empty<AxParameter>();
@@ -161,7 +200,9 @@ public sealed record AxEvent(
     string Name,
     int DispId,
     IReadOnlyList<AxParameter>? Parameters = null,
-    bool IsDefault = false)
+    bool IsDefault = false,
+    bool Hidden = false,
+    bool Restricted = false)
 {
     public IReadOnlyList<AxParameter> Params =>
         Parameters ?? Array.Empty<AxParameter>();
@@ -187,7 +228,12 @@ public sealed record AxCoClass(
     IReadOnlyList<AxProperty>? Properties = null,
     IReadOnlyList<AxMethod>? Methods = null,
     IReadOnlyList<AxEvent>? Events = null,
-    bool IsControl = true)
+    bool IsControl = true,
+    IReadOnlyList<AxConstant>? Constants = null,
+    bool Hidden = false,
+    bool Restricted = false,
+    bool PredeclaredId = false,
+    bool Licensed = false)
 {
     public IReadOnlyList<AxProperty> Props =>
         Properties ?? Array.Empty<AxProperty>();
@@ -195,6 +241,9 @@ public sealed record AxCoClass(
         Methods ?? Array.Empty<AxMethod>();
     public IReadOnlyList<AxEvent> Evts =>
         Events ?? Array.Empty<AxEvent>();
+    /// <summary>Constants declared on the coclass's interfaces.</summary>
+    public IReadOnlyList<AxConstant> Consts =>
+        Constants ?? Array.Empty<AxConstant>();
 
     public AxProperty? FindProperty(string name) => Props.FirstOrDefault(p =>
         p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
@@ -238,13 +287,96 @@ public sealed record AxTypeLibrary(
     string? Version = null,
     string? Path = null,
     AxBitness Bitness = AxBitness.Unknown,
-    IReadOnlyList<AxCoClass>? CoClasses = null)
+    IReadOnlyList<AxCoClass>? CoClasses = null,
+    IReadOnlyList<AxEnum>? Enums = null,
+    IReadOnlyList<AxModule>? Modules = null,
+    IReadOnlyList<AxRecord>? Records = null,
+    IReadOnlyList<string>? Diagnostics = null)
 {
     public IReadOnlyList<AxCoClass> Classes =>
         CoClasses ?? Array.Empty<AxCoClass>();
+    public IReadOnlyList<AxEnum> EnumDefs =>
+        Enums ?? Array.Empty<AxEnum>();
+    public IReadOnlyList<AxModule> ModuleDefs =>
+        Modules ?? Array.Empty<AxModule>();
+    public IReadOnlyList<AxRecord> RecordDefs =>
+        Records ?? Array.Empty<AxRecord>();
+    /// <summary>Everything in the type library the model could not
+    /// represent (unions, module DLL functions, vtable-only
+    /// members): named here instead of silently dropped.</summary>
+    public IReadOnlyList<string> Notes =>
+        Diagnostics ?? Array.Empty<string>();
 
     public AxCoClass? FindCoClass(string frmTypeName) =>
         Classes.FirstOrDefault(c => c.Matches(frmTypeName, Name));
+
+    /// <summary>Enum definition by (possibly qualified) name.</summary>
+    public AxEnum? FindEnum(string? name)
+    {
+        if (name is null) return null;
+        var shortName = name[(name.LastIndexOf('.') + 1)..];
+        return EnumDefs.FirstOrDefault(e =>
+            e.Name.Equals(shortName,
+                StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Every constant in the library: module constants,
+    /// interface constants, and enum members (VB6 exposes all of
+    /// them unqualified).</summary>
+    public IEnumerable<AxConstant> AllConstants =>
+        ModuleDefs.SelectMany(m => m.Consts)
+            .Concat(Classes.SelectMany(c => c.Consts))
+            .Concat(EnumDefs.SelectMany(e => e.MemberList.Select(m =>
+                new AxConstant(m.Name, m.Value, AxType.Long,
+                    e.Name))));
+}
+
+/// <summary>One TKIND_ENUM member: name + integer value.</summary>
+public sealed record AxEnumMember(string Name, int Value);
+
+/// <summary>One TKIND_ENUM definition with all member values.</summary>
+public sealed record AxEnum(
+    string Name,
+    IReadOnlyList<AxEnumMember>? Members = null,
+    bool Hidden = false,
+    bool Restricted = false)
+{
+    public IReadOnlyList<AxEnumMember> MemberList =>
+        Members ?? Array.Empty<AxEnumMember>();
+}
+
+/// <summary>One named constant (module/interface TKIND var with
+/// VAR_CONST, or an enum member flattened). Value is the boxed
+/// VARIANT (int/string/bool/double/DateTime/decimal/...).</summary>
+public sealed record AxConstant(
+    string Name,
+    object? Value,
+    AxType? Type = null,
+    string? OwnerName = null);
+
+/// <summary>One TKIND_MODULE: its constants (DLL entry-point
+/// functions are named in library Diagnostics, not modeled).</summary>
+public sealed record AxModule(
+    string Name,
+    IReadOnlyList<AxConstant>? Constants = null)
+{
+    public IReadOnlyList<AxConstant> Consts =>
+        Constants ?? Array.Empty<AxConstant>();
+}
+
+/// <summary>One TKIND_RECORD (UDT) field.</summary>
+public sealed record AxRecordField(string Name, AxType Type);
+
+/// <summary>One TKIND_RECORD (UDT) definition. The wrapper
+/// generator emits a C# struct; passing it to the OCX needs
+/// VT_RECORD/IRecordInfo marshaling the late-bound host does not
+/// do (documented limit, see Diagnostics).</summary>
+public sealed record AxRecord(
+    string Name,
+    IReadOnlyList<AxRecordField>? Fields = null)
+{
+    public IReadOnlyList<AxRecordField> FieldList =>
+        Fields ?? Array.Empty<AxRecordField>();
 }
 
 /// <summary>Lookup of .frm OCX type names across the project's type

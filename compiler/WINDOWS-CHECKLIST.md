@@ -182,6 +182,14 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
       플레이스홀더+win-x86 안내가 뜬다. x86 IDE로 다시 열면
       실제 Spread 그리드가 그려지고 MaxCols/MaxRows 등 속성이
       인스펙터에 뜬다)
+- [ ] **Farpoint Spread 전체 기능**: 폼의 Spread에서
+      MaxCols/MaxRows를 인스펙터로 바꾸고, 코드에서
+      `spr.Col = 1`, `spr.Row = 1`, `spr.Text = "hello"`가
+      동작하고, LeaveCell/EditMode 등 이벤트 핸들러가
+      파라미터와 함께 호출되며, 우클릭 Properties...로
+      Spread 자체 속성 페이지가 열린다. 열거형 속성
+      (예: ScrollBars)이 인스펙터 콤보에 이름으로 뜨고,
+      코드에서 상수 이름을 쓸 수 있다.
 - [ ] DLL/OCX를 선택하고 OK를 눌러도 IDE가 죽지 않는다
       (2026-12-13 StackOverflow 수정 재확인: .NET dll 선택→OK,
       등록된 OCX 체크→OK, .ocx 찾아보기→Add→OK 각각, 폼 디자인

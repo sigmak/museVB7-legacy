@@ -774,6 +774,145 @@ Check("apphost embeds dll name + GUI subsystem", () =>
                       $"VB7.WinForms.dll {winForms:N0} bytes");
 });
 
+
+// ---- 6. full-feature reference controls (2026-12-13) -------------------
+// User directive: no feature limiting. Enum-typed property with
+// named values, typelib constants in code (bare + qualified),
+// hidden member, optional-no-default (IsMissing), non-control
+// coclass via Dim As New Lib.Class, unknown .frm property applied
+// late-bound instead of a not-mapped comment.
+
+Check("full-feature: OCX enum/constants/hidden/com-class/late-bound", () =>
+{
+    var library = new AxTypeLibrary(
+        "SpreadLib", Guid.NewGuid(), "8.0", "SPR32X80.OCX",
+        AxBitness.X86,
+        CoClasses: new[]
+        {
+            new AxCoClass("fpSpread", Guid.NewGuid(),
+                ProgId: "SpreadLib.fpSpread",
+                Properties: new[]
+                {
+                    new AxProperty("MaxCols", 1, AxType.Long),
+                    new AxProperty("MaxRows", 2, AxType.Long),
+                    new AxProperty("Col", 3, AxType.Long),
+                    new AxProperty("Row", 4, AxType.Long),
+                    new AxProperty("Text", 5, AxType.String),
+                    new AxProperty("ScrollBars", 6,
+                        new AxType(AxVarType.Long,
+                            EnumName: "ScrollBarsSettings")),
+                    new AxProperty("SecretMode", 7, AxType.Long,
+                        Hidden: true),
+                },
+                Methods: new[]
+                {
+                    new AxMethod("SetText", 8, AxType.Void, new[]
+                    {
+                        new AxParameter("Col", AxType.Long),
+                        new AxParameter("Row", AxType.Long),
+                        new AxParameter("Value", AxType.Variant,
+                            Optional: true),
+                    }),
+                },
+                Events: new[]
+                {
+                    new AxEvent("LeaveCell", 9, new[]
+                    {
+                        new AxParameter("Col", AxType.Long),
+                        new AxParameter("Row", AxType.Long),
+                        new AxParameter("NewCol", AxType.Long),
+                        new AxParameter("NewRow", AxType.Long),
+                        new AxParameter("Cancel",
+                            new AxType(AxVarType.Boolean,
+                                ByRef: true)),
+                    }),
+                }),
+            new AxCoClass("SpreadHelper", Guid.NewGuid(),
+                IsControl: false,
+                Methods: new[]
+                {
+                    new AxMethod("Compute", 1, AxType.Long, new[]
+                    {
+                        new AxParameter("Value", AxType.Long),
+                    }),
+                }),
+        },
+        Enums: new[]
+        {
+            new AxEnum("ScrollBarsSettings", new[]
+            {
+                new AxEnumMember("ScrollBarsNone", 0),
+                new AxEnumMember("ScrollBarsHorizontal", 1),
+                new AxEnumMember("ScrollBarsVertical", 2),
+                new AxEnumMember("ScrollBarsBoth", 3),
+            }),
+        },
+        Modules: new[]
+        {
+            new AxModule("SpreadConstants", new[]
+            {
+                new AxConstant("SpreadMaxCols", 32767),
+            }),
+        });
+    const string frm = """
+        VERSION 5.00
+        Begin VB.Form Form1
+           Caption = "Spread"
+           ClientHeight = 4000
+           ClientWidth = 6000
+           Begin SpreadLib.fpSpread spr
+              Height = 2000
+              Left = 120
+              Top = 120
+              Width = 4000
+              MaxCols = 10
+              ScrollBars = 3
+              FutureProperty = 42
+           End
+        End
+        Option Explicit
+        Private Sub Form_Load()
+            spr.Col = 1
+            spr.Row = 1
+            spr.Text = "hello"
+            spr.SecretMode = 1
+            spr.SetText 1, 1
+            Debug.Print SpreadMaxCols
+            Debug.Print ScrollBarsBoth
+            Debug.Print SpreadLib.ScrollBarsVertical
+            Dim helper As New SpreadLib.SpreadHelper
+            Debug.Print helper.Compute(21)
+        End Sub
+        Private Sub spr_LeaveCell(Col As Long, Row As Long, NewCol As Long, NewRow As Long, Cancel As Boolean)
+            Cancel = False
+        End Sub
+        """;
+    var result = VbCompiler.CompileProject(
+        new[] { new ModuleInput(frm, "Form1", ModuleKind.Form) },
+        "SpreadApp",
+        new CompileOptions(WinForms: true, StartupForm: "Form1",
+            ActiveXTypeLibraries: new[] { library }));
+    var cs = result.GeneratedCSharp;
+    foreach (var text in new[]
+    {
+        "enum ScrollBarsSettings",
+        "ScrollBarsBoth = 3",
+        "spr.MaxCols = 10;",
+        "ScrollBarsSettings.ScrollBarsBoth",
+        "spr.SetMember(\"FutureProperty\", 42)",
+        "SecretMode",
+        "Constants.SpreadMaxCols",
+        "Constants.ScrollBarsBoth",
+        "new VB7.ActiveX.Generated.SpreadHelper()",
+        "helper.Compute(",
+        "spr.LeaveCell +=",
+    })
+        Assert(cs.Contains(text),
+            $"generated C# should contain: {text}");
+    Assert(!cs.Contains("(not mapped)"),
+        "no not-mapped comments for reference control members");
+});
+
 Console.WriteLine(failures == 0
     ? $"WinFormsCheck: {checks}/{checks} passed"
     : $"WinFormsCheck: {checks - failures}/{checks} passed, {failures} failed");

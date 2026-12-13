@@ -628,9 +628,36 @@ public sealed class DesignCanvas : Panel
                 model.CoClass.EventInterfaceId == Guid.Empty
                     ? null
                     : model.CoClass.EventInterfaceId.ToString("B"));
+            // Design mode ambient: the OCX must know it is being
+            // designed (UserMode = False), like VB6.
+            host.AmbientUserMode = false;
+            host.AmbientDisplayName = control.Name;
             // Force creation now so a broken OCX falls back to the
             // placeholder instead of failing later on the canvas.
             host.EnsureOcx();
+            // The OCX's own property pages (ISpecifyPropertyPages),
+            // VB6 right-click "Properties..." verb.
+            if (host.HasOcxPropertyPages)
+            {
+                var menu = new ContextMenuStrip();
+                var item = new ToolStripMenuItem("Properties...");
+                item.Click += (_, _) =>
+                {
+                    try
+                    {
+                        host.ShowPropertyPages(this,
+                            control.Name + " Properties");
+                    }
+                    catch (Exception ex) when (
+                        ex is InvalidOperationException or
+                        System.Runtime.InteropServices.COMException)
+                    {
+                        // Broken property page: designer stays up.
+                    }
+                };
+                menu.Items.Add(item);
+                host.ContextMenuStrip = menu;
+            }
             return host;
         }
         catch (Exception ex) when (ex is InvalidOperationException or
@@ -655,7 +682,25 @@ public sealed class DesignCanvas : Panel
                 property.Value is FrmValue.FrxReference)
                 continue;
             var descriptor = model.CoClass.FindProperty(property.Name);
-            if (descriptor is null || descriptor.IsIndexed ||
+            if (descriptor is null)
+            {
+                // Not in the model: apply late-bound by name.
+                object? raw = property.Value switch
+                {
+                    FrmValue.String text => text.Value,
+                    FrmValue.Number number => number.Value,
+                    _ => null,
+                };
+                if (raw is not null)
+                    try { host.SetMember(property.Name, raw); }
+                    catch (Exception ex) when (
+                        ex is InvalidOperationException or
+                        System.Runtime.InteropServices.COMException)
+                    {
+                    }
+                continue;
+            }
+            if (descriptor.IsIndexed ||
                 !(descriptor.CanPut || descriptor.CanPutRef))
                 continue;
             object? value = property.Value switch
@@ -947,55 +992,306 @@ public sealed class DesignCanvas : Panel
                 placeholder.Controls.Add(placeholderLabel);
                 break;
         }
-        if (visual is not Panel)
+        if (visual.GetType() != typeof(Panel) ||
+            !CustomControlType.IsCustom(control.TypeName))
         {
             if (control.GetInt("BackColor") is { } back)
                 visual.BackColor = VbConvert.FromOle(back);
             if (control.GetInt("ForeColor") is { } fore)
                 visual.ForeColor = VbConvert.FromOle(fore);
         }
-        // Custom .NET control rendered for real: apply the simple
-        // stored properties by reflection (design-time only; the
-        // model stays the source of truth). Failures are ignored —
-        // a misbehaving setter must not break the designer.
+        // Custom .NET control rendered for real: apply every
+        // stored property by reflection (design-time only; the
+        // model stays the source of truth). Failures are ignored
+        // per property — a misbehaving setter must not break the
+        // designer. A real Panel-derived custom control is not the
+        // placeholder (exact Panel type), so it still applies.
         if (CustomControlType.IsCustom(control.TypeName) &&
-            visual is not Panel &&
+            visual.GetType() != typeof(Panel) &&
             _session.CustomInfoFor(control) is { } info)
+            ApplyCustomDesignProperties(control, visual, info);
+    }
+
+    /// <summary>Apply stored .frm properties to the real custom
+    /// control instance: scalars, enums (actual values), OLE /
+    /// alpha / named colors, fonts (any property name), DateTime /
+    /// Point / Guid / … and complex types through their
+    /// TypeConverter, collections (assign, or Clear+Add for
+    /// read-only Content collections like Items), Nothing.</summary>
+    private void ApplyCustomDesignProperties(FrmControl control,
+        Control visual, CustomControlInfo info)
+    {
+        foreach (var property in control.Properties)
         {
-            foreach (var property in control.Properties)
+            try
             {
-                var descriptor = info.FindProperty(
-                    property.Name.Equals("Caption",
-                        StringComparison.OrdinalIgnoreCase)
-                        ? "Text" : property.Name);
-                if (descriptor is not { CanWrite: true }) continue;
-                try
+                var name = property.Name;
+                // Geometry is twips in the file, pixels on canvas:
+                // bounds are applied by the caller. Dock/Anchors
+                // come from the session rows below.
+                if (name is "Left" or "Top" or "Width" or "Height" or
+                    "VB7Dock" or "VB7Anchors" or "Dock" or "Anchor" or
+                    "Index" or "ToolTipText")
+                    continue;
+                var storageName = name.Equals("VB7Index",
+                    StringComparison.OrdinalIgnoreCase)
+                    ? "Index" : name;
+                var descriptor = info.FindProperty(storageName)
+                    ?? (storageName.Equals("Caption",
+                            StringComparison.OrdinalIgnoreCase)
+                        ? info.FindProperty("Text") : null);
+                var memberName = descriptor?.Name ?? storageName;
+                var member = visual.GetType().GetProperties()
+                    .FirstOrDefault(m => m.Name.Equals(memberName,
+                        StringComparison.OrdinalIgnoreCase) &&
+                        m.GetIndexParameters().Length == 0);
+                if (member is null) continue;
+
+                if (property.IsBlock)
                 {
-                    var member = visual.GetType().GetProperty(
-                        descriptor.Name);
-                    if (member is null || !member.CanWrite) continue;
-                    object? value = property.Value switch
-                    {
-                        FrmValue.String text => text.Value,
-                        FrmValue.Number number =>
-                            descriptor.IsEnum
-                                ? Enum.ToObject(member.PropertyType,
-                                    (int)number.Value)
-                                : member.PropertyType == typeof(bool)
-                                    ? number.Value != 0
-                                    : member.PropertyType ==
-                                      typeof(System.Drawing.Color)
-                                        ? VbConvert.FromOle(
-                                            (int)number.Value)
-                                        : Convert.ChangeType(number.Value,
-                                            member.PropertyType),
-                        _ => null,
-                    };
-                    if (value is not null)
-                        member.SetValue(visual, value);
+                    // Font block under any property name.
+                    if (member.CanWrite &&
+                        typeof(Font).IsAssignableFrom(member.PropertyType) &&
+                        FontFromBlock(property) is { } font)
+                        member.SetValue(visual, font);
+                    continue;
                 }
-                catch { /* design-time only */ }
+
+                if (descriptor is not null &&
+                    CustomValueCodec.IsCollectionProperty(descriptor,
+                        out var elementType) &&
+                    CustomValueCodec.DecodeCollectionItems(
+                        property.Value) is { } items)
+                {
+                    ApplyCollection(visual, member, descriptor,
+                        elementType, items);
+                    continue;
+                }
+
+                if (!member.CanWrite) continue;
+                var value = ConvertStoredValue(descriptor, property,
+                    member.PropertyType);
+                if (value is not null ||
+                    CustomValueCodec.IsNothing(property.Value))
+                    member.SetValue(visual, value);
             }
+            catch { /* design-time only, per property */ }
+        }
+        // Dock/Anchors rows are the same properties the real
+        // control exposes; apply the session's effective values.
+        try
+        {
+            visual.Dock = DesignerSession.DockOf(control) switch
+            {
+                VbDock.Top => DockStyle.Top,
+                VbDock.Bottom => DockStyle.Bottom,
+                VbDock.Left => DockStyle.Left,
+                VbDock.Right => DockStyle.Right,
+                VbDock.Fill => DockStyle.Fill,
+                _ => DockStyle.None,
+            };
+            var anchors = DesignerSession.AnchorsOf(control);
+            visual.Anchor =
+                (anchors.HasFlag(VbAnchors.Top)
+                    ? AnchorStyles.Top : AnchorStyles.None) |
+                (anchors.HasFlag(VbAnchors.Bottom)
+                    ? AnchorStyles.Bottom : AnchorStyles.None) |
+                (anchors.HasFlag(VbAnchors.Left)
+                    ? AnchorStyles.Left : AnchorStyles.None) |
+                (anchors.HasFlag(VbAnchors.Right)
+                    ? AnchorStyles.Right : AnchorStyles.None);
+        }
+        catch { /* design-time only */ }
+    }
+
+    private static Font? FontFromBlock(FrmProperty block)
+    {
+        if (!block.IsBlock) return null;
+        var name = block.GetSubString("Name") ?? "Segoe UI";
+        var size = (float)(block.GetSubNumber("Size") ?? 9);
+        var style = FontStyle.Regular;
+        if ((block.GetSubNumber("Weight") ?? 400) >= 700 ||
+            (block.GetSubNumber("Bold") ?? 0) != 0)
+            style |= FontStyle.Bold;
+        if ((block.GetSubNumber("Italic") ?? 0) != 0)
+            style |= FontStyle.Italic;
+        if ((block.GetSubNumber("Underline") ?? 0) != 0)
+            style |= FontStyle.Underline;
+        if ((block.GetSubNumber("Strikethrough") ?? 0) != 0)
+            style |= FontStyle.Strikeout;
+        try { return new Font(name, size, style); }
+        catch { return null; }
+    }
+
+    private static void ApplyCollection(Control visual,
+        System.Reflection.PropertyInfo member,
+        CustomPropertyInfo descriptor, string elementType,
+        IReadOnlyList<string> items)
+    {
+        var targetType = member.PropertyType;
+        object? ConvertItem(string item)
+        {
+            var element = Nullable.GetUnderlyingType(
+                ResolveRuntimeType(elementType) ?? typeof(object))
+                ?? ResolveRuntimeType(elementType) ?? typeof(string);
+            if (element == typeof(string) ||
+                element == typeof(object))
+                return item;
+            var converter = System.ComponentModel.TypeDescriptor
+                .GetConverter(element);
+            return converter.CanConvertFrom(typeof(string))
+                ? converter.ConvertFromInvariantString(item)
+                : Convert.ChangeType(item, element,
+                    System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        if (member.CanWrite &&
+            descriptor.SerializationVisibility != "Content")
+        {
+            // Assign a fresh array/list of the property's type.
+            var element = targetType.IsArray
+                ? targetType.GetElementType()!
+                : ResolveRuntimeType(elementType) ?? typeof(string);
+            var array = Array.CreateInstance(element, items.Count);
+            for (var i = 0; i < items.Count; i++)
+                array.SetValue(ConvertItem(items[i]), i);
+            if (targetType.IsArray ||
+                targetType.IsAssignableFrom(array.GetType()))
+            {
+                member.SetValue(visual, array);
+                return;
+            }
+            var listType = targetType.IsInterface ||
+                           targetType.IsAbstract
+                ? typeof(List<>).MakeGenericType(element)
+                : targetType;
+            var list = Activator.CreateInstance(listType);
+            var add = listType.GetMethod("Add");
+            if (list is null || add is null) return;
+            foreach (var item in items)
+                add.Invoke(list, new[] { ConvertItem(item) });
+            member.SetValue(visual, list);
+            return;
+        }
+
+        // Read-only / Content collection (Items, Nodes, …):
+        // Clear + Add on the live collection, like VS.
+        var collection = member.GetValue(visual);
+        if (collection is null) return;
+        var collectionType = collection.GetType();
+        collectionType.GetMethod("Clear", Type.EmptyTypes)
+            ?.Invoke(collection, null);
+        var addMethod = collectionType.GetMethods()
+            .FirstOrDefault(m => m.Name == "Add" &&
+                                 m.GetParameters().Length == 1);
+        if (addMethod is null) return;
+        foreach (var item in items)
+        {
+            var parameterType = addMethod.GetParameters()[0]
+                .ParameterType;
+            object? converted = parameterType == typeof(string) ||
+                                parameterType == typeof(object)
+                ? item
+                : ConvertItem(item);
+            addMethod.Invoke(collection, new[] { converted });
+        }
+    }
+
+    private static Type? ResolveRuntimeType(string catalogTypeName)
+    {
+        var name = CustomValueCodec.UnwrapNullable(catalogTypeName)
+            .Replace('+', '.');
+        if (name.EndsWith("[]", StringComparison.Ordinal))
+            return ResolveRuntimeType(name[..^2])?.MakeArrayType();
+        var bracket = name.IndexOf('[');
+        if (bracket > 0 && name.EndsWith(']'))
+        {
+            var head = name[..bracket];
+            var args = name[(bracket + 1)..^1].Split(',')
+                .Select(a => ResolveRuntimeType(a.Trim()))
+                .ToArray();
+            if (args.Any(a => a is null)) return null;
+            var definition = Type.GetType(
+                head + "`" + args.Length) ??
+                AppDomain.CurrentDomain.GetAssemblies()
+                    .Select(a => a.GetType(head + "`" + args.Length))
+                    .FirstOrDefault(t => t is not null);
+            return definition?.MakeGenericType(
+                args.Cast<Type>().ToArray());
+        }
+        return Type.GetType(name) ??
+               AppDomain.CurrentDomain.GetAssemblies()
+                   .Select(a => a.GetType(name))
+                   .FirstOrDefault(t => t is not null);
+    }
+
+    private static object? ConvertStoredValue(
+        CustomPropertyInfo? descriptor, FrmProperty property,
+        Type targetType)
+    {
+        if (CustomValueCodec.IsNothing(property.Value)) return null;
+        var underlying = Nullable.GetUnderlyingType(targetType) ??
+                         targetType;
+        switch (property.Value)
+        {
+            case FrmValue.Number number:
+                if (underlying.IsEnum)
+                    return Enum.ToObject(underlying,
+                        Convert.ChangeType(number.SourceText,
+                            Enum.GetUnderlyingType(underlying),
+                            System.Globalization.CultureInfo
+                                .InvariantCulture));
+                if (underlying == typeof(bool))
+                    return number.Value != 0;
+                if (underlying == typeof(Color))
+                    return VbConvert.FromOle((int)number.Value);
+                if (underlying == typeof(string))
+                    return number.SourceText;
+                return Convert.ChangeType(number.SourceText, underlying,
+                    System.Globalization.CultureInfo.InvariantCulture);
+            case FrmValue.String text:
+            {
+                if (underlying == typeof(string) ||
+                    underlying == typeof(object))
+                    return text.Value;
+                if (underlying == typeof(Color))
+                {
+                    if (text.Value.StartsWith('#') &&
+                        text.Value.Length == 9 &&
+                        uint.TryParse(text.Value[1..],
+                            System.Globalization.NumberStyles.HexNumber,
+                            null, out var argb))
+                        return Color.FromArgb(unchecked((int)argb));
+                    return Color.FromName(text.Value);
+                }
+                if (underlying.IsEnum)
+                    return Enum.Parse(underlying, text.Value,
+                        ignoreCase: true);
+                if (typeof(Image).IsAssignableFrom(underlying))
+                    return Image.FromFile(text.Value);
+                if (underlying == typeof(Icon))
+                    return new Icon(text.Value);
+                if (underlying == typeof(Cursor))
+                    return new Cursor(text.Value);
+                // Universal path: the property's own TypeConverter
+                // (custom converter attribute honored through
+                // TypeDescriptor), else the type's converter.
+                var converter = System.ComponentModel.TypeDescriptor
+                    .GetConverter(underlying);
+                if (converter.CanConvertFrom(typeof(string)))
+                    return converter.ConvertFromInvariantString(
+                        text.Value);
+                return Convert.ChangeType(text.Value, underlying,
+                    System.Globalization.CultureInfo.InvariantCulture);
+            }
+            case FrmValue.Raw raw:
+                return underlying.IsEnum
+                    ? Enum.Parse(underlying, raw.Text, ignoreCase: true)
+                    : Convert.ChangeType(raw.Text, underlying,
+                        System.Globalization.CultureInfo
+                            .InvariantCulture);
+            default:
+                return null;
         }
     }
 

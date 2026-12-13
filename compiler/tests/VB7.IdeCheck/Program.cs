@@ -1674,12 +1674,14 @@ Check("references: custom + OCX controls compile (WinForms)", () =>
     Assert(cs.Contains("Gauge1.Value = 7"), "custom int property applied");
     Assert(cs.Contains("Gauge1.Label = \"Speed\""),
         "custom string property applied");
-    Assert(cs.Contains("Gauge1.Style = (Acme.Controls.GaugeStyle)1"),
-        "custom enum property applied");
+    Assert(cs.Contains("Gauge1.Style =") &&
+           cs.Contains("GaugeStyle"),
+        "custom enum property applied (named value)");
     Assert(cs.Contains("Gauge1.Left = 16"),
         "geometry converted twips -> px for custom control");
-    Assert(cs.Contains("NoSuchProp") && cs.Contains("not mapped"),
-        "unknown custom property is a comment, not dropped");
+    Assert(cs.Contains("SetPropertyByName") &&
+           cs.Contains("\"NoSuchProp\""),
+        "unknown custom property set late-bound, not dropped");
     Assert(cs.Contains("VbOcxPlaceholder MSFlexGrid1") &&
            cs.Contains("OcxTypeName = \"MSFlexGridLib.MSFlexGrid\""),
         "OCX control compiles to placeholder");
@@ -3389,6 +3391,534 @@ Check("ado: SqlClient package only when ADODB used", () =>
     catch (CompileException) { threw = true; }
     Assert(threw, "framework without ADO still skips publish");
 });
+
+
+// ---- OCX full-feature audit (2026-12-13): reference controls must
+// expose ALL original features. Rich fixture: hidden/restricted
+// members, enums, module/interface constants, records, typed
+// arrays, optional (default / Missing / Date / Currency),
+// ParamArray, indexed+default property, putref, bindable flags,
+// non-control coclass, _NewEnum, many event shapes.
+
+static AxTypeLibrary RichOcxLibrary() => new(
+    "AcmeGridLib", Guid.Parse("{11111111-1111-1111-1111-111111111111}"),
+    "8.0", @"C:\OCX\AcmeGrid.ocx", AxBitness.X86,
+    CoClasses: new[]
+    {
+        new AxCoClass("AcmeGrid",
+            Guid.Parse("{22222222-2222-2222-2222-222222222222}"),
+            "AcmeGridLib.AcmeGrid", "_AcmeGrid", "_AcmeGridEvents",
+            Guid.Parse("{33333333-3333-3333-3333-333333333333}"),
+            Properties: new[]
+            {
+                new AxProperty("Rows", 13, AxType.Long),
+                new AxProperty("ScrollBars", 47,
+                    new AxType(AxVarType.Long,
+                        "ScrollBarsSettings",
+                        EnumName: "ScrollBarsSettings")),
+                new AxProperty("CellText", 31, AxType.String,
+                    IndexParameters: new[]
+                    {
+                        new AxParameter("Col", AxType.Long),
+                        new AxParameter("Row", AxType.Long,
+                            Optional: true, DefaultValue: 1,
+                            HasDefault: true),
+                    }, IsDefault: true),
+                new AxProperty("DataSource", 60,
+                    new AxType(AxVarType.Dispatch, "DataSource")),
+                new AxProperty("hWnd", -515, AxType.Long),
+                new AxProperty("SecretMode", 61, AxType.Long,
+                    Hidden: true),
+                new AxProperty("InternalState", 62, AxType.Long,
+                    Restricted: true),
+                new AxProperty("ReadOnlyInfo", 63, AxType.String,
+                    CanPut: false),
+                new AxProperty("Font", -512,
+                    new AxType(AxVarType.Dispatch, "IFontDisp"),
+                    CanPut: false, CanPutRef: true),
+                new AxProperty("Names", 64,
+                    new AxType(AxVarType.String, IsArray: true,
+                        ElementType: AxType.String)),
+                new AxProperty("Scores", 65,
+                    new AxType(AxVarType.Long, IsArray: true,
+                        ElementType: AxType.Long)),
+                new AxProperty("Helper", 66,
+                    new AxType(AxVarType.Dispatch, "GridHelper"),
+                    CanPut: true, CanPutRef: true),
+                new AxProperty("BoundValue", 67, AxType.Long,
+                    Bindable: true, RequestEdit: true,
+                    DefaultBind: true),
+            },
+            Methods: new[]
+            {
+                new AxMethod("AddItem", 30, AxType.Void, new[]
+                {
+                    new AxParameter("Item", AxType.String),
+                    new AxParameter("Index", AxType.Variant,
+                        Optional: true),
+                }),
+                new AxMethod("LoadData", 70, AxType.Boolean, new[]
+                {
+                    new AxParameter("Names",
+                        new AxType(AxVarType.String, IsArray: true,
+                            ElementType: AxType.String)),
+                    new AxParameter("Scores",
+                        new AxType(AxVarType.Long, ByRef: true,
+                            IsArray: true,
+                            ElementType: AxType.Long)),
+                    new AxParameter("Mode",
+                        new AxType(AxVarType.Long,
+                            "ScrollBarsSettings",
+                            EnumName: "ScrollBarsSettings"),
+                        Optional: true, DefaultValue: 3,
+                        HasDefault: true),
+                }),
+                new AxMethod("Configure", 71, AxType.Void, new[]
+                {
+                    new AxParameter("When",
+                        new AxType(AxVarType.Date),
+                        Optional: true,
+                        DefaultValue: new DateTime(2020, 1, 2),
+                        HasDefault: true),
+                    new AxParameter("Price",
+                        new AxType(AxVarType.Currency),
+                        Optional: true, DefaultValue: 1.5m,
+                        HasDefault: true),
+                    new AxParameter("Caption", AxType.String,
+                        Optional: true),
+                    new AxParameter("Enabled2", AxType.Boolean,
+                        Optional: true, DefaultValue: true,
+                        HasDefault: true),
+                }),
+                new AxMethod("SumAll", 72,
+                    new AxType(AxVarType.Double), new[]
+                    {
+                        new AxParameter("Values",
+                            new AxType(AxVarType.Variant,
+                                IsArray: true,
+                                ElementType: AxType.Variant),
+                            IsParamArray: true),
+                    }),
+                new AxMethod("HiddenMethod", 73, AxType.Long,
+                    Hidden: true),
+                new AxMethod("_NewEnum", -4,
+                    new AxType(AxVarType.Unknown), Hidden: true),
+                new AxMethod("GetHelper", 74,
+                    new AxType(AxVarType.Dispatch, "GridHelper")),
+                new AxMethod("Refresh", -550, AxType.Void),
+                new AxMethod("QueryInterface", 0x60000000,
+                    AxType.Long),
+            },
+            Events: new[]
+            {
+                new AxEvent("Click", -600, IsDefault: true),
+                new AxEvent("BeforeEdit", 80, new[]
+                {
+                    new AxParameter("Row", AxType.Long),
+                    new AxParameter("Cancel",
+                        new AxType(AxVarType.Boolean, ByRef: true)),
+                    new AxParameter("Mode",
+                        new AxType(AxVarType.Long, "EditMode",
+                            EnumName: "EditMode")),
+                }),
+                new AxEvent("DataLoaded", 81, new[]
+                {
+                    new AxParameter("Names",
+                        new AxType(AxVarType.String, IsArray: true,
+                            ElementType: AxType.String)),
+                }),
+                new AxEvent("SecretEvent", 82, Hidden: true),
+            },
+            IsControl: true,
+            Constants: new[]
+            {
+                new AxConstant("VersionTag", "8.0", AxType.String,
+                    "_AcmeGrid"),
+            }),
+        new AxCoClass("GridHelper",
+            Guid.Parse("{44444444-4444-4444-4444-444444444444}"),
+            "AcmeGridLib.GridHelper", "_GridHelper",
+            "_GridHelperEvents",
+            Guid.Parse("{55555555-5555-5555-5555-555555555555}"),
+            Properties: new[]
+            {
+                new AxProperty("Title", 1, AxType.String),
+            },
+            Methods: new[]
+            {
+                new AxMethod("Compute", 2, AxType.Long, new[]
+                {
+                    new AxParameter("Value", AxType.Long),
+                    new AxParameter("Scale", AxType.Long,
+                        Optional: true),
+                }),
+            },
+            Events: new[]
+            {
+                new AxEvent("Changed", 3, new[]
+                {
+                    new AxParameter("Value", AxType.Long),
+                }),
+            },
+            IsControl: false),
+    },
+    Enums: new[]
+    {
+        new AxEnum("ScrollBarsSettings", new[]
+        {
+            new AxEnumMember("flexNone", 0),
+            new AxEnumMember("flexHorizontal", 1),
+            new AxEnumMember("flexVertical", 2),
+            new AxEnumMember("flexBoth", 3),
+        }),
+        new AxEnum("EditMode", new[]
+        {
+            new AxEnumMember("emNone", 0),
+            new AxEnumMember("emEdit", 1),
+        }),
+    },
+    Modules: new[]
+    {
+        new AxModule("GridConstants", new[]
+        {
+            new AxConstant("MaxRowsLimit", 1000000, AxType.Long,
+                "GridConstants"),
+            new AxConstant("DefaultCaption", "Grid",
+                AxType.String, "GridConstants"),
+            new AxConstant("StartDate", new DateTime(1999, 6, 1),
+                new AxType(AxVarType.Date), "GridConstants"),
+            new AxConstant("UnitPrice", 2.5m,
+                new AxType(AxVarType.Currency), "GridConstants"),
+        }),
+    },
+    Records: new[]
+    {
+        new AxRecord("CellRange", new[]
+        {
+            new AxRecordField("Row", AxType.Long),
+            new AxRecordField("Col", AxType.Long),
+            new AxRecordField("Caption", AxType.String),
+        }),
+    },
+    Diagnostics: new[] { "fixture note" });
+
+Check("ocx full: rich model JSON round-trip (enums/constants/etc)", () =>
+{
+    var library = RichOcxLibrary();
+    var json = AxTypeLibraryJson.SerializeResult(library);
+    Assert(AxTypeLibraryJson.TryParseResult(json,
+        out var parsed, out var error) && parsed is not null,
+        "round-trip parses: " + error);
+    Assert(parsed!.EnumDefs.Count == 2 &&
+           parsed.FindEnum("ScrollBarsSettings")!.MemberList
+               .Any(m => m.Name == "flexBoth" && m.Value == 3),
+        "enum definitions + values survive");
+    Assert(parsed.ModuleDefs.Count == 1 &&
+           parsed.ModuleDefs[0].Consts.Count == 4 &&
+           parsed.RecordDefs.Count == 1 &&
+           parsed.RecordDefs[0].FieldList.Count == 3 &&
+           parsed.Notes.Contains("fixture note"),
+        "modules/records/diagnostics survive");
+    var grid = parsed.Classes[0];
+    Assert(grid.Consts.Count == 1 &&
+           grid.FindProperty("SecretMode")!.Hidden &&
+           grid.FindProperty("InternalState")!.Restricted &&
+           grid.FindProperty("BoundValue") is
+               { Bindable: true, RequestEdit: true,
+                 DefaultBind: true },
+        "interface constants + hidden/restricted/bindable flags");
+    var names = grid.FindProperty("Names")!.Type;
+    Assert(names.IsArray &&
+           names.ElementType!.Kind == AxVarType.String &&
+           grid.FindProperty("ScrollBars")!.Type.EnumName ==
+               "ScrollBarsSettings",
+        "array element + enum name survive");
+    var configure = grid.FindMethod("Configure")!;
+    Assert(configure.Params[0].DefaultValue is DateTime &&
+           configure.Params[1].DefaultValue is decimal,
+        "Date/Currency defaults survive");
+    Assert(grid.FindMethod("SumAll")!.Params[0].IsParamArray &&
+           !parsed.Classes[1].IsControl,
+        "ParamArray + non-control coclass survive");
+    Assert(parsed.AllConstants.Any(c => c.Name == "flexBoth") &&
+           parsed.AllConstants.Any(c => c.Name == "MaxRowsLimit") &&
+           parsed.AllConstants.Any(c => c.Name == "VersionTag"),
+        "all constants flattened VB6-style");
+});
+
+Check("ocx full: wrapper exposes hidden/enum/array/optional/etc", () =>
+{
+    var library = RichOcxLibrary();
+    var types = AxWrapperGenerator.GenerateTypes(library);
+    var wrapper = AxWrapperGenerator.Generate(
+        library, library.Classes[0]);
+    var helper = AxWrapperGenerator.Generate(
+        library, library.Classes[1]);
+    foreach (var text in new[]
+    {
+        "namespace VB7.ActiveX.Generated.AcmeGridLib",
+        "public enum ScrollBarsSettings",
+        "flexBoth = 3",
+        "public struct CellRange",
+        "public static class GridConstants",
+        "public const int MaxRowsLimit = 1000000;",
+        "public static class Constants",
+        "public const int flexBoth = 3;",
+    })
+        Assert(types.Contains(text), "types contain: " + text);
+    foreach (var text in new[]
+    {
+        // Hidden/restricted generated, browsable-never.
+        "public int SecretMode",
+        "public int InternalState",
+        "public int HiddenMethod()",
+        "EditorBrowsableState.Never",
+        // Enum-typed property + array properties.
+        "public VB7.ActiveX.Generated.AcmeGridLib.ScrollBarsSettings ScrollBars",
+        "public string[] Names",
+        "public int[] Scores",
+        // Extender-adjacent OCX members no longer skipped.
+        "public object DataSource",
+        "public int hWnd",
+        // Indexed + default property indexer.
+        "public string get_CellText(int col, int row = 1)",
+        "public string this[int col, int row]",
+        // Optional: Missing vs typed defaults.
+        "public void AddItem(string item, object index = null)",
+        "index ?? VB7.WinForms.VbAxMissing.Value",
+        "ScrollBarsSettings.flexBoth",
+        "object when = null",
+        "decimal price = 1.5m",
+        "object caption = null",
+        "bool enabled2 = true",
+        // ParamArray, ByRef array, coclass-typed members.
+        "params object[] values",
+        "ref int[] scores",
+        "public VB7.ActiveX.Generated.GridHelper Helper",
+        "public void set_HelperRef(",
+        "public VB7.ActiveX.Generated.GridHelper GetHelper()",
+        // _NewEnum -> IEnumerable, vtable plumbing skipped.
+        "System.Collections.IEnumerable",
+        "GetEnumerator() => GetOcxEnumerator()",
+        // Events: enum/array/hidden.
+        "BeforeEditEventHandler(int row, ref bool cancel, VB7.ActiveX.Generated.AcmeGridLib.EditMode mode)",
+        "DataLoadedEventHandler(string[] names)",
+        "SecretEvent",
+        "public const string VersionTag = \"8.0\";",
+    })
+        Assert(wrapper.Contains(text), "wrapper contains: " + text);
+    Assert(!wrapper.Contains("QueryInterface"),
+        "vtable-only plumbing has no facade member");
+    foreach (var text in new[]
+    {
+        "public sealed class GridHelper : VB7.WinForms.VbComObject",
+        "public GridHelper(object dispatch)",
+        "public static GridHelper Wrap(object? dispatch)",
+        "public string Title",
+        "public int Compute(int value, object scale = null)",
+        "scale ?? VB7.WinForms.VbAxMissing.Value",
+        "protected override object?[]? OnComEvent",
+    })
+        Assert(helper.Contains(text), "helper contains: " + text);
+    Assert(AxWrapperGenerator.CSharpTypeFor(library,
+               library.Classes[0].FindProperty("ScrollBars")!.Type)
+           == "VB7.ActiveX.Generated.AcmeGridLib.ScrollBarsSettings",
+        "CSharpTypeFor resolves enum for codegen");
+});
+
+Check("ocx full: generated wrapper+types+usage compiles (Roslyn)", () =>
+{
+    var library = RichOcxLibrary();
+    var usage = """
+        using VB7.ActiveX.Generated;
+        using VB7.ActiveX.Generated.AcmeGridLib;
+        static class Use
+        {
+            static void M(AxAcmeGrid grid)
+            {
+                grid.ScrollBars = ScrollBarsSettings.flexBoth;
+                string[] names = grid.Names;
+                int[] scores = grid.Scores;
+                grid.LoadData(names, ref scores);
+                grid.AddItem("x");
+                grid.AddItem("y", 2);
+                grid.Configure();
+                grid.Configure(caption: "hi");
+                double total = grid.SumAll(1, 2.5, "3");
+                grid.get_CellText(0, 1);
+                grid[0, 1] = "cell";
+                int secret = grid.SecretMode;
+                int hidden = grid.HiddenMethod();
+                GridHelper helper = grid.GetHelper();
+                helper.Title = "t";
+                int computed = helper.Compute(3);
+                grid.Helper = helper;
+                grid.set_HelperRef(helper);
+                foreach (var item in grid) { }
+                grid.BeforeEdit += (int row, ref bool cancel,
+                    EditMode mode) => { cancel = mode == EditMode.emEdit; };
+                grid.DataLoaded += (string[] loaded) => { };
+                bool pages = grid.HasOcxPropertyPages;
+                grid.AmbientUserMode = false;
+                grid.AmbientBackColor = unchecked((int)0x80000005);
+                grid.NotifyAmbientPropertyChange();
+                object? late = grid.CallMember("SecretMode",
+                    System.Array.Empty<object?>());
+                grid.SetMember("Rows", 10);
+                object? byId = grid.GetMemberByDispId(13);
+                byte[]? blob = grid.SaveOcxBlob();
+                var range = new CellRange { Row = 1, Col = 2 };
+                int limit = Constants.MaxRowsLimit;
+                int both = Constants.flexBoth;
+                System.DateTime start = Constants.StartDate;
+            }
+        }
+        """;
+    var code = usage + AxWrapperGenerator.GenerateLibrary(library);
+    var refDir = VbCompiler.FindWindowsDesktopRefDir();
+    Assert(refDir is not null, "WindowsDesktop ref pack found");
+    var references = new List<Microsoft.CodeAnalysis.MetadataReference>();
+    foreach (var path in ((string)AppContext.GetData(
+                 "TRUSTED_PLATFORM_ASSEMBLIES")!)
+             .Split(Path.PathSeparator))
+        references.Add(Microsoft.CodeAnalysis.MetadataReference
+            .CreateFromFile(path));
+    foreach (var dll in Directory.GetFiles(refDir!, "*.dll"))
+        references.Add(Microsoft.CodeAnalysis.MetadataReference
+            .CreateFromFile(dll));
+    foreach (var name in new[] { "VB7.WinForms.dll",
+                                 "VB7.Runtime.dll" })
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, name);
+        Assert(File.Exists(path), name + " next to IdeCheck");
+        references.Add(Microsoft.CodeAnalysis.MetadataReference
+            .CreateFromFile(path));
+    }
+    var compilation = Microsoft.CodeAnalysis.CSharp
+        .CSharpCompilation.Create("RichOcxWrapper",
+            new[] { Microsoft.CodeAnalysis.CSharp
+                .CSharpSyntaxTree.ParseText(code) },
+            references,
+            new Microsoft.CodeAnalysis.CSharp
+                .CSharpCompilationOptions(
+                    Microsoft.CodeAnalysis.OutputKind
+                        .DynamicallyLinkedLibrary));
+    using var stream = new MemoryStream();
+    var result = compilation.Emit(stream);
+    var errors = result.Diagnostics
+        .Where(d => d.Severity ==
+            Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
+        .Select(d => d.ToString()).ToList();
+    Assert(result.Success && errors.Count == 0,
+        "wrapper compiles: " + string.Join(" | ", errors.Take(5)));
+});
+
+Check("ocx full: frx bag round-trips every Variant type", () =>
+{
+    var bag = new FrxPropertyBag();
+    bag.Set("Bool", FrxValue.OfBool(true));
+    bag.Set("Short", FrxValue.OfShort(-5));
+    bag.Set("Long", FrxValue.OfLong(123456));
+    bag.Set("Byte", FrxValue.OfByte(200));
+    bag.Set("Single", FrxValue.OfSingle(1.25f));
+    bag.Set("Double", FrxValue.OfDouble(-2.5));
+    bag.Set("Text", FrxValue.OfString("hello"));
+    bag.Set("When", FrxValue.OfDate(new DateTime(2024, 3, 4, 5, 6, 7)));
+    bag.Set("Money", FrxValue.OfCurrency(12.3456m));
+    bag.Set("Dec", FrxValue.OfDecimal(123.456m));
+    bag.Set("Color", FrxValue.OfColor(unchecked((int)0x80000005)));
+    bag.Set("Mode", FrxValue.OfEnum(3, "ScrollBarsSettings"));
+    bag.Set("Big", FrxValue.OfInt64(5000000000L));
+    bag.Set("Empty", FrxValue.OfEmpty());
+    bag.Set("Null", FrxValue.OfNull());
+    bag.Set("Names", FrxValue.OfArray(AxVarType.String,
+        new object?[] { "a", "b" }));
+    bag.Set("Scores", FrxValue.OfArray(AxVarType.Long,
+        new object?[] { 1, 2, 3 }));
+    bag.Set("Picture", FrxValue.OfOpaque(
+        new byte[] { 1, 2, 3, 4 }, "Picture"));
+    var parsed = FrxPropertyBag.TryParse(bag.ToBytes());
+    Assert(parsed is not null && parsed.Entries.Count == 18,
+        "bag parses with all entries");
+    Assert(Equals(parsed!.Find("Bool")!.Value, true) &&
+           Equals(parsed.Find("Short")!.Value, (short)-5) &&
+           Equals(parsed.Find("Text")!.Value, "hello") &&
+           Equals(parsed.Find("When")!.Value,
+               new DateTime(2024, 3, 4, 5, 6, 7)) &&
+           Equals(parsed.Find("Money")!.Value, 12.3456m) &&
+           Equals(parsed.Find("Dec")!.Value, 123.456m) &&
+           Equals(parsed.Find("Big")!.Value, 5000000000L),
+        "scalar values round-trip");
+    var mode = parsed.Find("Mode")!;
+    Assert(Equals(mode.Value, 3) &&
+           mode.TypeName == "ScrollBarsSettings",
+        "enum value + type name round-trip");
+    var names = parsed.Find("Names")!;
+    Assert(names.IsArray &&
+           ((object?[])names.Value!).SequenceEqual(
+               new object?[] { "a", "b" }),
+        "string array round-trips");
+    var picture = parsed.Find("Picture")!;
+    Assert(((byte[])picture.Value!).SequenceEqual(
+               new byte[] { 1, 2, 3, 4 }) &&
+           picture.TypeName == "Picture",
+        "picture blob round-trips");
+    // VB7PB1 bags (previous format) still parse.
+    using var ms = new MemoryStream();
+    using (var writer = new BinaryWriter(ms,
+               System.Text.Encoding.UTF8, leaveOpen: true))
+    {
+        writer.Write(System.Text.Encoding.ASCII.GetBytes("VB7PB1"));
+        writer.Write((ushort)1);
+        var nameBytes = System.Text.Encoding.UTF8.GetBytes("Rows");
+        writer.Write((ushort)nameBytes.Length);
+        writer.Write(nameBytes);
+        writer.Write((ushort)AxVarType.Long);
+        writer.Write(42);
+    }
+    var v1 = FrxPropertyBag.TryParse(ms.ToArray());
+    Assert(v1 is not null &&
+           Equals(v1.Find("Rows")!.Value, 42),
+        "VB7PB1 bag still parses");
+});
+
+Check("ocx full: frx bridge keeps font block/enum/date/blob", () =>
+{
+    var library = RichOcxLibrary();
+    var grid = new FrmControl("AcmeGridLib.AcmeGrid", "grid1");
+    grid.SetProperty("Rows", FrmValue.Number.Of(9));
+    grid.SetProperty("ScrollBars", FrmValue.Number.Of(3));
+    grid.Properties.Add(new FrmProperty("Font")
+    {
+        SubProperties = new List<FrmProperty>
+        {
+            new("Name", new FrmValue.String("Arial")),
+            new("Size", FrmValue.Number.Of(10)),
+            new("Bold", FrmValue.Number.OfBool(true)),
+        },
+    });
+    grid.SetProperty("Picture",
+        new FrmValue.FrxReference("Form1.frx", "0000"));
+    var bag = FrxPropertyBag.FromControl(grid, library.Classes[0],
+        _ => new byte[] { 9, 8, 7 });
+    Assert(bag.Find("ScrollBars")!.TypeName ==
+               "ScrollBarsSettings",
+        "enum design value keeps enum name");
+    Assert(bag.Find("Font") is not null &&
+           bag.Find("Picture") is not null,
+        "font block + picture blob captured, not dropped");
+    var restored = new FrmControl("AcmeGridLib.AcmeGrid", "grid1");
+    FrxPropertyBag.TryParse(bag.ToBytes())!
+        .ApplyToControl(restored);
+    Assert(restored.GetInt("Rows") == 9 &&
+           restored.GetInt("ScrollBars") == 3,
+        "scalars restore");
+    var font = restored.GetProperty("Font");
+    Assert(font is { IsBlock: true } &&
+           font.GetSubString("Name") == "Arial",
+        "font BeginProperty block restores");
+});
+
 
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;

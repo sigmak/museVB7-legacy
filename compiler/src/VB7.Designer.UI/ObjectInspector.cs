@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Drawing.Design;
 using VB7.Compiler;
 
 namespace VB7.Designer;
@@ -306,7 +308,22 @@ public sealed class ObjectInspector : Panel
             name.Contains(filter, StringComparison.OrdinalIgnoreCase);
 
         var rows = _session.GetPropertyRows(control)
-            .Where(r => Matches(r.Descriptor.Name)).ToList();
+            .Where(r => Matches(r.Descriptor.Name) ||
+                        Matches(r.Descriptor.EffectiveCategory) ||
+                        (r.Descriptor.Description is { } d &&
+                         Matches(d)) ||
+                        (r.Descriptor.TypeName is { } t &&
+                         Matches(t))).ToList();
+        // Category groups: the classic five first, then every
+        // other Category attribute value the control declares
+        // (custom categories are shown, never dropped).
+        var categories = CategoryOrder
+            .Concat(rows.Select(r => r.Descriptor.EffectiveCategory)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(c => !CategoryOrder.Contains(c,
+                    StringComparer.OrdinalIgnoreCase))
+                .OrderBy(c => c, StringComparer.OrdinalIgnoreCase))
+            .ToList();
 
         // Name first, ungrouped (Delphi puts it in the header area;
         // keeping the row makes rename discoverable).
@@ -319,7 +336,7 @@ public sealed class ObjectInspector : Panel
             row.Cells[1].Style.Font = Theme.UiBold;
         }
 
-        foreach (var category in CategoryOrder)
+        foreach (var category in categories)
         {
             var inCategory = rows
                 .Where(r => r.Descriptor.EffectiveCategory == category)
@@ -360,15 +377,35 @@ public sealed class ObjectInspector : Panel
                 if (!property.IsSet || !property.Enabled)
                     row.Cells[0].Style.ForeColor = Theme.Muted;
                 row.Cells[1] = ValueCell(property);
+                if (property.Descriptor.Description is { } description)
+                    row.Cells[1].ToolTipText = description;
                 if (!property.Enabled)
                 {
-                    // Greyed (Anchors while Dock is set): visible
-                    // but not editable, with the reason as tooltip.
+                    // Greyed (Anchors while Dock is set, read-only /
+                    // indexed / Shared custom members): visible but
+                    // not editable, with the reason as tooltip.
                     row.Cells[1].ReadOnly = true;
                     row.Cells[1].Style.ForeColor = Theme.Muted;
+                    if (isAnchors)
+                        row.Cells[1].ToolTipText =
+                            "Dock overrides Anchors. Set Dock to " +
+                            "None to use anchors.";
+                }
+                if (property.Descriptor.Kind is
+                    PropertyKind.Complex or PropertyKind.Collection)
+                {
+                    row.Cells[1].Style.WrapMode =
+                        DataGridViewTriState.True;
+                    var lines = property.Text.Split('\n').Length;
+                    if (lines > 1)
+                        row.Height = Math.Min(23 * lines, 92);
                     row.Cells[1].ToolTipText =
-                        "Dock overrides Anchors. Set Dock to None " +
-                        "to use anchors.";
+                        (row.Cells[1].ToolTipText is { Length: > 0 } tip
+                            ? tip + "\n" : "") +
+                        "Double-click to edit" +
+                        (property.Descriptor.EditorTypeName is not null
+                            ? " with the control's own editor."
+                            : ".");
                 }
                 else if (isAnchors)
                 {
@@ -449,7 +486,7 @@ public sealed class ObjectInspector : Panel
                 else if (descriptor.Choices is not null)
                 {
                     for (var i = 0; i < descriptor.Choices.Length; i++)
-                        cell.Items.Add(descriptor.ChoiceText(i));
+                        cell.Items.Add(descriptor.ChoiceItemText(i));
                 }
                 if (!cell.Items.Contains(property.Text))
                     cell.Items.Add(property.Text);
@@ -629,7 +666,8 @@ public sealed class ObjectInspector : Panel
         else if (descriptor?.Kind == PropertyKind.Font)
         {
             using var dialog = new FontDialog { ShowEffects = true };
-            var font = control.GetProperty("Font");
+            var font = control.GetProperty(
+                descriptor.EffectiveStorageName);
             if (font is { IsBlock: true })
             {
                 var style = FontStyle.Regular;
@@ -652,11 +690,319 @@ public sealed class ObjectInspector : Panel
             if (dialog.ShowDialog(FindForm()) == DialogResult.OK)
             {
                 var chosen = dialog.Font;
-                _session.SetFont(control, chosen.Name, chosen.Size,
-                    chosen.Bold, chosen.Italic, chosen.Underline,
-                    chosen.Strikeout);
+                _session.SetFont(control,
+                    descriptor.EffectiveStorageName, chosen.Name,
+                    chosen.Size, chosen.Bold, chosen.Italic,
+                    chosen.Underline, chosen.Strikeout);
             }
         }
+        else if (descriptor is { ReadOnly: false } &&
+                 descriptor.Kind is PropertyKind.Complex or
+                     PropertyKind.Collection)
+        {
+            EditComplexProperty(control, descriptor);
+        }
+    }
+
+    /// <summary>Double-click editor for complex/collection custom
+    /// properties: the control's own UITypeEditor when it declares
+    /// one (Editor attribute), an image/icon file picker for those
+    /// types, else a multiline text editor over the invariant
+    /// string / item list. The result goes back through
+    /// SetPropertyFromText, so storage stays the codec form.</summary>
+    private void EditComplexProperty(FrmControl control,
+        PropertyDescriptor descriptor)
+    {
+        if (_session is null) return;
+        var row = _session.GetPropertyRows(control)
+            .FirstOrDefault(r => r.Descriptor.Name.Equals(
+                descriptor.Name, StringComparison.OrdinalIgnoreCase));
+        var current = row is { IsSet: true } ? row.Text : "";
+
+        // Image/Icon/Cursor properties store a file path.
+        var typeName = descriptor.TypeName is { } t
+            ? CustomValueCodec.UnwrapNullable(t) : "";
+        if (typeName is "System.Drawing.Image" or
+            "System.Drawing.Bitmap" or "System.Drawing.Icon" or
+            "System.Windows.Forms.Cursor")
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Title = $"{descriptor.Name} for {control.Name}",
+                Filter = typeName.EndsWith("Icon")
+                    ? "Icon files (*.ico)|*.ico|All files (*.*)|*.*"
+                    : "Image files (*.png;*.jpg;*.bmp;*.gif)|" +
+                      "*.png;*.jpg;*.jpeg;*.bmp;*.gif|All files (*.*)|*.*",
+                CheckFileExists = true,
+            };
+            if (dialog.ShowDialog(FindForm()) == DialogResult.OK)
+                ApplyEditedText(control, descriptor, dialog.FileName);
+            return;
+        }
+
+        if (descriptor.EditorTypeName is not null &&
+            TryUiTypeEditor(control, descriptor, current)
+                is { } edited)
+        {
+            ApplyEditedText(control, descriptor, edited);
+            return;
+        }
+
+        using var form = new Form
+        {
+            Text = $"{control.Name}.{descriptor.Name}" +
+                   (descriptor.TypeName is { } tn
+                       ? "  (" + CustomValueCodec.CSharpTypeName(tn) + ")"
+                       : ""),
+            Width = 460,
+            Height = 360,
+            StartPosition = FormStartPosition.CenterParent,
+            Font = Theme.Ui,
+            BackColor = Theme.Surface,
+        };
+        var hint = new Label
+        {
+            Dock = DockStyle.Top,
+            Height = 34,
+            Text = descriptor.Kind == PropertyKind.Collection
+                ? "One item per line. [] = empty collection, " +
+                  "(none) = Nothing, empty = reset to default."
+                : "Invariant-culture value (TypeConverter string). " +
+                  "(none) = Nothing, empty = reset to default.",
+            ForeColor = Theme.Muted,
+            Padding = new Padding(8, 6, 8, 0),
+        };
+        var editor = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ScrollBars = ScrollBars.Both,
+            Text = current.Replace("\n", "\r\n"),
+            Font = new Font("Consolas", 9.5f),
+        };
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 42,
+            FlowDirection = FlowDirection.RightToLeft,
+            Padding = new Padding(8),
+        };
+        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK };
+        var cancel = new Button
+        {
+            Text = "Cancel", DialogResult = DialogResult.Cancel,
+        };
+        buttons.Controls.Add(ok);
+        buttons.Controls.Add(cancel);
+        form.Controls.Add(editor);
+        form.Controls.Add(buttons);
+        form.Controls.Add(hint);
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+        if (form.ShowDialog(FindForm()) == DialogResult.OK)
+            ApplyEditedText(control, descriptor,
+                editor.Text.Replace("\r\n", "\n"));
+    }
+
+    private void ApplyEditedText(FrmControl control,
+        PropertyDescriptor descriptor, string text)
+    {
+        if (_session is null) return;
+        try
+        {
+            _session.SetPropertyFromText(control, descriptor.Name, text);
+        }
+        catch (Exception ex) when (ex is FormatException or
+                                   ArgumentException)
+        {
+            MessageBox.Show(FindForm(), ex.Message, "VB7 Designer",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            RefreshPropertyGrid();
+        }
+    }
+
+    // Custom assemblies loaded for UITypeEditor instantiation, one
+    // collectible context per directory (same policy as the canvas).
+    private static readonly Dictionary<string,
+        System.Runtime.Loader.AssemblyLoadContext> EditorContexts =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Run the property's declared UITypeEditor (Windows
+    /// runtime path; compile-checked headless). Returns the edited
+    /// invariant text, or null when the editor cannot be created /
+    /// the user cancelled — the caller falls back to text editing.
+    /// The editor receives a fresh instance of the control type as
+    /// its context instance (the canvas owns the live visual).</summary>
+    private string? TryUiTypeEditor(FrmControl control,
+        PropertyDescriptor descriptor, string current)
+    {
+        try
+        {
+            var info = _session?.CustomInfoFor(control);
+            if (info?.AssemblyPath is not { } path ||
+                !File.Exists(path) ||
+                descriptor.EditorTypeName is not { } editorName)
+                return null;
+            var directory = Path.GetDirectoryName(
+                Path.GetFullPath(path))!;
+            if (!EditorContexts.TryGetValue(directory, out var context))
+            {
+                context = new EditorLoadContext(directory);
+                EditorContexts[directory] = context;
+            }
+            System.Reflection.Assembly assembly;
+            using (var stream = File.OpenRead(path))
+                assembly = context.LoadFromStream(stream);
+            var editorType = FindEditorType(context, assembly,
+                editorName, directory);
+            if (editorType is null ||
+                Activator.CreateInstance(editorType) is not UITypeEditor
+                    editor)
+                return null;
+            var controlType = assembly.GetType(info.FullTypeName);
+            var instance = controlType is null
+                ? null : Activator.CreateInstance(controlType);
+            var propertyDescriptor = instance is null
+                ? null
+                : TypeDescriptor.GetProperties(instance)
+                    .Find(descriptor.Name, ignoreCase: true);
+            var propertyType = propertyDescriptor?.PropertyType ??
+                               typeof(string);
+            var converter = propertyDescriptor?.Converter ??
+                            TypeDescriptor.GetConverter(propertyType);
+            object? value = current.Length == 0 ||
+                            CustomValueCodec.IsNothingText(current)
+                ? null
+                : converter.CanConvertFrom(typeof(string))
+                    ? converter.ConvertFromInvariantString(current)
+                    : current;
+            var services = new EditorServices(FindForm());
+            var editorContext = new EditorContext(instance,
+                propertyDescriptor, services);
+            var result = editor.EditValue(editorContext, services, value);
+            if (result is null) return "(none)";
+            if (descriptor.Kind == PropertyKind.Collection &&
+                result is System.Collections.IEnumerable items &&
+                result is not string)
+                return string.Join("\n", items.Cast<object?>()
+                    .Select(item => item?.ToString() ?? ""));
+            if (result is Color color)
+                return color.IsNamedColor
+                    ? color.Name
+                    : $"#{color.A:X2}{color.R:X2}{color.G:X2}{color.B:X2}";
+            return converter.CanConvertTo(typeof(string))
+                ? converter.ConvertToInvariantString(result)
+                : result.ToString();
+        }
+        catch
+        {
+            return null; // fall back to the text editor
+        }
+    }
+
+    private static Type? FindEditorType(
+        System.Runtime.Loader.AssemblyLoadContext context,
+        System.Reflection.Assembly assembly, string editorName,
+        string directory)
+    {
+        var name = editorName.Replace('+', '.');
+        var type = assembly.GetType(name) ??
+                   Type.GetType(name + ", System.Windows.Forms") ??
+                   Type.GetType(name + ", System.Drawing.Design") ??
+                   Type.GetType(name + ", System.Design");
+        if (type is not null) return type;
+        // Design-time editor assemblies sit next to the control
+        // assembly (Foo.Design.dll and friends): probe siblings.
+        foreach (var dll in Directory.GetFiles(directory, "*.dll"))
+        {
+            try
+            {
+                System.Reflection.Assembly sibling;
+                using (var stream = File.OpenRead(dll))
+                    sibling = context.LoadFromStream(stream);
+                if (sibling.GetType(name) is { } found) return found;
+            }
+            catch { /* not a loadable design assembly */ }
+        }
+        return null;
+    }
+
+    private sealed class EditorLoadContext
+        : System.Runtime.Loader.AssemblyLoadContext
+    {
+        private readonly string _directory;
+        public EditorLoadContext(string directory)
+            : base("VB7Editor:" + directory, isCollectible: true) =>
+            _directory = directory;
+
+        protected override System.Reflection.Assembly? Load(
+            System.Reflection.AssemblyName name)
+        {
+            var candidate = Path.Combine(_directory, name.Name + ".dll");
+            if (!File.Exists(candidate)) return null;
+            using var stream = File.OpenRead(candidate);
+            return LoadFromStream(stream);
+        }
+    }
+
+    private sealed class EditorServices :
+        IServiceProvider, System.Windows.Forms.Design.IWindowsFormsEditorService
+    {
+        private readonly Form? _owner;
+        private Form? _dropDown;
+
+        public EditorServices(Form? owner) => _owner = owner;
+
+        public object? GetService(Type serviceType) =>
+            serviceType == typeof(System.Windows.Forms.Design.IWindowsFormsEditorService)
+                ? this : null;
+
+        public DialogResult ShowDialog(Form dialog) =>
+            dialog.ShowDialog(_owner);
+
+        public void DropDownControl(Control control)
+        {
+            _dropDown = new Form
+            {
+                FormBorderStyle = FormBorderStyle.None,
+                StartPosition = FormStartPosition.Manual,
+                ShowInTaskbar = false,
+                Size = control.Size,
+            };
+            control.Dock = DockStyle.Fill;
+            _dropDown.Controls.Add(control);
+            _dropDown.Deactivate += (_, _) => CloseDropDown();
+            _dropDown.Show(_owner);
+        }
+
+        public void CloseDropDown()
+        {
+            _dropDown?.Close();
+            _dropDown = null;
+        }
+    }
+
+    private sealed class EditorContext : ITypeDescriptorContext
+    {
+        private readonly IServiceProvider _services;
+
+        public EditorContext(object? instance,
+            System.ComponentModel.PropertyDescriptor? property,
+            IServiceProvider services)
+        {
+            Instance = instance;
+            PropertyDescriptor = property;
+            _services = services;
+        }
+
+        public IContainer? Container => null;
+        public object? Instance { get; }
+        public System.ComponentModel.PropertyDescriptor?
+            PropertyDescriptor { get; }
+        public object? GetService(Type serviceType) =>
+            _services.GetService(serviceType);
+        public bool OnComponentChanging() => true;
+        public void OnComponentChanged() { }
     }
 
     private void RefreshEventGrid()
@@ -668,13 +1014,25 @@ public sealed class ObjectInspector : Panel
         {
             if (filter.Length > 0 &&
                 !row.Descriptor.Name.Contains(filter,
-                    StringComparison.OrdinalIgnoreCase))
+                    StringComparison.OrdinalIgnoreCase) &&
+                !row.Descriptor.Parameters.Contains(filter,
+                    StringComparison.OrdinalIgnoreCase) &&
+                !(row.Descriptor.Description?.Contains(filter,
+                    StringComparison.OrdinalIgnoreCase) ?? false))
                 continue;
             var index = _eventGrid.Rows.Add(
                 row.Descriptor.Name + (row.Descriptor.IsDefault ? " ★" : ""),
                 row.HandlerName,
                 row.Exists ? "●" : "");
             _eventGrid.Rows[index].Tag = row;
+            _eventGrid.Rows[index].Cells[0].ToolTipText =
+                row.Descriptor.Name + "(" +
+                row.Descriptor.Parameters + ")" +
+                (row.Descriptor.Description is { } description
+                    ? "\n" + description : "") +
+                (row.Descriptor.Browsable
+                    ? "" : "\n(Browsable = False in the original; " +
+                           "shown because VB7 does not hide members.)");
             if (row.Exists)
             {
                 _eventGrid.Rows[index].Cells[1].Style.Font = Theme.UiBold;
