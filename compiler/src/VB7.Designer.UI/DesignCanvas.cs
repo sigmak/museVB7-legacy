@@ -19,9 +19,19 @@ namespace VB7.Designer;
 // the type-library model is known, the OCX is registered, and its
 // bitness matches this process; otherwise a labeled placeholder
 // with the reason plus a guidance banner (never a crash).
+//
+// Mouse ownership: a real OCX (and any designed visual with inner
+// windows) receives mouse messages on its own child window, never
+// on the wrapper the canvas wired handlers to — fpSpread displayed
+// and resized but could not be drag-moved (2026-12-14). Like the
+// VS/Delphi designers, the canvas owns the mouse at design time:
+// an Application message filter intercepts messages aimed at
+// foreign child windows of designed visuals and routes them to
+// the gesture handlers, swallowing the originals so the control
+// stays inert. Policy: CanvasMouseRouting (Designer.Core).
 // ---------------------------------------------------------------------
 
-public sealed class DesignCanvas : Panel
+public sealed class DesignCanvas : Panel, IMessageFilter
 {
     private DesignerSession _session;
     private double _zoom = 1.0;
@@ -40,13 +50,11 @@ public sealed class DesignCanvas : Panel
         _grips = new();
     private readonly List<Panel> _guides = new();
 
-    // Drag state.
-    private bool _dragging;
-    private bool _resizing;
-    private bool _rubberBand;
-    private Point _dragStartPx;          // in client coordinates
-    private TwipRect _dragStartBounds;    // primary control, twips
-    private string _resizeHandle = "";    // "nw","n","ne","e","se","s","sw","w"
+    // Drag state: one gesture at a time (move / resize /
+    // rubber-band), start point+bounds captured at Begin.
+    // State machine + mouse routing policy: CanvasMouseRouting
+    // (Designer.Core, headless-tested).
+    private readonly CanvasGestureMachine _gesture = new();
     private Panel? _rubberPanel;
     // Bounds of every selected control at gesture start, so Esc
     // can restore the exact pre-gesture layout (move or resize).
@@ -66,6 +74,10 @@ public sealed class DesignCanvas : Panel
     /// <summary>Double-click on a control: create/open its default
     /// event handler (MainForm shows the code).</summary>
     public event Action<FrmControl, string>? HandlerRequested;
+
+    /// <summary>Context-menu "Properties": the shell focuses the
+    /// Object Inspector for this control.</summary>
+    public event Action<FrmControl>? PropertiesRequested;
 
     /// <summary>OCX hosting attempt results (hosted real control /
     /// placeholder + specific reason / activation failure). The IDE
@@ -114,7 +126,299 @@ public sealed class DesignCanvas : Panel
             e.Effect = e.Data?.GetDataPresent(typeof(PaletteItem)) == true
                 ? DragDropEffects.Copy : DragDropEffects.None;
         DragDrop += OnPaletteDrop;
+        // Intercept mouse messages aimed at foreign child windows
+        // of designed visuals (the real OCX window inside
+        // VbAxHost, inner parts of custom/.NET controls): they
+        // never reach the visual's MouseDown/Move/Up handlers, so
+        // without this the control eats select/drag/double-click.
+        Application.AddMessageFilter(this);
         Rebuild();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) Application.RemoveMessageFilter(this);
+        base.Dispose(disposing);
+    }
+
+    // ---- foreign-child mouse interception ------------------------------
+    //
+    // Routing policy (which messages, swallow or pass) is
+    // CanvasMouseRouting.Decide in Designer.Core; this is only the
+    // Win32 translation. Messages to a designed visual itself, to
+    // designer surfaces/adornments, or outside this canvas pass
+    // through untouched, so standard controls keep their existing
+    // handler path and nothing double-fires.
+
+    private const int WmMouseMove = 0x0200;
+    private const int WmLButtonDown = 0x0201;
+    private const int WmLButtonUp = 0x0202;
+    private const int WmLButtonDblClk = 0x0203;
+    private const int WmRButtonDown = 0x0204;
+    private const int WmRButtonUp = 0x0205;
+    private const int WmMouseWheel = 0x020A;
+    private const int WmContextMenu = 0x007B;
+    private const int MkLButton = 0x0001;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsChild(IntPtr parent, IntPtr child);
+
+    bool IMessageFilter.PreFilterMessage(ref Message m)
+    {
+        var kind = m.Msg switch
+        {
+            WmMouseMove => DesignerMouseMessage.Move,
+            WmLButtonDown => DesignerMouseMessage.LeftDown,
+            WmLButtonUp => DesignerMouseMessage.LeftUp,
+            WmLButtonDblClk => DesignerMouseMessage.LeftDoubleClick,
+            WmRButtonDown => DesignerMouseMessage.RightDown,
+            WmRButtonUp => DesignerMouseMessage.RightUp,
+            WmMouseWheel => DesignerMouseMessage.Wheel,
+            WmContextMenu => DesignerMouseMessage.ContextMenu,
+            _ => DesignerMouseMessage.Other,
+        };
+        if (kind == DesignerMouseMessage.Other) return false;
+        if (FindForeignChildOwner(m.HWnd) is not { } owner)
+            return false; // not ours: normal delivery
+        var (control, visual) = owner;
+        var action = CanvasMouseRouting.Decide(kind,
+            DesignerMouseTarget.ForeignChildWindow, _gesture.IsActive);
+        switch (action)
+        {
+            case DesignerMouseAction.PassThrough:
+                return false;
+            case DesignerMouseAction.Swallow:
+                return true;
+            case DesignerMouseAction.DesignerDoubleClick:
+                RequestDefaultHandler(control);
+                return true;
+            case DesignerMouseAction.DesignerContextMenu:
+                // Right-down selects + shows the menu; the paired
+                // WM_CONTEXTMENU is swallowed (already shown).
+                if (kind == DesignerMouseMessage.RightDown)
+                    ShowDesignerContextMenu(control, visual);
+                return true;
+            default: // DesignerGesture
+                var point = visual.PointToClient(MousePosition);
+                switch (kind)
+                {
+                    case DesignerMouseMessage.LeftDown:
+                        OnControlMouseDown(control,
+                            new MouseEventArgs(MouseButtons.Left, 1,
+                                point.X, point.Y, 0), visual);
+                        break;
+                    case DesignerMouseMessage.Move:
+                        var buttons =
+                            (m.WParam.ToInt64() & MkLButton) != 0
+                                ? MouseButtons.Left
+                                : MouseButtons.None;
+                        OnMouseMove(visual,
+                            new MouseEventArgs(buttons, 0,
+                                point.X, point.Y, 0));
+                        // The cursor belongs to the foreign window
+                        // under the mouse, not the visual: apply the
+                        // hover/resize cursor the gesture logic set.
+                        Cursor.Current = visual.Cursor;
+                        break;
+                    case DesignerMouseMessage.LeftUp:
+                        OnMouseUp(visual,
+                            new MouseEventArgs(MouseButtons.Left, 1,
+                                point.X, point.Y, 0));
+                        break;
+                }
+                return true;
+        }
+    }
+
+    /// <summary>The designed control owning the foreign child
+    /// window <paramref name="hwnd"/> (innermost visual containing
+    /// it), or null when the message is not aimed inside a designed
+    /// visual's foreign child — including when it is aimed at a
+    /// designed visual itself (nested designed controls included),
+    /// whose own handlers must get it.</summary>
+    private (FrmControl Control, Control Visual)?
+        FindForeignChildOwner(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+        (FrmControl, Control)? best = null;
+        var bestArea = long.MaxValue;
+        foreach (var (control, visual) in _visuals)
+        {
+            if (!visual.IsHandleCreated) continue;
+            if (visual.Handle == hwnd) return null; // designed visual
+            if (!IsChild(visual.Handle, hwnd)) continue;
+            // Innermost owner wins (OCX inside a Frame: the OCX,
+            // not the frame). Area is a reliable depth proxy here:
+            // a nested visual is smaller than its container.
+            var area = (long)visual.Width * visual.Height;
+            if (area < bestArea)
+            {
+                bestArea = area;
+                best = (control, visual);
+            }
+        }
+        return best;
+    }
+
+    /// <summary>Right-click on a designed control (possibly via
+    /// its foreign child window — the message filter routes it
+    /// here, so it works over a real AxHost): select it (keeping
+    /// an existing multi-selection it belongs to) and show the
+    /// designer popup menu. Menu shape per control kind is
+    /// DesignerContextMenu.Build (Designer.Core, tested); OCX
+    /// entries open the control's property pages / execute its
+    /// verbs. The control's own menu never shows at design
+    /// time.</summary>
+    private void ShowDesignerContextMenu(FrmControl control,
+        Control? visual)
+    {
+        if (!_session.IsSelected(control))
+            _session.Select(control);
+        Focus();
+        var kind = control.IsForm
+            ? DesignerMenuTargetKind.Form
+            : control.IsMenu
+                ? DesignerMenuTargetKind.Menu
+                : CustomControlType.IsCustom(control.TypeName)
+                    ? DesignerMenuTargetKind.Custom
+                    : CustomControlType.IsExternalOcxType(
+                          control.TypeName)
+                        ? DesignerMenuTargetKind.Ocx
+                        : DesignerMenuTargetKind.Standard;
+        var host = visual as VbAxHost;
+        var hasPages = false;
+        IReadOnlyList<OcxVerbInfo> verbs = Array.Empty<OcxVerbInfo>();
+        if (host is not null && _session.Selection.Count <= 1)
+        {
+            try
+            {
+                hasPages = host.HasOcxPropertyPages;
+                verbs = host.GetOcxVerbs()
+                    .Select(v => new OcxVerbInfo(v.VerbId, v.Name,
+                        v.Enabled, v.Checked)).ToList();
+            }
+            catch (Exception ex) when (
+                ex is InvalidOperationException or
+                System.Runtime.InteropServices.COMException)
+            {
+                // Broken OCX: menu without its entries, designer up.
+                LogOcxOnce(control.Name + "\nverbs",
+                    $"ActiveX: {control.Name} verb enumeration " +
+                    $"failed: {ex.Message}");
+            }
+        }
+        var canPaste = false;
+        try
+        {
+            canPaste = Clipboard.ContainsText() &&
+                DesignerSession.IsClipboardText(Clipboard.GetText());
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            // Clipboard busy: Paste just stays disabled.
+        }
+        var model = DesignerContextMenu.Build(kind,
+            _session.Selection.Count, canPaste,
+            locked: _session.Selection.Any(c => _session.IsLocked(c)),
+            hasPages, verbs);
+        var menu = new ContextMenuStrip { Font = Theme.Ui };
+        foreach (var entry in model)
+        {
+            if (entry.Command == DesignerMenuCommand.Separator)
+            {
+                menu.Items.Add(new ToolStripSeparator());
+                continue;
+            }
+            var item = new ToolStripMenuItem(entry.Text)
+            {
+                Enabled = entry.Enabled,
+                Checked = entry.Checked,
+                ShortcutKeyDisplayString = entry.Command switch
+                {
+                    DesignerMenuCommand.Cut => "Ctrl+X",
+                    DesignerMenuCommand.Copy => "Ctrl+C",
+                    DesignerMenuCommand.Paste => "Ctrl+V",
+                    DesignerMenuCommand.Delete => "Del",
+                    _ => "",
+                },
+            };
+            var captured = entry;
+            item.Click += (_, _) =>
+                ExecuteMenuCommand(captured, control, host);
+            menu.Items.Add(item);
+        }
+        menu.Closed += (_, _) => menu.Dispose();
+        menu.Show(MousePosition);
+    }
+
+    private void ExecuteMenuCommand(DesignerMenuItem entry,
+        FrmControl control, VbAxHost? host)
+    {
+        switch (entry.Command)
+        {
+            case DesignerMenuCommand.Cut:
+                if (_session.CutSelectionToText() is { } cut)
+                    Clipboard.SetText(cut);
+                break;
+            case DesignerMenuCommand.Copy:
+                if (_session.CopySelectionToText() is { } copy)
+                    Clipboard.SetText(copy);
+                break;
+            case DesignerMenuCommand.Paste:
+                try { _session.PasteFromText(Clipboard.GetText()); }
+                catch (System.Runtime.InteropServices
+                           .ExternalException)
+                {
+                    // Clipboard busy: nothing pasted.
+                }
+                break;
+            case DesignerMenuCommand.Delete:
+                _session.DeleteSelection();
+                break;
+            case DesignerMenuCommand.BringToFront:
+                if (_session.PrimarySelection is { } front)
+                    _session.BringToFront(front);
+                break;
+            case DesignerMenuCommand.SendToBack:
+                if (_session.PrimarySelection is { } back)
+                    _session.SendToBack(back);
+                break;
+            case DesignerMenuCommand.Lock:
+                _session.ToggleLockSelection();
+                break;
+            case DesignerMenuCommand.Properties:
+                PropertiesRequested?.Invoke(control);
+                break;
+            case DesignerMenuCommand.OcxPropertyPages:
+                try
+                {
+                    host?.ShowPropertyPages(this,
+                        control.Name + " Properties");
+                }
+                catch (Exception ex) when (
+                    ex is InvalidOperationException or
+                    System.Runtime.InteropServices.COMException)
+                {
+                    LogOcxOnce(control.Name + "\npages",
+                        $"ActiveX: {control.Name} property pages " +
+                        $"failed: {ex.Message}");
+                }
+                break;
+            case DesignerMenuCommand.OcxVerb:
+                try
+                {
+                    host?.ExecuteOcxVerb(entry.VerbId, this);
+                }
+                catch (Exception ex) when (
+                    ex is InvalidOperationException or
+                    System.Runtime.InteropServices.COMException)
+                {
+                    LogOcxOnce(control.Name + "\nverb" + entry.VerbId,
+                        $"ActiveX: {control.Name} verb " +
+                        $"{entry.VerbId} failed: {ex.Message}");
+                }
+                break;
+        }
     }
 
     public void SetSession(DesignerSession session)
@@ -165,11 +469,11 @@ public sealed class DesignCanvas : Panel
     private void OnSessionChangedCore()
     {
         if (_restoringGesture) return; // Esc-restore: one Rebuild after
-        if (_dragging || _resizing || _rubberBand)
+        if (_gesture.IsActive)
         {
             // Mid-gesture: don't destroy the control under the mouse
             // (Rebuild would drop mouse capture and the MouseUp,
-            // leaving _dragging stuck on so the control then follows
+            // leaving the drag stuck on so the control then follows
             // the mouse to a strange place — the 2026-12-13 Windows
             // test bug). Just follow the model and redraw
             // adornments/guides. Selection adornments are recreated
@@ -748,31 +1052,11 @@ public sealed class DesignCanvas : Panel
             ((System.ComponentModel.ISupportInitialize)host)
                 .EndInit();
             host.EnsureOcx();
-            // The OCX's own property pages
-            // (ISpecifyPropertyPages), VB6 right-click
-            // "Properties..." verb. Probed only after successful
-            // sited creation — probing forces creation.
-            if (host.HasOcxPropertyPages)
-            {
-                var menu = new ContextMenuStrip();
-                var item = new ToolStripMenuItem("Properties...");
-                item.Click += (_, _) =>
-                {
-                    try
-                    {
-                        host.ShowPropertyPages(this,
-                            control.Name + " Properties");
-                    }
-                    catch (Exception ex) when (
-                        ex is InvalidOperationException or
-                        System.Runtime.InteropServices.COMException)
-                    {
-                        // Broken property page: designer stays up.
-                    }
-                };
-                menu.Items.Add(item);
-                host.ContextMenuStrip = menu;
-            }
+            // Right-click menu (incl. the OCX's property pages and
+            // verbs) is built dynamically in
+            // ShowDesignerContextMenu — probed there, after sited
+            // creation, never assigned as a static ContextMenuStrip
+            // (the foreign OCX window would eat the right-click).
         }
         catch (Exception ex) when (ex is InvalidOperationException or
                                        System.Runtime.InteropServices
@@ -1619,7 +1903,7 @@ public sealed class DesignCanvas : Panel
                 grip.Paint += (_, e) =>
                 {
                     var active = captured == _hoverHandle ||
-                        (_resizing && captured == _resizeHandle);
+                        (_gesture.IsResizing && captured == _gesture.ResizeHandle);
                     using var fill = new SolidBrush(
                         active ? Theme.Accent : Theme.Surface);
                     e.Graphics.FillRectangle(fill,
@@ -1701,7 +1985,7 @@ public sealed class DesignCanvas : Panel
         }
         _guides.Clear();
         var primary = _session.PrimarySelection;
-        if ((!_dragging && !_resizing) || primary is null ||
+        if ((!_gesture.IsMoving && !_gesture.IsResizing) || primary is null ||
             primary.IsForm ||
             primary.Parent is null ||
             !_visuals.TryGetValue(primary, out var primaryVisual))
@@ -1761,6 +2045,7 @@ public sealed class DesignCanvas : Panel
     {
         primary = _session.PrimarySelection;
         if (primary is null || primary.IsMenu ||
+            _session.IsLocked(primary) ||
             CanvasOverlay.IsLayoutOwned(primary.ShortType) ||
             IsTray(primary))
             return null;
@@ -1807,12 +2092,12 @@ public sealed class DesignCanvas : Panel
     private void StartResize(FrmControl control, string handle,
         Control sender, MouseEventArgs e)
     {
-        _resizing = true;
-        _resizeHandle = handle;
+        var startPx = ToClientPoint(sender, e);
+        if (!_gesture.BeginResize(handle, startPx.X, startPx.Y,
+                _session.GetBounds(control)))
+            return; // a gesture is already running
         _hoverHandle = handle;
         _gestureSender = sender;
-        _dragStartPx = ToClientPoint(sender, e);
-        _dragStartBounds = _session.GetBounds(control);
         SnapshotGestureBounds();
         _session.BeginTransaction();
         sender.Capture = true;
@@ -1832,7 +2117,7 @@ public sealed class DesignCanvas : Panel
     private void UpdateSizeIndicator()
     {
         var primary = _session.PrimarySelection;
-        if (!_resizing || primary is null)
+        if (!_gesture.IsResizing || primary is null)
         {
             HideSizeIndicator();
             return;
@@ -1874,6 +2159,13 @@ public sealed class DesignCanvas : Panel
 
     private void OnAdornmentMouseDown(Control sender, MouseEventArgs e)
     {
+        if (e.Button == MouseButtons.Right)
+        {
+            if (_session.PrimarySelection is { } selected)
+                ShowDesignerContextMenu(selected,
+                    _visuals.GetValueOrDefault(selected));
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
         if (ResizeHitAt(sender, e, out var primary) is { } handle &&
             primary is not null)
@@ -1883,6 +2175,14 @@ public sealed class DesignCanvas : Panel
     private void OnControlMouseDown(FrmControl control, MouseEventArgs e,
         Control sender)
     {
+        if (e.Button == MouseButtons.Right)
+        {
+            // Right-click: designer popup menu (selection inside).
+            // Foreign child windows reach the same menu through
+            // the message filter.
+            ShowDesignerContextMenu(control, sender);
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
         var additive = (ModifierKeys & Keys.Control) != 0;
         if (additive)
@@ -1899,7 +2199,8 @@ public sealed class DesignCanvas : Panel
             return;
         }
         // Gesture state FIRST, selection second. Selecting raises
-        // Changed; with _dragging already set, OnSessionChanged
+        // Changed; with the move gesture already begun,
+        // OnSessionChanged
         // takes the mid-gesture path instead of Rebuild()-ing the
         // canvas and destroying the visual under the mouse (which
         // also orphaned sender.Capture, lost the MouseUp, and left
@@ -1911,19 +2212,21 @@ public sealed class DesignCanvas : Panel
             _session.Select(control);
             return;
         }
-        if (!DockLayout.CanDragMove(DesignerSession.DockOf(control)))
+        if (_session.IsLocked(control) ||
+            !DockLayout.CanDragMove(DesignerSession.DockOf(control)))
         {
-            // Docked controls are positioned by the layout:
-            // clicking selects, it does not start a move drag
-            // (re-dock via the inspector Dock property). The
-            // free-edge resize band was handled above.
+            // Locked/docked controls are not drag-moved: clicking
+            // selects only (unlock / re-dock via menu/inspector).
+            // The free-edge resize band was handled above.
             _session.Select(control);
             Focus();
             return;
         }
-        _dragging = true;
+        var startPx = ToClientPoint(sender, e);
+        if (!_gesture.BeginMove(startPx.X, startPx.Y,
+                _session.GetBounds(control)))
+            return; // a gesture is already running
         _gestureSender = sender;
-        _dragStartPx = ToClientPoint(sender, e);
         _session.BeginTransaction();
         sender.Capture = true;
         Focus();
@@ -1932,14 +2235,19 @@ public sealed class DesignCanvas : Panel
         // Drag math is relative to the PRIMARY selection (the one
         // MoveSelection snaps), which is not necessarily the
         // clicked control in a multi-selection.
-        _dragStartBounds = _session.GetBounds(
-            _session.PrimarySelection ?? control);
+        _gesture.AnchorStartBounds(_session.GetBounds(
+            _session.PrimarySelection ?? control));
         SnapshotGestureBounds();
     }
 
     private void OnSurfaceMouseDown(Control sender, MouseEventArgs e,
         FrmControl root, bool rubberBand)
     {
+        if (e.Button == MouseButtons.Right)
+        {
+            ShowDesignerContextMenu(root, null);
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
         // The selection's edge band (form border included) resizes
         // from the header/client/tray too, not just from handles.
@@ -1958,9 +2266,9 @@ public sealed class DesignCanvas : Panel
         // Rubber-band multi-select starts on the client area.
         // Same ordering rule as control drag: gesture flag before
         // Select, so the canvas is not rebuilt under the mouse.
-        _rubberBand = true;
+        if (!_gesture.BeginRubberBand(e.Location.X, e.Location.Y))
+            return; // a gesture is already running
         _gestureSender = sender;
-        _dragStartPx = e.Location;
         _session.Select(root);
         _rubberPanel = new Panel
         {
@@ -1977,6 +2285,12 @@ public sealed class DesignCanvas : Panel
     private void OnHandleMouseDown(FrmControl control, string handle,
         Control sender, MouseEventArgs e)
     {
+        if (e.Button == MouseButtons.Right)
+        {
+            ShowDesignerContextMenu(control,
+                _visuals.GetValueOrDefault(control));
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
         StartResize(control, handle, sender, e);
     }
@@ -2004,36 +2318,36 @@ public sealed class DesignCanvas : Panel
         // A move with no button pressed means the MouseUp was lost
         // (capture dropped): end the gesture instead of letting
         // the control follow the mouse around the form.
-        if ((_dragging || _resizing || _rubberBand) &&
+        if (_gesture.IsActive &&
             e.Button != MouseButtons.Left)
         {
             FinishGesture();
             return;
         }
         if (sender is not Control control) return;
-        if (!_dragging && !_resizing && !_rubberBand)
+        if (!_gesture.IsActive)
         {
             UpdateHover(control, e);
             return;
         }
-        if (_rubberBand && _rubberPanel is not null)
+        if (_gesture.IsRubberBand && _rubberPanel is not null)
         {
             var rect = Rectangle.FromLTRB(
-                Math.Min(_dragStartPx.X, e.Location.X),
-                Math.Min(_dragStartPx.Y, e.Location.Y),
-                Math.Max(_dragStartPx.X, e.Location.X),
-                Math.Max(_dragStartPx.Y, e.Location.Y));
+                Math.Min(_gesture.StartPx.X, e.Location.X),
+                Math.Min(_gesture.StartPx.Y, e.Location.Y),
+                Math.Max(_gesture.StartPx.X, e.Location.X),
+                Math.Max(_gesture.StartPx.Y, e.Location.Y));
             _rubberPanel.Bounds = rect;
             return;
         }
-        if (!_dragging && !_resizing) return;
+        if (!_gesture.IsMoving && !_gesture.IsResizing) return;
         var now = ToClientPoint(control, e);
         var (deltaLeft, deltaTop) = CanvasGeometry.DragDeltaTwips(
-            _dragStartPx.X, _dragStartPx.Y, now.X, now.Y, _zoom);
+            _gesture.StartPx.X, _gesture.StartPx.Y, now.X, now.Y, _zoom);
         var primary = _session.PrimarySelection;
         if (primary is null) return;
 
-        if (_dragging)
+        if (_gesture.IsMoving)
         {
             // Move relative to the drag start (not incrementally), so
             // grid snap does not accumulate rounding drift. Zero
@@ -2041,21 +2355,21 @@ public sealed class DesignCanvas : Panel
             // select never moves the control.
             if (deltaLeft == 0 && deltaTop == 0) return;
             var target = CanvasGeometry.MovedBounds(
-                _dragStartBounds, deltaLeft, deltaTop);
+                _gesture.StartBounds, deltaLeft, deltaTop);
             var current = _session.GetBounds(primary);
             _session.MoveSelection(
                 target.Left - current.Left,
                 target.Top - current.Top);
         }
-        else if (_resizing)
+        else if (_gesture.IsResizing)
         {
             // Cursor stays locked to the handle for the whole drag,
             // wherever the mouse wanders.
-            control.Cursor = HandleCursor(_resizeHandle);
+            control.Cursor = HandleCursor(_gesture.ResizeHandle);
             Cursor.Current = control.Cursor;
             var min = Math.Max(1, _session.GridTwips);
             var b = CanvasGeometry.ResizedBoundsClamped(
-                _dragStartBounds, _resizeHandle, deltaLeft, deltaTop,
+                _gesture.StartBounds, _gesture.ResizeHandle, deltaLeft, deltaTop,
                 min, min);
             if (primary.IsForm)
                 _session.SetBounds(primary, 0, 0, b.Width, b.Height);
@@ -2077,7 +2391,7 @@ public sealed class DesignCanvas : Panel
         Keys keyData)
     {
         if (keyData == Keys.Escape &&
-            (_dragging || _resizing || _rubberBand))
+            _gesture.IsActive)
         {
             CancelGesture();
             return true;
@@ -2087,20 +2401,22 @@ public sealed class DesignCanvas : Panel
 
     private void CancelGesture()
     {
-        if (_rubberBand)
+        if (_gesture.IsRubberBand)
         {
-            _rubberBand = false;
+            _gesture.Cancel();
             if (_rubberPanel is not null)
             {
                 _client.Controls.Remove(_rubberPanel);
                 _rubberPanel.Dispose();
                 _rubberPanel = null;
             }
+            if (_gestureSender is { } rubberSender)
+                rubberSender.Capture = false;
             _gestureSender = null;
             return;
         }
-        if (!_dragging && !_resizing) return;
-        _dragging = _resizing = false;
+        if (!_gesture.IsMoving && !_gesture.IsResizing) return;
+        _gesture.Cancel();
         // Restore inside the transaction (no extra undo entries),
         // then drop the transaction's snapshot.
         _restoringGesture = true;
@@ -2122,9 +2438,15 @@ public sealed class DesignCanvas : Panel
 
     private void ResetGestureCursor()
     {
-        if (_gestureSender is { } sender &&
-            IsResizeCursor(sender.Cursor))
-            sender.Cursor = Cursors.Default;
+        if (_gestureSender is { } sender)
+        {
+            // Explicit release: an intercepted mouse-up is
+            // swallowed, so don't rely on the system dropping
+            // capture for us.
+            sender.Capture = false;
+            if (IsResizeCursor(sender.Cursor))
+                sender.Cursor = Cursors.Default;
+        }
         _gestureSender = null;
         _hoverHandle = null;
     }
@@ -2134,9 +2456,9 @@ public sealed class DesignCanvas : Panel
     /// the gesture flags so no drag can get stuck on.</summary>
     private void FinishGesture()
     {
-        if (_rubberBand)
+        if (_gesture.IsRubberBand)
         {
-            _rubberBand = false;
+            _gesture.Finish();
             if (_rubberPanel is not null)
             {
                 var band = _rubberPanel.Bounds;
@@ -2158,12 +2480,14 @@ public sealed class DesignCanvas : Panel
                     }
                 }
             }
+            if (_gestureSender is { } rubberSender)
+                rubberSender.Capture = false;
             _gestureSender = null;
             return;
         }
-        if (_dragging || _resizing)
+        if (_gesture.IsMoving || _gesture.IsResizing)
         {
-            _dragging = _resizing = false;
+            _gesture.Finish();
             _gestureStartBounds.Clear();
             HideSizeIndicator();
             ResetGestureCursor();

@@ -57,6 +57,12 @@ public sealed class DesignerSession
     private readonly List<string> _redoStack = new();
     private int _transactionDepth;
     private const int UndoLimit = 50;
+    // Design-time lock (VB6 "Lock Controls"): locked controls can
+    // be selected/inspected/deleted but not drag-moved or resized.
+    // IDE state only, never written to the .frm (VB6 does not
+    // persist it either), keyed by control name.
+    private readonly HashSet<string> _lockedNames =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private DesignerSession(FrmDocument document, string? filePath,
         SourceFormat? format = null)
@@ -511,6 +517,7 @@ public sealed class DesignerSession
         if (control == Document.Root || control.Parent is null) return false;
         BeforeEdit();
         var parent = control.Parent;
+        _lockedNames.Remove(control.Name);
         parent.RemoveChild(control);
         RelayoutContainer(parent);
         _selection.Remove(control);
@@ -552,6 +559,197 @@ public sealed class DesignerSession
         Select(clone);
         RaiseChanged();
         return clone;
+    }
+
+
+    // ---- clipboard (cut / copy / paste) + lock ----------------------
+    //
+    // Clipboard payload is text: a marker line, then per control an
+    // "@parent <name>" line and the control's designer section.
+    // The shell puts it on the OS clipboard as text, so copy/paste
+    // works between forms and IDE instances; paste of anything
+    // else is a no-op. Pasted controls get fresh unique names
+    // (descendants included) and a one-grid-step offset, VB6-style.
+
+    public const string ClipboardMarker = "VB7DesignerClipboard/1";
+
+    public static bool IsClipboardText(string? text) =>
+        text is not null &&
+        text.Replace("\r\n", "\n").StartsWith(
+            ClipboardMarker + "\n", StringComparison.Ordinal);
+
+    /// <summary>Serialize the selection (never the form root) for
+    /// the clipboard; null when nothing copyable is selected.</summary>
+    public string? CopySelectionToText()
+    {
+        var targets = _selection
+            .Where(c => c != Document.Root && c.Parent is not null)
+            .ToList();
+        if (targets.Count == 0) return null;
+        var sb = new System.Text.StringBuilder();
+        sb.Append(ClipboardMarker).Append('\n');
+        foreach (var control in targets)
+        {
+            sb.Append("@parent ").Append(control.Parent!.Name)
+              .Append('\n');
+            sb.Append(FrmSerializer.SerializeDesigner(control));
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Copy then delete the selection; returns the
+    /// clipboard text, or null when nothing was cut.</summary>
+    public string? CutSelectionToText()
+    {
+        var text = CopySelectionToText();
+        if (text is null) return null;
+        DeleteSelection();
+        return text;
+    }
+
+    /// <summary>Paste designer controls from clipboard text into
+    /// their original parent when it still exists (else the form),
+    /// select the pasted controls, and return how many were
+    /// pasted. Foreign/invalid text pastes nothing.</summary>
+    public int PasteFromText(string? text)
+    {
+        if (!IsClipboardText(text)) return 0;
+        var lines = text!.Replace("\r\n", "\n").Split('\n');
+        var blocks = new List<(string Parent, string Block)>();
+        string? parent = null;
+        var block = new System.Text.StringBuilder();
+        void Flush()
+        {
+            if (parent is not null && block.Length > 0)
+                blocks.Add((parent, block.ToString()));
+            block.Clear();
+        }
+        foreach (var line in lines.Skip(1))
+        {
+            if (line.StartsWith("@parent ", StringComparison.Ordinal))
+            {
+                Flush();
+                parent = line["@parent ".Length..].Trim();
+            }
+            else if (parent is not null)
+                block.Append(line).Append('\n');
+        }
+        Flush();
+        if (blocks.Count == 0) return 0;
+
+        var pasted = new List<FrmControl>();
+        BeginTransaction();
+        try
+        {
+            foreach (var (parentName, blockText) in blocks)
+            {
+                FrmControl clone;
+                try
+                {
+                    clone = FrmParser.Parse(
+                        "VERSION 5.00\n" + blockText).Root;
+                }
+                catch (CompileException)
+                {
+                    continue; // one bad block must not lose the rest
+                }
+                if (clone.IsForm) continue;
+                var host = FindPasteHost(parentName, clone);
+                if (host is null) continue;
+                RenameCloneTree(clone);
+                host.AddChild(clone);
+                if (ControlCatalog.HasGeometry(clone) &&
+                    !ControlCatalog.IsNonVisual(clone))
+                {
+                    var bounds = GetBounds(clone);
+                    SetBounds(clone, bounds.Left + GridTwips,
+                        bounds.Top + GridTwips, bounds.Width,
+                        bounds.Height, snap: false);
+                }
+                pasted.Add(clone);
+            }
+        }
+        finally { EndTransaction(); }
+        if (pasted.Count > 0)
+        {
+            Select(pasted[0]);
+            foreach (var control in pasted.Skip(1))
+                Select(control, additive: true);
+        }
+        return pasted.Count;
+    }
+
+    private FrmControl? FindPasteHost(string parentName,
+        FrmControl clone)
+    {
+        var named = Document.AllControls().Append(Document.Root)
+            .FirstOrDefault(c => c.Name.Equals(parentName,
+                StringComparison.OrdinalIgnoreCase));
+        if (named is not null && named != clone &&
+            (named.IsForm || ControlCatalog.IsContainer(named)) &&
+            CanvasOverlay.CanParentVisual(named.ShortType,
+                clone.ShortType))
+            return named;
+        // Original parent gone/incompatible: form, unless the
+        // control can only live in a special parent (TabPage,
+        // strip item) — then its first legal host, else skip.
+        if (CanvasOverlay.CanParentVisual(
+                Document.Root.ShortType, clone.ShortType) &&
+            clone.ShortType is not ("TabPage" or "ToolStripButton"
+                or "ToolStripStatusLabel" or "SplitterPanel"))
+            return Document.Root;
+        return Document.AllControls().FirstOrDefault(c =>
+            CanvasOverlay.CanParentVisual(c.ShortType,
+                clone.ShortType) &&
+            (clone.ShortType != "TabPage" ||
+             c.ShortType == "TabControl"));
+    }
+
+    private void RenameCloneTree(FrmControl clone)
+    {
+        var taken = new HashSet<string>(
+            Document.AllControls().Append(Document.Root)
+                .Select(c => c.Name), StringComparer.OrdinalIgnoreCase);
+        foreach (var control in
+                 new[] { clone }.Concat(clone.Descendants()))
+        {
+            if (taken.Add(control.Name)) continue;
+            var item = ControlCatalog.FindPaletteItem(control.TypeName);
+            var fresh = UniqueName(item?.NameBase ?? control.ShortType);
+            while (!taken.Add(fresh))
+                fresh = UniqueName(fresh);
+            if (control.GetString("Caption") == control.Name)
+                control.SetProperty("Caption",
+                    new FrmValue.String(fresh));
+            control.Name = fresh;
+        }
+    }
+
+    public bool IsLocked(FrmControl control) =>
+        _lockedNames.Contains(control.Name);
+
+    public void SetLocked(FrmControl control, bool locked)
+    {
+        if (locked) _lockedNames.Add(control.Name);
+        else _lockedNames.Remove(control.Name);
+        RaiseChanged();
+    }
+
+    /// <summary>Toggle lock for the whole selection (locked when
+    /// any selected control is unlocked, else unlock all).
+    /// Returns the new locked state.</summary>
+    public bool ToggleLockSelection()
+    {
+        var targets = _selection
+            .Where(c => c != Document.Root).ToList();
+        var locked = targets.Any(c => !IsLocked(c));
+        foreach (var control in targets)
+        {
+            if (locked) _lockedNames.Add(control.Name);
+            else _lockedNames.Remove(control.Name);
+        }
+        RaiseChanged();
+        return locked;
     }
 
     // ---- geometry (twips, grid snap) --------------------------------------
@@ -793,7 +991,8 @@ public sealed class DesignerSession
         var targets = _selection
             .Where(c => c != Document.Root && !c.IsMenu &&
                         ControlCatalog.HasGeometry(c) &&
-                        DockOf(c) == VbDock.None).ToList();
+                        DockOf(c) == VbDock.None &&
+                        !IsLocked(c)).ToList();
         if (targets.Count == 0) return;
         BeforeEdit();
         var primary = GetBounds(targets[^1]);
@@ -892,6 +1091,7 @@ public sealed class DesignerSession
         if (control.Name == newName) return;
         BeforeEdit();
         var oldName = control.Name;
+        if (_lockedNames.Remove(oldName)) _lockedNames.Add(newName);
         control.Name = newName;
         if (control.IsForm)
         {

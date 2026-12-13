@@ -62,6 +62,8 @@ internal sealed class DocumentView
                 HandlerRequested?.Invoke(this, control, eventName);
             Canvas.DiagnosticLog += message =>
                 DiagnosticLog?.Invoke(message);
+            Canvas.PropertiesRequested += control =>
+                PropertiesRequested?.Invoke(this, control);
             _designPage = new TabPage("Design")
             {
                 BackColor = Theme.Background,
@@ -117,6 +119,8 @@ internal sealed class DocumentView
     /// <summary>Designer diagnostics (OCX hosting attempts) for
     /// the IDE Output log.</summary>
     public event Action<string>? DiagnosticLog;
+    /// <summary>Canvas context-menu "Properties".</summary>
+    public event Action<DocumentView, FrmControl>? PropertiesRequested;
 
     private static string Normalize(string text) =>
         text.Replace("\r\n", "\n").Replace('\r', '\n');

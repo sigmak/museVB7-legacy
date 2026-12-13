@@ -182,7 +182,7 @@ Set DataGrid1.DataSource = rs
   VB7.WinForms에 대해 컴파일, 타입 있는 속성/메서드/이벤트 연결,
   .frx 속성 가방/OleObjectBlob, PE 비트수 + win-x86/win-x64 결정,
   혼합 비트수 오류, 모델 없을 때 플레이스홀더+경고).
-- DesignerCheck 55/55: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+- DesignerCheck 60/60: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,

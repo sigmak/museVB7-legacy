@@ -30,5 +30,7 @@
              Link="ActiveX\ComBuffers.cs" />
     <Compile Include="..\VB7.Compiler.Core\ActiveX\AxExtender.cs"
              Link="ActiveX\AxExtender.cs" />
+    <Compile Include="..\VB7.Compiler.Core\ActiveX\OcxVerbs.cs"
+             Link="ActiveX\OcxVerbs.cs" />
   </ItemGroup>
 </Project>
