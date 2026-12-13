@@ -66,6 +66,9 @@ public sealed class DesignCanvas : Panel, IMessageFilter
     private bool _restoringGesture;      // Esc-restore in progress
     private bool _handlingChange;        // OnSessionChanged guard
     private bool _changePending;         // queued re-raise
+    private ContextMenuStrip? _contextMenu; // shown popup (see
+    // DesignerContextMenuLifetime: disposed only on the deferred
+    // tick after Closed, never inside Closed itself)
 
     /// <summary>Display DPI scale (1.0 = 96 DPI). Handle/band sizes
     /// are constant physical size: they scale with DPI, not zoom.</summary>
@@ -208,7 +211,12 @@ public sealed class DesignCanvas : Panel, IMessageFilter
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) Application.RemoveMessageFilter(this);
+        if (disposing)
+        {
+            Application.RemoveMessageFilter(this);
+            _contextMenu?.Dispose();
+            _contextMenu = null;
+        }
         base.Dispose(disposing);
     }
 
@@ -249,11 +257,45 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             _ => DesignerMouseMessage.Other,
         };
         if (kind == DesignerMouseMessage.Other) return false;
+        if (_gesture.IsActive)
+        {
+            // Gesture running: the designer owns the mouse for
+            // every control kind (CanvasMouseRouting). Move/up
+            // are fed to the gesture by SCREEN position whatever
+            // window they were aimed at — designed visual, foreign
+            // OCX child, adornment/guide panel, surface, outside
+            // the canvas — so OCX drag tracking is identical to a
+            // standard control's and never depends on capture
+            // sticking to the AxHost wrapper. Other buttons are
+            // swallowed: nothing else starts mid-gesture.
+            var gestureAction = CanvasMouseRouting.Decide(kind,
+                DesignerMouseTarget.OutsideCanvas,
+                gestureActive: true);
+            if (gestureAction == DesignerMouseAction.PassThrough)
+                return false;
+            if (gestureAction == DesignerMouseAction.DesignerGesture)
+            {
+                if (kind == DesignerMouseMessage.Move)
+                {
+                    var buttons =
+                        (m.WParam.ToInt64() & MkLButton) != 0
+                            ? MouseButtons.Left
+                            : MouseButtons.None;
+                    HandleGestureMove(
+                        _client.PointToClient(MousePosition),
+                        buttons);
+                }
+                else // LeftUp
+                    FinishGesture();
+            }
+            return true; // swallowed either way
+        }
         if (FindForeignChildOwner(m.HWnd) is not { } owner)
             return false; // not ours: normal delivery
         var (control, visual) = owner;
         var action = CanvasMouseRouting.Decide(kind,
-            DesignerMouseTarget.ForeignChildWindow, _gesture.IsActive);
+            DesignerMouseTarget.ForeignChildWindow,
+            gestureActive: false);
         switch (action)
         {
             case DesignerMouseAction.PassThrough:
@@ -392,7 +434,17 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             _session.Selection.Count, canPaste,
             locked: _session.Selection.Any(c => _session.IsLocked(c)),
             hasPages, verbs);
+        // Lifetime: WinForms raises Closed BEFORE dispatching the
+        // clicked item's Click, so disposing the strip in Closed
+        // (the old code) made every pick throw
+        // ObjectDisposedException on the fpSpread popup
+        // (2026-12-14). DesignerContextMenuLifetime defers
+        // disposal to a posted tick that runs after the click.
+        _contextMenu?.Close();
+        _contextMenu?.Dispose();
         var menu = new ContextMenuStrip { Font = Theme.Ui };
+        _contextMenu = menu;
+        var lifetime = new DesignerContextMenuLifetime();
         foreach (var entry in model)
         {
             if (entry.Command == DesignerMenuCommand.Separator)
@@ -415,10 +467,29 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             };
             var captured = entry;
             item.Click += (_, _) =>
-                ExecuteMenuCommand(captured, control, host);
+            {
+                if (lifetime.ItemClicked())
+                    ExecuteMenuCommand(captured, control, host);
+            };
             menu.Items.Add(item);
         }
-        menu.Closed += (_, _) => menu.Dispose();
+        menu.Closed += (_, _) =>
+        {
+            if (!lifetime.Closed()) return;
+            void DisposeDeferred()
+            {
+                if (!lifetime.DeferredDispose()) return;
+                if (_contextMenu == menu) _contextMenu = null;
+                menu.Dispose();
+            }
+            // Posted, not synchronous: runs after the item Click
+            // dispatch that follows Closed. If the canvas is
+            // already gone there is no click left to protect.
+            if (IsHandleCreated && !IsDisposed)
+                BeginInvoke(DisposeDeferred);
+            else
+                DisposeDeferred();
+        };
         menu.Show(MousePosition);
     }
 
@@ -2168,6 +2239,10 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         var guide = new Panel
         {
             BackColor = Theme.Accent,
+            // Never eats mouse: guides are recreated on every drag
+            // move, and a guide panel under the cursor must not
+            // steal hover/tracking from the gesture.
+            Enabled = false,
             Bounds = vertical
                 ? new Rectangle(positionPx, 0, 1, _surface.Height)
                 : new Rectangle(0, positionPx, _surface.Width, 1),
@@ -2467,46 +2542,75 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         }
         if (handle is not null)
             sender.Cursor = HandleCursor(handle);
-        else if (IsResizeCursor(sender.Cursor))
+        else if (sender.Tag is FrmControl control &&
+                 !control.IsForm && !control.IsMenu &&
+                 _session.IsSelected(control) &&
+                 !_session.IsLocked(control) &&
+                 DockLayout.CanDragMove(
+                     DesignerSession.DockOf(control)))
+            // Selected control interior (resize handles shown):
+            // drag anywhere inside to move it — same affordance
+            // and cursor for standard, custom, and OCX controls.
+            // The foreign-child path passes the host visual as
+            // sender, so the OCX interior gets it too; the filter
+            // applies it as the current cursor over the OCX window.
+            sender.Cursor = Cursors.SizeAll;
+        else if (IsResizeCursor(sender.Cursor) ||
+                 sender.Cursor.Handle == Cursors.SizeAll.Handle)
             sender.Cursor = Cursors.Default;
     }
 
     private void OnMouseMove(object? sender, MouseEventArgs e)
     {
-        // A move with no button pressed means the MouseUp was lost
-        // (capture dropped): end the gesture instead of letting
-        // the control follow the mouse around the form.
-        if (_gesture.IsActive &&
-            e.Button != MouseButtons.Left)
-        {
-            FinishGesture();
-            return;
-        }
         if (sender is not Control control) return;
         if (!_gesture.IsActive)
         {
             UpdateHover(control, e);
             return;
         }
+        // Gesture tracking normally arrives through the message
+        // filter (screen position, any target window); a move
+        // delivered to a handler anyway takes the same path.
+        HandleGestureMove(ToClientPoint(control, e), e.Button);
+    }
+
+    /// <summary>One gesture move, in form-client pixels — the
+    /// single tracking path for standard, custom, and OCX-hosted
+    /// controls. The message filter feeds it from the screen
+    /// mouse position while a gesture runs, so tracking does not
+    /// depend on which window (visual, foreign OCX child,
+    /// adornment) the move was aimed at or on mouse capture.</summary>
+    private void HandleGestureMove(Point clientPoint,
+        MouseButtons buttons)
+    {
+        if (!_gesture.IsActive) return;
+        // A move with no button pressed means the MouseUp was lost
+        // (capture dropped): end the gesture instead of letting
+        // the control follow the mouse around the form.
+        if (buttons != MouseButtons.Left)
+        {
+            FinishGesture();
+            return;
+        }
         if (_gesture.IsRubberBand && _rubberPanel is not null)
         {
-            var rect = Rectangle.FromLTRB(
-                Math.Min(_gesture.StartPx.X, e.Location.X),
-                Math.Min(_gesture.StartPx.Y, e.Location.Y),
-                Math.Max(_gesture.StartPx.X, e.Location.X),
-                Math.Max(_gesture.StartPx.Y, e.Location.Y));
-            _rubberPanel.Bounds = rect;
+            _rubberPanel.Bounds = Rectangle.FromLTRB(
+                Math.Min(_gesture.StartPx.X, clientPoint.X),
+                Math.Min(_gesture.StartPx.Y, clientPoint.Y),
+                Math.Max(_gesture.StartPx.X, clientPoint.X),
+                Math.Max(_gesture.StartPx.Y, clientPoint.Y));
             return;
         }
         if (!_gesture.IsMoving && !_gesture.IsResizing) return;
-        var now = ToClientPoint(control, e);
         var (deltaLeft, deltaTop) = CanvasGeometry.DragDeltaTwips(
-            _gesture.StartPx.X, _gesture.StartPx.Y, now.X, now.Y, _zoom);
+            _gesture.StartPx.X, _gesture.StartPx.Y,
+            clientPoint.X, clientPoint.Y, _zoom);
         var primary = _session.PrimarySelection;
         if (primary is null) return;
 
         if (_gesture.IsMoving)
         {
+            Cursor.Current = Cursors.SizeAll;
             // Move relative to the drag start (not incrementally), so
             // grid snap does not accumulate rounding drift. Zero
             // mouse movement is a zero delta: a plain click to
@@ -2523,8 +2627,7 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         {
             // Cursor stays locked to the handle for the whole drag,
             // wherever the mouse wanders.
-            control.Cursor = HandleCursor(_gesture.ResizeHandle);
-            Cursor.Current = control.Cursor;
+            Cursor.Current = HandleCursor(_gesture.ResizeHandle);
             var min = Math.Max(1, _session.GridTwips);
             var b = CanvasGeometry.ResizedBoundsClamped(
                 _gesture.StartBounds, _gesture.ResizeHandle, deltaLeft, deltaTop,

@@ -2667,9 +2667,9 @@ Check("mouse routing: foreign child intercepted, rest passes", () =>
     Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.Wheel,
         DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
         DesignerMouseAction.Swallow, "OCX wheel inert at design time");
-    // Everything else passes through: the designed visual itself
-    // (standard controls keep their handler path, no double-fire),
-    // designer surfaces/adornments, and outside the canvas.
+    // Idle, everything else passes through: the designed visual
+    // itself (standard controls keep their handler path, no
+    // double-fire), designer surfaces/adornments, outside canvas.
     foreach (var target in new[]
     {
         DesignerMouseTarget.DesignedVisual,
@@ -2679,8 +2679,38 @@ Check("mouse routing: foreign child intercepted, rest passes", () =>
     })
     foreach (var message in Enum.GetValues<DesignerMouseMessage>())
         Assert(CanvasMouseRouting.Decide(message, target,
-            gestureActive: true) == DesignerMouseAction.PassThrough,
-            $"{message} to {target} passes through");
+            gestureActive: false) == DesignerMouseAction.PassThrough,
+            $"idle {message} to {target} passes through");
+
+    // Gesture running (2026-12-14 retest: OCX drag felt odd next
+    // to standard controls): the designer owns the mouse for
+    // every kind — move/up route to the gesture whatever window
+    // they were aimed at (capture semantics, mouse may leave the
+    // control), other buttons are swallowed so nothing else
+    // starts mid-gesture.
+    foreach (var target in Enum.GetValues<DesignerMouseTarget>())
+    {
+        Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.Move,
+            target, gestureActive: true) ==
+            DesignerMouseAction.DesignerGesture,
+            $"gesture move to {target} tracked by designer");
+        Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.LeftUp,
+            target, gestureActive: true) ==
+            DesignerMouseAction.DesignerGesture,
+            $"gesture up to {target} finishes designer gesture");
+        foreach (var message in new[]
+        {
+            DesignerMouseMessage.LeftDown,
+            DesignerMouseMessage.LeftDoubleClick,
+            DesignerMouseMessage.RightDown,
+            DesignerMouseMessage.RightUp,
+            DesignerMouseMessage.Wheel,
+            DesignerMouseMessage.ContextMenu,
+        })
+            Assert(CanvasMouseRouting.Decide(message, target,
+                gestureActive: true) == DesignerMouseAction.Swallow,
+                $"gesture {message} to {target} swallowed");
+    }
 });
 
 Check("OCX-hosted drag: down-move-up moves, click/Esc do not", () =>
@@ -2782,6 +2812,161 @@ Check("OCX-hosted drag: down-move-up moves, click/Esc do not", () =>
         "multi-selection follows OCX drag at 200% zoom");
 });
 
+
+Check("gesture equivalence: standard vs OCX-hosted drag", () =>
+{
+    // Same down/move/up script through both delivery paths —
+    // standard control (messages to the designed visual) and
+    // OCX-hosted (down to the foreign child window, then moves
+    // aimed wherever capture/adornments/the moving OCX window
+    // put them). Final bounds must be identical: click selects
+    // without moving, drag moves exactly, Esc restores.
+    static TwipRect RunScript(DesignerMouseTarget downTarget,
+        DesignerMouseTarget[] moveTargets, bool esc)
+    {
+        var session = DesignerSession.NewForm();
+        session.SnapEnabled = false;
+        var control = session.AddControl(
+            ControlCatalog.FindPaletteItem("PictureBox")!,
+            left: 300, top: 240);
+        session.Select(session.Document.Root);
+        var gesture = new CanvasGestureMachine();
+        var before = session.GetBounds(control);
+
+        // Click: down + up at the same point. The down reaches
+        // the same gesture-begin either way: standard controls
+        // through their own handler (PassThrough), OCX through
+        // foreign-child interception (DesignerGesture).
+        Assert(CanvasMouseRouting.Decide(
+            DesignerMouseMessage.LeftDown, downTarget,
+            gesture.IsActive) ==
+            (downTarget == DesignerMouseTarget.ForeignChildWindow
+                ? DesignerMouseAction.DesignerGesture
+                : DesignerMouseAction.PassThrough), "down routed");
+        Assert(gesture.BeginMove(100, 80, before), "click begins");
+        session.BeginTransaction();
+        session.Select(control);
+        gesture.AnchorStartBounds(session.GetBounds(
+            session.PrimarySelection!));
+        Assert(CanvasMouseRouting.Decide(
+            DesignerMouseMessage.LeftUp, moveTargets[0],
+            gesture.IsActive) ==
+            DesignerMouseAction.DesignerGesture, "click up routed");
+        gesture.Finish();
+        session.EndTransaction();
+        Assert(session.GetBounds(control) == before,
+            "click selects without moving");
+
+        // Drag +40/+20 px, moves delivered to varying targets.
+        Assert(gesture.BeginMove(100, 80, before), "drag begins");
+        session.BeginTransaction();
+        var points = new[] { (115, 88), (130, 95), (140, 100) };
+        for (var i = 0; i < points.Length; i++)
+        {
+            Assert(CanvasMouseRouting.Decide(
+                DesignerMouseMessage.Move, moveTargets[i],
+                gesture.IsActive) ==
+                DesignerMouseAction.DesignerGesture,
+                $"move {i} to {moveTargets[i]} tracked");
+            var (dx, dy) = CanvasGeometry.DragDeltaTwips(
+                gesture.StartPx.X, gesture.StartPx.Y,
+                points[i].Item1, points[i].Item2, zoom: 1.0);
+            var target = CanvasGeometry.MovedBounds(
+                gesture.StartBounds, dx, dy);
+            var current = session.GetBounds(control);
+            session.MoveSelection(target.Left - current.Left,
+                target.Top - current.Top);
+        }
+        if (esc)
+        {
+            Assert(gesture.Cancel() == CanvasGestureKind.Move,
+                "esc cancels");
+            session.SetBounds(control, before.Left, before.Top,
+                before.Width, before.Height, snap: false);
+            session.CancelTransaction();
+        }
+        else
+        {
+            Assert(CanvasMouseRouting.Decide(
+                DesignerMouseMessage.LeftUp, moveTargets[^1],
+                gesture.IsActive) ==
+                DesignerMouseAction.DesignerGesture, "drag up routed");
+            gesture.Finish();
+            session.EndTransaction();
+        }
+        return session.GetBounds(control);
+    }
+
+    var standard = RunScript(DesignerMouseTarget.DesignedVisual,
+        new[]
+        {
+            DesignerMouseTarget.DesignedVisual,
+            DesignerMouseTarget.DesignedVisual,
+            DesignerMouseTarget.DesignedVisual,
+        }, esc: false);
+    var ocx = RunScript(DesignerMouseTarget.ForeignChildWindow,
+        new[]
+        {
+            DesignerMouseTarget.ForeignChildWindow,
+            DesignerMouseTarget.Adornment,
+            DesignerMouseTarget.OutsideCanvas,
+        }, esc: false);
+    Assert(standard == ocx &&
+           standard == new TwipRect(900, 540,
+               standard.Width, standard.Height),
+        $"standard and OCX drags land identically ({standard} vs {ocx})");
+    var standardEsc = RunScript(DesignerMouseTarget.DesignedVisual,
+        new[]
+        {
+            DesignerMouseTarget.DesignedVisual,
+            DesignerMouseTarget.DesignedVisual,
+            DesignerMouseTarget.DesignedVisual,
+        }, esc: true);
+    var ocxEsc = RunScript(DesignerMouseTarget.ForeignChildWindow,
+        new[]
+        {
+            DesignerMouseTarget.ForeignChildWindow,
+            DesignerMouseTarget.CanvasSurface,
+            DesignerMouseTarget.ForeignChildWindow,
+        }, esc: true);
+    Assert(standardEsc == ocxEsc &&
+           standardEsc.Left == 300 && standardEsc.Top == 240,
+        "Esc restores both paths to the exact start");
+});
+
+Check("context menu lifetime: click dispatch after close", () =>
+{
+    // WinForms raises Closed BEFORE the clicked item's Click.
+    // Disposing in Closed (the old shell code) threw
+    // ObjectDisposedException on every fpSpread popup pick.
+    // The lifetime defers disposal past the click dispatch.
+    var picked = new DesignerContextMenuLifetime();
+    Assert(picked.Closed(), "close schedules deferred disposal");
+    Assert(!picked.IsDisposed,
+        "strip alive after Closed, before Click dispatch");
+    Assert(picked.ItemClicked(),
+        "item click after close still executes the command");
+    Assert(!picked.ItemClicked(), "duplicate click ignored");
+    Assert(picked.DeferredDispose() && picked.IsDisposed,
+        "deferred tick disposes after the command ran");
+    Assert(!picked.DeferredDispose(), "disposal happens once");
+    Assert(!picked.ItemClicked(), "no execution after disposal");
+
+    // Dismissed without a pick: close, tick, disposed.
+    var dismissed = new DesignerContextMenuLifetime();
+    Assert(dismissed.Closed() && dismissed.DeferredDispose() &&
+           dismissed.IsDisposed && !dismissed.CommandExecuted,
+        "dismissed menu disposed by the tick, nothing executed");
+
+    // Click delivered before Closed (keyboard pick): executes
+    // once, disposal still deferred to the tick.
+    var keyboard = new DesignerContextMenuLifetime();
+    Assert(keyboard.ItemClicked() && !keyboard.IsDisposed,
+        "click before close executes, strip alive");
+    Assert(keyboard.Closed() && keyboard.DeferredDispose(),
+        "close then tick disposes");
+    Assert(!keyboard.Closed(), "second close is a no-op");
+});
 
 Check("context menu model per control kind", () =>
 {

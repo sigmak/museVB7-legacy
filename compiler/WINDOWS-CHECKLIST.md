@@ -304,6 +304,22 @@ SysWOW64의 regsvr32). 32비트 .NET 10 Desktop Runtime을
       우클릭도 같은 메뉴가 뜬다. Lock한 컨트롤은 드래그/크기
       조절이 안 되고, Ctrl+X/C/V 잘라내기/복사/붙여넣기가
       동작한다(붙여넣기는 새 이름+한 그리드 오프셋)
+- [ ] **fpSpread 팝업 메뉴 선택 + 드래그 감각** (2026-12-14
+      재확인: 우클릭 팝업에서 메뉴를 고르면
+      ObjectDisposedException(ContextMenuStrip)이 뜨던 문제 수정
+      — WinForms는 항목 Click보다 Closed를 먼저 발생시키는데
+      Closed에서 메뉴를 Dispose하고 있었다. 이제 Dispose는
+      Click 전달 뒤로 미뤄진다. 드래그는 제스처 중 디자이너가
+      마우스를 소유해 화면 좌표로 추적하므로 표준 컨트롤과
+      동일하게 동작한다). x86 IDE에서 fpSpread 우클릭 후 각
+      메뉴(Cut/Copy/Paste/Delete, Bring to Front/Send to Back,
+      Lock, Properties.../동사, Properties)를 골라 예외 없이
+      실행되는지, 선택해 크기 조절 핸들이 표시된 상태에서
+      컨트롤 안쪽 아무 곳이나 잡고 끌면 일반 컨트롤처럼
+      부드럽게 이동하는지(안쪽에서는 이동 커서, 가장자리/핸들
+      에서는 크기 조절 커서), 클릭만 하면 선택만 되고, 드래그
+      중 Esc는 원래 위치로 돌아오는지 확인. 표준 컨트롤
+      우클릭 메뉴 선택도 같은지 확인
 - [ ] Object Inspector에 타입 라이브러리의 속성(Rows/Cols 등)이
       OCX 카테고리로 뜨고, Rows를 바꾸면 캔버스의 실제 그리드
       행 수가 바뀐다. BackColor는 색상 선택, Font는 폰트

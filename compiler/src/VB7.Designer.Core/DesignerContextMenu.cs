@@ -112,3 +112,56 @@ public static class DesignerContextMenu
         return items;
     }
 }
+
+/// <summary>
+/// Lifetime of one shown designer context menu (headless).
+///
+/// 2026-12-14 Windows test: picking any item from the fpSpread
+/// popup threw ObjectDisposedException ('ContextMenuStrip').
+/// Cause: the shell disposed the strip synchronously in its
+/// Closed handler, but WinForms raises Closed BEFORE dispatching
+/// the clicked item's Click — the click then touched the disposed
+/// strip. The strip must outlive the click dispatch: Closed only
+/// schedules disposal (the shell posts it to the message queue,
+/// which runs after the click has been delivered), an item click
+/// executes exactly once while the strip is still alive, and the
+/// deferred tick finally disposes — whether the menu was
+/// dismissed without a pick or a command ran.
+/// </summary>
+public sealed class DesignerContextMenuLifetime
+{
+    public bool IsClosed { get; private set; }
+    public bool IsDisposed { get; private set; }
+    public bool CommandExecuted { get; private set; }
+
+    /// <summary>An item was clicked. Returns true when the caller
+    /// should execute the command now (strip still alive, first
+    /// click only); false after disposal or a duplicate click.</summary>
+    public bool ItemClicked()
+    {
+        if (IsDisposed || CommandExecuted) return false;
+        CommandExecuted = true;
+        return true;
+    }
+
+    /// <summary>The menu closed. Never dispose here — the item
+    /// Click may not have been dispatched yet. Returns true when
+    /// the caller should schedule the deferred disposal tick.</summary>
+    public bool Closed()
+    {
+        if (IsClosed || IsDisposed) return false;
+        IsClosed = true;
+        return true;
+    }
+
+    /// <summary>Deferred disposal tick (posted to the message
+    /// queue from Closed, so it runs after any pending item
+    /// Click). Returns true exactly once, when the caller should
+    /// dispose the strip now.</summary>
+    public bool DeferredDispose()
+    {
+        if (!IsClosed || IsDisposed) return false;
+        IsDisposed = true;
+        return true;
+    }
+}
