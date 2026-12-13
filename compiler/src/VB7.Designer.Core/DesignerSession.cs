@@ -132,6 +132,12 @@ public sealed class DesignerSession
     public IReadOnlyList<AxTypeLibrary> ActiveXTypeLibraries { get; set; } =
         Array.Empty<AxTypeLibrary>();
 
+    /// <summary>Why OCX references produced no model (from
+    /// ProjectSession). The canvas puts the matching entry on the
+    /// placeholder instead of a generic rectangle.</summary>
+    public IReadOnlyList<string> ActiveXDiagnostics { get; set; } =
+        Array.Empty<string>();
+
     public (AxTypeLibrary Library, AxCoClass CoClass)? ActiveXInfoFor(
         FrmControl control) =>
         CustomControlType.IsExternalOcxType(control.TypeName) &&

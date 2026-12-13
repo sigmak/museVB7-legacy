@@ -211,6 +211,15 @@ SysWOW64의 regsvr32). 32비트 .NET 10 Desktop Runtime을
 - [ ] 32비트 OCX 참조를 추가하면 도구상자 Custom 그룹에
       coclass별 항목(예: MSFlexGrid)이 뜬다. 폼에 올리면 실제
       그리드가 그려진다(회색 플레이스홀더 아님)
+- [ ] **x86 IDE에서 32비트 OCX(Farpoint Spread 8.0 포함)가
+      실제 컨트롤로 뜬다** (2026-12-13 재확인: x86 IDE에서도
+      플레이스홀더 사각형만 보이던 문제 수정 — 타입 라이브러리
+      헬퍼가 PATH의 64비트 dotnet으로 실행돼 모델이 안 읽히던
+      것). Output 패널에 "ActiveX: hosting real control …" 로그가
+      남는다. 플레이스홀더가 뜨면 사각형 안에 구체적 이유
+      (비트수 양쪽 값/CLSID/타입 라이브러리 로드 오류/활성화
+      HRESULT)가 적혀 있고 Output에도 같은 내용이 남는다 —
+      이유 없는 사각형이면 버그다
 - [ ] Object Inspector에 타입 라이브러리의 속성(Rows/Cols 등)이
       OCX 카테고리로 뜨고, Rows를 바꾸면 캔버스의 실제 그리드
       행 수가 바뀐다. BackColor는 색상 선택, Font는 폰트

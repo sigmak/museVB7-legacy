@@ -298,13 +298,38 @@ internal static class AxTypeLibHelperClient
     /// %TEMP%\VB7\TypeLibHelper\&lt;rid&gt;), falling back to an
     /// installed matching-bitness dotnet.exe. Null + error when
     /// neither is available — never an in-process fallback.</summary>
+    /// <summary>Pick the dotnet host executable for a helper that
+    /// must run at THIS process's bitness. Bare "dotnet" is wrong:
+    /// PATH lookup finds whichever install comes first (usually the
+    /// 64-bit one), so an x86 IDE launched a 64-bit helper that
+    /// died reading a 32-bit OCX and the designer fell back to a
+    /// placeholder (2026-12-13 user test). The x86 IDE itself is
+    /// launched via the x86 dotnet host, so Environment.ProcessPath
+    /// is the right host when it is dotnet; otherwise the
+    /// Program Files location for this bitness; bare "dotnet" only
+    /// as a last resort. Pure decision, headless-tested.</summary>
+    internal static string ChooseSameBitnessDotnet(
+        string? processPath, string? matchingDotnetExe)
+    {
+        if (!string.IsNullOrEmpty(processPath))
+        {
+            var name = Path.GetFileNameWithoutExtension(processPath);
+            if (name.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+                return processPath;
+        }
+        return matchingDotnetExe ?? "dotnet";
+    }
+
     internal static (string FileName, string[] PrefixArgs)?
         ResolveLaunch(AxTypeLibRoute route, string helperDll,
             out string? error)
     {
         error = null;
         if (route.HelperBitness == PeBitness.CurrentProcess)
-            return ("dotnet", new[] { helperDll });
+            return (ChooseSameBitnessDotnet(
+                        Environment.ProcessPath,
+                        MatchingDotnetExe(PeBitness.CurrentProcess)),
+                    new[] { helperDll });
 
         // Cross-bitness: apphost exe for the target RID.
         try

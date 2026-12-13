@@ -1085,6 +1085,12 @@ internal sealed class MainForm : Form
             view.ViewChanged += _ => UpdateRightPanel();
             view.HandlerRequested += (v, control, eventName) =>
                 v.EnsureHandlerAndJump(control, eventName);
+            view.DiagnosticLog += message =>
+            {
+                _output.AppendText($"> {message}\r\n");
+                _output.SelectionStart = _output.TextLength;
+                _output.ScrollToCaret();
+            };
             _views[document] = view;
             _docs.TabPages.Add(view.Page);
         }

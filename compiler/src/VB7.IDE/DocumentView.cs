@@ -60,6 +60,8 @@ internal sealed class DocumentView
             Canvas = new DesignCanvas(designer) { Dock = DockStyle.Fill };
             Canvas.HandlerRequested += (control, eventName) =>
                 HandlerRequested?.Invoke(this, control, eventName);
+            Canvas.DiagnosticLog += message =>
+                DiagnosticLog?.Invoke(message);
             _designPage = new TabPage("Design")
             {
                 BackColor = Theme.Background,
@@ -112,6 +114,9 @@ internal sealed class DocumentView
     public event Action<DocumentView>? OverwriteModeChanged;
     public event Action<DocumentView>? ViewChanged;
     public event Action<DocumentView, FrmControl, string>? HandlerRequested;
+    /// <summary>Designer diagnostics (OCX hosting attempts) for
+    /// the IDE Output log.</summary>
+    public event Action<string>? DiagnosticLog;
 
     private static string Normalize(string text) =>
         text.Replace("\r\n", "\n").Replace('\r', '\n');

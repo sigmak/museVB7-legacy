@@ -67,6 +67,39 @@ public sealed class DesignCanvas : Panel
     /// event handler (MainForm shows the code).</summary>
     public event Action<FrmControl, string>? HandlerRequested;
 
+    /// <summary>OCX hosting attempt results (hosted real control /
+    /// placeholder + specific reason / activation failure). The IDE
+    /// shell routes this to the Output log; deduped per control so
+    /// canvas rebuilds don't spam it. Subscribing replays the
+    /// current entries (the first Rebuild runs in the constructor,
+    /// before the shell can subscribe).</summary>
+    public event Action<string>? DiagnosticLog
+    {
+        add
+        {
+            _diagnosticLog += value;
+            if (value is not null)
+                foreach (var line in _ocxLogged.Values)
+                    value(line);
+        }
+        remove => _diagnosticLog -= value;
+    }
+
+    private Action<string>? _diagnosticLog;
+
+    private readonly Dictionary<string, string> _ocxLogged = new();
+    private readonly Dictionary<FrmControl, string> _ocxReasons =
+        new();
+
+    private void LogOcxOnce(string controlName, string line)
+    {
+        if (_ocxLogged.TryGetValue(controlName, out var previous) &&
+            previous == line)
+            return;
+        _ocxLogged[controlName] = line;
+        _diagnosticLog?.Invoke(line);
+    }
+
     public DesignCanvas(DesignerSession session)
     {
         _session = session;
@@ -355,6 +388,14 @@ public sealed class DesignCanvas : Panel
         }
 
         AddVisuals(root, _client);
+        // Activation failures are only known after AddVisuals tried
+        // to host the real controls; pick the banner up then too.
+        if (ocxBanner is null && OcxBannerText(root) is { } late)
+        {
+            ocxBanner = late;
+            _surface.Location = new Point(_surface.Location.X,
+                _surface.Location.Y + 30);
+        }
         if (ocxBanner is not null)
         {
             var banner = new Label
@@ -398,6 +439,7 @@ public sealed class DesignCanvas : Panel
                 var trayVisual = CreateVisual(child);
                 _visuals[child] = trayVisual;
                 _tray.Controls.Add(trayVisual);
+                EndInitOcx(child, trayVisual);
                 continue;
             }
             if (ControlCatalog.IsStripItem(child))
@@ -452,6 +494,7 @@ public sealed class DesignCanvas : Panel
                 // round-trips the file as-is.
                 RouteForeignChild(parent, parentVisual, visual)
                     .Controls.Add(visual);
+            EndInitOcx(child, visual);
             if (ControlCatalog.IsContainer(child) ||
                 child.ShortType is "TabControl" or "SplitContainer" or
                     "ToolStrip" or "StatusStrip")
@@ -577,25 +620,45 @@ public sealed class DesignCanvas : Panel
 
     // ---- OCX real hosting ----------------------------------------------
 
-    /// <summary>Why this OCX control cannot be hosted for real in
-    /// this process, or null when it can (model known, registered,
-    /// bitness matches or is unknown-but-attemptable).</summary>
-    private string? OcxPlaceholderReason(FrmControl control)
+    /// <summary>Hosting decision for this OCX control from the
+    /// facts available here: model, effective bitness (model, else
+    /// PE header of the registered server), registration. Pure
+    /// decision logic lives in AxHosting (headless-tested).</summary>
+    private AxHostingDecision OcxDecision(FrmControl control)
     {
-        if (_session.ActiveXInfoFor(control) is not { } model)
-            return "type library not loaded: add the OCX reference " +
-                   "and open the project on Windows";
-        if (model.Library.Bitness != AxBitness.Unknown &&
-            AxProjectBitness.DesignerPlaceholderReason(
-                model.Library.Bitness, PeBitness.CurrentProcess)
-                is { } bitnessReason)
-            return bitnessReason;
-        if (!VbAxHost.IsRegistered(
-                model.CoClass.Clsid.ToString("B")))
-            return "OCX is not registered on this PC: register it " +
-                   "with regsvr32 (32-bit OCX: SysWOW64\\regsvr32.exe)";
-        return null;
+        var model = _session.ActiveXInfoFor(control);
+        string? clsid = null;
+        string? serverPath = null;
+        var bitness = AxBitness.Unknown;
+        if (model is { } known)
+        {
+            clsid = known.CoClass.Clsid.ToString("B");
+            serverPath = VbAxHost.RegisteredServerPath(clsid);
+            bitness = known.Library.Bitness;
+            if (bitness == AxBitness.Unknown &&
+                serverPath is not null)
+                bitness = PeBitness.ReadFile(serverPath);
+        }
+        return AxHosting.Decide(new AxHostingFacts(
+            control.Name, control.TypeName,
+            ModelPresent: model is not null,
+            ModelDiagnostic: model is null
+                ? string.Join("; ", _session.ActiveXDiagnostics)
+                : null,
+            OcxBitness: bitness,
+            ProcessBitness: PeBitness.CurrentProcess,
+            Registered: serverPath is not null,
+            Clsid: clsid,
+            RegisteredServerPath: serverPath));
     }
+
+    /// <summary>Why this OCX control is a placeholder, or null when
+    /// it hosts for real. Activation failures from the last attempt
+    /// win over the pre-check decision.</summary>
+    private string? OcxPlaceholderReason(FrmControl control) =>
+        _ocxReasons.TryGetValue(control, out var stored)
+            ? stored
+            : OcxDecision(control).Reason;
 
     private string? OcxBannerText(FrmControl root)
     {
@@ -618,7 +681,13 @@ public sealed class DesignCanvas : Panel
     /// the designer never crashes on a broken OCX.</summary>
     private Control? TryCreateOcxVisual(FrmControl control)
     {
-        if (OcxPlaceholderReason(control) is not null) return null;
+        var decision = OcxDecision(control);
+        if (!decision.CanHost)
+        {
+            _ocxReasons[control] = decision.Reason!;
+            LogOcxOnce(control.Name, decision.LogLine);
+            return null;
+        }
         var model = _session.ActiveXInfoFor(control)!.Value;
         try
         {
@@ -628,6 +697,11 @@ public sealed class DesignCanvas : Panel
                 model.CoClass.EventInterfaceId == Guid.Empty
                     ? null
                     : model.CoClass.EventInterfaceId.ToString("B"));
+            // AxHost initialization protocol (what the WinForms
+            // designer generates): BeginInit before siting,
+            // EndInit after the host is parented (AddVisuals).
+            ((System.ComponentModel.ISupportInitialize)host)
+                .BeginInit();
             // Design mode ambient: the OCX must know it is being
             // designed (UserMode = False), like VB6.
             host.AmbientUserMode = false;
@@ -635,6 +709,8 @@ public sealed class DesignCanvas : Panel
             // Force creation now so a broken OCX falls back to the
             // placeholder instead of failing later on the canvas.
             host.EnsureOcx();
+            _ocxReasons.Remove(control);
+            LogOcxOnce(control.Name, decision.LogLine);
             // The OCX's own property pages (ISpecifyPropertyPages),
             // VB6 right-click "Properties..." verb.
             if (host.HasOcxPropertyPages)
@@ -664,7 +740,36 @@ public sealed class DesignCanvas : Panel
                                        System.Runtime.InteropServices
                                            .COMException)
         {
+            // Specific reason on the placeholder + Output log —
+            // never a generic rectangle (2026-12-13).
+            var (reason, log) = AxHosting.ActivationFailure(
+                control.Name, control.TypeName,
+                model.CoClass.Clsid.ToString("B"), ex);
+            _ocxReasons[control] = reason;
+            LogOcxOnce(control.Name, log);
             return null;
+        }
+    }
+
+    /// <summary>Complete the AxHost BeginInit/EndInit protocol
+    /// after the host is sited in its parent. A failure here is
+    /// logged with the specific error; the canvas stays up.</summary>
+    private void EndInitOcx(FrmControl control, Control visual)
+    {
+        if (visual is not VbAxHost host) return;
+        try
+        {
+            ((System.ComponentModel.ISupportInitialize)host)
+                .EndInit();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or
+                                       System.Runtime.InteropServices
+                                           .COMException)
+        {
+            var (reason, log) = AxHosting.ActivationFailure(
+                control.Name, control.TypeName, host.Clsid, ex);
+            _ocxReasons[control] = reason;
+            LogOcxOnce(control.Name, log);
         }
     }
 
@@ -749,7 +854,8 @@ public sealed class DesignCanvas : Panel
                     Caption = control.GetString("Caption") ??
                               control.Name,
                     Reason = OcxPlaceholderReason(control) ??
-                             "real control could not be created",
+                             "real control could not be created " +
+                             "(see Output log)",
                 };
         }
         else

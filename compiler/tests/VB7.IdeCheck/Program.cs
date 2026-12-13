@@ -3127,6 +3127,117 @@ Check("ocx: bitness gate routes helper by OCX bitness", () =>
         "64-bit OCX in x86 IDE is a placeholder");
 });
 
+Check("ocx: designer hosting decision matrix + specific reasons", () =>
+{
+    // 2026-12-13 user test: x86 IDE still showed a generic
+    // "ocx placeholder" rectangle for a 32-bit OCX. The decision
+    // must host when bitness matches and otherwise name the exact
+    // reason (both bitness values / CLSID / load error).
+    static AxHostingFacts Facts(
+        bool model = true, AxBitness ocx = AxBitness.X86,
+        AxBitness process = AxBitness.X86, bool registered = true,
+        string? diagnostic = null) => new(
+        "Spread1", "FPSpreadADO.fpSpread", model, diagnostic,
+        ocx, process, registered,
+        "{6C19B7A1-0B7B-11D2-B8E8-00A0C90F26F4}",
+        @"C:\Windows\SysWOW64\SPR32X80.OCX");
+
+    var host = AxHosting.Decide(Facts());
+    Assert(host.CanHost && host.Reason is null,
+        "32-bit OCX + x86 IDE + registered + model hosts for real");
+    Assert(host.LogLine.Contains("hosting real control") &&
+           host.LogLine.Contains("32-bit"),
+        "hosting attempt is logged with bitness");
+
+    var mismatch = AxHosting.Decide(Facts(process: AxBitness.X64));
+    Assert(!mismatch.CanHost &&
+           mismatch.Reason!.Contains("32-bit (x86)") &&
+           mismatch.Reason.Contains("64-bit (x64)") &&
+           mismatch.Reason.Contains("win-x86"),
+        "mismatch reason names both bitness values + fix");
+
+    var unregistered = AxHosting.Decide(Facts(registered: false));
+    Assert(!unregistered.CanHost &&
+           unregistered.Reason!.Contains("not registered") &&
+           unregistered.Reason.Contains("6C19B7A1") &&
+           unregistered.Reason.Contains(@"SysWOW64\regsvr32"),
+        "unregistered reason names CLSID + 32-bit regsvr32");
+
+    var noModel = AxHosting.Decide(Facts(model: false,
+        diagnostic: "FPSpreadADO: type-library helper (win-x86) " +
+                    "crashed reading the OCX (exit code -1)"));
+    Assert(!noModel.CanHost &&
+           noModel.Reason!.Contains("helper (win-x86) crashed"),
+        "missing model reason carries the load diagnostic");
+
+    var unknown = AxHosting.Decide(Facts(ocx: AxBitness.Unknown));
+    Assert(unknown.CanHost,
+        "unknown bitness + registered still attempts hosting");
+
+    var (reason, log) = AxHosting.ActivationFailure(
+        "Spread1", "FPSpreadADO.fpSpread",
+        "{6C19B7A1-0B7B-11D2-B8E8-00A0C90F26F4}",
+        new InvalidOperationException("license required",
+            new System.Runtime.InteropServices.COMException(
+                "class not licensed", unchecked((int)0x80040112))));
+    Assert(reason.Contains("activation failed") &&
+           reason.Contains("0x80040112") &&
+           log.Contains("Spread1"),
+        "activation failure reason names HRESULT, never generic");
+});
+
+Check("ocx: same-bitness helper uses matching dotnet host", () =>
+{
+    // Bare "dotnet" resolves via PATH (usually the 64-bit install):
+    // an x86 IDE launched a 64-bit helper that died on the 32-bit
+    // OCX, the model never loaded, placeholder forever.
+    Assert(AxTypeLibHelperClient.ChooseSameBitnessDotnet(
+               @"C:\Program Files (x86)\dotnet\dotnet.exe",
+               @"C:\Program Files (x86)\dotnet\dotnet.exe") ==
+           @"C:\Program Files (x86)\dotnet\dotnet.exe",
+        "x86 IDE (launched via x86 dotnet) reuses that host");
+    Assert(AxTypeLibHelperClient.ChooseSameBitnessDotnet(
+               @"C:\vb7\VB7.IDE.exe",
+               @"C:\Program Files (x86)\dotnet\dotnet.exe") ==
+           @"C:\Program Files (x86)\dotnet\dotnet.exe",
+        "apphost IDE uses the Program Files host for its bitness");
+    Assert(AxTypeLibHelperClient.ChooseSameBitnessDotnet(
+               null, null) == "dotnet",
+        "bare dotnet only as last resort");
+});
+
+Check("ocx: model load failure surfaces as diagnostic", () =>
+{
+    // The placeholder reason must carry WHY the model is missing;
+    // ActiveXTypeLibraries used to discard the error (out _).
+    var dir = Directory.CreateDirectory(Path.Combine(
+        Path.GetTempPath(),
+        "vb7-ocx-diag-" + Guid.NewGuid().ToString("N"))).FullName;
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "DiagProj");
+        session.AddOcxReference(Path.Combine(dir, "MISSING.OCX"),
+            "MissingGrid");
+        Assert(session.ActiveXTypeLibraries().Count == 0,
+            "missing OCX contributes no model");
+        Assert(session.ActiveXDiagnostics.Any(d =>
+                   d.Contains("MissingGrid")),
+            "diagnostic names the reference and the failure: " +
+            string.Join(" | ", session.ActiveXDiagnostics));
+        var form = session.Documents.First(
+            d => d.Designer is not null).Designer!;
+        Assert(form.ActiveXDiagnostics.Count > 0,
+            "diagnostics synced into designer session");
+        var added = session.AddForm("Form2").Designer!;
+        Assert(added.ActiveXDiagnostics.Count > 0,
+            "form added later still gets models/diagnostics");
+    }
+    finally
+    {
+        Directory.Delete(dir, recursive: true);
+    }
+});
+
 Check("ocx: synthetic PE bitness detection", () =>
 {
     static byte[] Pe(ushort machine)
