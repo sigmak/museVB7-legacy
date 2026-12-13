@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using VB7.Compiler.ActiveX;
 
 namespace VB7.Compiler;
 
@@ -8,7 +9,14 @@ public sealed record CompileResult(byte[] Dll, string GeneratedCSharp,
     // Embedded icon manifest resources (resource name -> .ico
     // bytes): the publish path re-embeds these in its temporary
     // SDK project, since it recompiles the generated C#.
-    IReadOnlyDictionary<string, byte[]>? IconResources = null);
+    IReadOnlyDictionary<string, byte[]>? IconResources = null,
+    // Made-exe architecture from hosted OCX bitness (win-x86 for a
+    // 32-bit OCX, else win-x64); vb7c uses it for the apphost
+    // template, deps.json and publish RID.
+    AxBitnessDecision? ActiveXDecision = null,
+    // Non-fatal compile warnings (e.g. OCX control compiled to the
+    // placeholder because no type-library model was supplied).
+    IReadOnlyList<string>? Warnings = null);
 
 /// <summary>One source file of a project compile (.bas/.cls/.frm).
 /// SourcePath (when known) anchors relative form-icon paths.</summary>
@@ -41,7 +49,13 @@ public sealed record CompileOptions(
     byte[]? ProjectIcon = null,
     // Project folder: fallback anchor for relative form-icon paths
     // when a ModuleInput has no SourcePath.
-    string? ProjectDirectory = null);
+    string? ProjectDirectory = null,
+    // OCX type-library models for the project's ActiveX references
+    // (read on Windows by AxTypeLibReader; tests inject fixtures).
+    // Controls whose model is present compile to the generated
+    // Ax<Name> wrapper over VbAxHost (real hosting); controls
+    // without one fall back to the placeholder with a warning.
+    IReadOnlyList<AxTypeLibrary>? ActiveXTypeLibraries = null);
 
 /// <summary>
 /// VB6 source -> AST -> C# -> Roslyn -> framework-dependent dll/exe.
@@ -82,7 +96,7 @@ public static class VbCompiler
         var customControls = options.CustomControls ??
             BuildCustomControlInfos(referenceAssemblies);
         var iconResources = ResolveIconResources(inputs, asts, options);
-        var csharp = new CodeGen(asts,
+        var codeGen = new CodeGen(asts,
             new CodeGenOptions(options.WinForms, options.StartupForm,
                 referenceAssemblies, customControls,
                 HasProjectIcon: iconResources.ContainsKey(
@@ -91,7 +105,11 @@ public static class VbCompiler
                     .Where(k => k.StartsWith("VB7.FormIcon.",
                         StringComparison.Ordinal))
                     .Select(k => k["VB7.FormIcon.".Length..^".ico".Length])
-                    .ToList())).Generate();
+                    .ToList()));
+        if (options.WinForms)
+            codeGen.SetActiveX(options.ActiveXTypeLibraries,
+                ResolveFrxBlobs(inputs, asts, options));
+        var csharp = codeGen.Generate();
         if (options.Version is { } version)
         {
             // Assembly attributes must follow the using clauses.
@@ -154,7 +172,62 @@ public static class VbCompiler
                 "\n--- generated C# ---\n" + csharp);
         }
         return new CompileResult(stream.ToArray(), csharp, assemblyName,
-            options.WinForms, options.StartupForm, iconResources);
+            options.WinForms, options.StartupForm, iconResources,
+            codeGen.ActiveXDecision, codeGen.ActiveXWarnings);
+    }
+
+    /// <summary>.frx blobs referenced by OCX controls on the forms,
+    /// keyed "Form:Control:Property". The .frx file sits next to the
+    /// .frm (the reference names it); blob length is to the next
+    /// referenced offset or EOF (FrxFile). Missing .frx/blob simply
+    /// yields no entry — codegen comments it, never crashes.</summary>
+    private static Dictionary<string, byte[]> ResolveFrxBlobs(
+        IReadOnlyList<ModuleInput> inputs, List<ModuleAst> asts,
+        CompileOptions options)
+    {
+        var blobs = new Dictionary<string, byte[]>();
+        for (var i = 0; i < inputs.Count; i++)
+        {
+            var designer = asts[i].Designer;
+            if (designer is null) continue;
+            var anchor = inputs[i].SourcePath is { } sourcePath
+                ? Path.GetDirectoryName(Path.GetFullPath(sourcePath))
+                : options.ProjectDirectory;
+            if (anchor is null) continue;
+            var knownOffsets = FrxFile.ReferencedOffsets(designer);
+            var frxCache = new Dictionary<string, byte[]?>(
+                StringComparer.OrdinalIgnoreCase);
+            foreach (var control in designer.AllControls())
+            {
+                if (!CustomControlType.IsExternalOcxType(
+                        control.TypeName) ||
+                    CustomControlType.IsCustom(control.TypeName))
+                    continue;
+                foreach (var property in control.Properties)
+                {
+                    if (property.Value is not
+                        FrmValue.FrxReference reference ||
+                        FrxFile.ParseOffset(reference.Offset) is not
+                            { } offset)
+                        continue;
+                    var frxPath = Path.GetFullPath(Path.Combine(anchor,
+                        reference.File.Replace('\\',
+                            Path.DirectorySeparatorChar)));
+                    if (!frxCache.TryGetValue(frxPath, out var frxBytes))
+                    {
+                        frxBytes = File.Exists(frxPath)
+                            ? File.ReadAllBytes(frxPath) : null;
+                        frxCache[frxPath] = frxBytes;
+                    }
+                    if (frxBytes is not null &&
+                        FrxFile.ReadBlob(frxBytes, offset,
+                            knownOffsets) is { } blob)
+                        blobs[asts[i].Name + ":" + control.Name + ":" +
+                              property.Name] = blob;
+                }
+            }
+        }
+        return blobs;
     }
 
     /// <summary>Icon manifest resources for a WinForms compile:
@@ -323,12 +396,15 @@ public static class VbCompiler
     }
 
     /// <summary>
-    /// Produce a win-x64 apphost exe for a compiled dll: copy the
-    /// .NET apphost template from the Microsoft.NETCore.App.Host.win-x64
-    /// pack and embed the dll name, exactly as `dotnet publish` does
+    /// Produce a Windows apphost exe for a compiled dll: copy the
+    /// .NET apphost template from the Microsoft.NETCore.App.Host
+    /// pack for <paramref name="runtimeId"/> (win-x64 default;
+    /// win-x86 when the project hosts a 32-bit OCX) and embed the
+    /// dll name, exactly as `dotnet publish` does
     /// (the template carries a 64-char placeholder hash). This keeps
     /// Make a single Roslyn compile — no SDK publish step, no
-    /// self-contained bundle. VB7_APPHOST overrides the template path.
+    /// self-contained bundle. VB7_APPHOST (win-x64) /
+    /// VB7_APPHOST_X86 (win-x86) override the template path.
     /// When <paramref name="version"/> is given, a Win32 VERSIONINFO
     /// resource is stamped into the exe (the bare template has no
     /// resource directory, so Explorer showed no file properties);
@@ -339,14 +415,22 @@ public static class VbCompiler
     /// </summary>
     public static byte[] CreateAppHost(string dllFileName,
         VersionInfo? version = null, string? exeFileName = null,
-        byte[]? icon = null)
+        byte[]? icon = null, string runtimeId = "win-x64")
     {
-        var template = FindAppHostTemplate()
+        var template = FindAppHostTemplate(runtimeId)
             ?? throw new CompileException(
-                "win-x64 apphost template not found " +
-                "(Microsoft.NETCore.App.Host.win-x64 pack). Install the " +
-                ".NET 10 SDK or publish a win-x64 project once so NuGet " +
-                "caches the pack, or set VB7_APPHOST to apphost.exe.");
+                $"{runtimeId} apphost template not found " +
+                $"(Microsoft.NETCore.App.Host.{runtimeId} pack). " +
+                "Install the .NET 10 SDK or publish a " +
+                $"{runtimeId} project once so NuGet caches the pack" +
+                (runtimeId == "win-x86"
+                    ? " (a 32-bit OCX project needs the win-x86 host " +
+                      "pack; `dotnet publish -r win-x86` fetches it)"
+                    : "") +
+                ", or set " +
+                (runtimeId == "win-x86"
+                    ? "VB7_APPHOST_X86" : "VB7_APPHOST") +
+                " to apphost.exe.");
         var bytes = File.ReadAllBytes(template);
         // Placeholder embedded by the host pack (dotnet/runtime
         // HostWriter): replaced with the dll name, NUL-padded.
@@ -391,9 +475,10 @@ public static class VbCompiler
         return -1;
     }
 
-    private static string? FindAppHostTemplate()
+    private static string? FindAppHostTemplate(string runtimeId)
     {
-        var env = Environment.GetEnvironmentVariable("VB7_APPHOST");
+        var env = Environment.GetEnvironmentVariable(
+            runtimeId == "win-x86" ? "VB7_APPHOST_X86" : "VB7_APPHOST");
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
 
         var roots = new List<string>();
@@ -403,12 +488,12 @@ public static class VbCompiler
             : Directory.GetParent(runtimeDir)?.Parent?.Parent?.FullName;
         if (dotnetRoot is not null)
             roots.Add(Path.Combine(dotnetRoot, "packs",
-                "Microsoft.NETCore.App.Host.win-x64"));
+                "Microsoft.NETCore.App.Host." + runtimeId));
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         roots.Add(Path.Combine(home, ".dotnet", "packs",
-            "Microsoft.NETCore.App.Host.win-x64"));
+            "Microsoft.NETCore.App.Host." + runtimeId));
         roots.Add(Path.Combine(home, ".nuget", "packages",
-            "microsoft.netcore.app.host.win-x64"));
+            "microsoft.netcore.app.host." + runtimeId));
 
         foreach (var root in roots)
         {
@@ -416,8 +501,8 @@ public static class VbCompiler
             foreach (var version in Directory.GetDirectories(root)
                          .OrderByDescending(d => d))
             {
-                var candidate = Path.Combine(version, "runtimes", "win-x64",
-                    "native", "apphost.exe");
+                var candidate = Path.Combine(version, "runtimes",
+                    runtimeId, "native", "apphost.exe");
                 if (File.Exists(candidate)) return candidate;
             }
         }
@@ -453,9 +538,11 @@ public static class VbCompiler
         DepsJson(assemblyName, Array.Empty<string>());
 
     /// <summary>deps.json including external reference assemblies
-    /// (app-local dlls copied to bin/ by vb7c).</summary>
+    /// (app-local dlls copied to bin/ by vb7c). runtimeId is win-x86
+    /// for a project hosting a 32-bit OCX.</summary>
     public static string DepsJson(string assemblyName,
-        IReadOnlyList<string> referenceAssemblyFiles)
+        IReadOnlyList<string> referenceAssemblyFiles,
+        string runtimeId = "win-x64")
     {
         string Name(string file) => Path.GetFileNameWithoutExtension(file);
         var extraDeps = string.Concat(referenceAssemblyFiles.Select(f =>
@@ -468,10 +555,10 @@ public static class VbCompiler
             "/1.0.0\": { \"type\": \"project\", \"serviceable\": false, \"sha512\": \"\" }"));
         return $$"""
         {
-          "runtimeTarget": { "name": ".NETCoreApp,Version=v10.0/win-x64", "signature": "" },
+          "runtimeTarget": { "name": ".NETCoreApp,Version=v10.0/{{runtimeId}}", "signature": "" },
           "compilationOptions": {},
           "targets": {
-            ".NETCoreApp,Version=v10.0/win-x64": {
+            ".NETCoreApp,Version=v10.0/{{runtimeId}}": {
               "{{assemblyName}}/1.0.0": {
                 "runtime": { "{{assemblyName}}.dll": {} },
                 "dependencies": { "VB7.Runtime": "1.0.0", "VB7.WinForms": "1.0.0"{{extraDeps}} }

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using VB7.Compiler;
+using VB7.Compiler.ActiveX;
 
 // vb7c — VB7 command-line compiler (roadmap phase 3A: WinForms forms)
 // usage: vb7c <input.bas|.cls|.frm|.vbp> <output-dir> [--headless]
@@ -7,8 +8,9 @@ using VB7.Compiler;
 //                  self-contained-single-file|self-contained-compressed]
 //        [--keep-generated]
 //
-// A project with forms compiles to a win-x64 framework-dependent
-// WinForms exe (apphost + dll + runtimeconfig + deps.json +
+// A project with forms compiles to a framework-dependent
+// WinForms exe (win-x64, or win-x86 when it hosts a 32-bit OCX;
+// apphost + dll + runtimeconfig + deps.json +
 // VB7.Runtime.dll + VB7.WinForms.dll) — the PascalABC.NET model:
 // small exe, shared .NET 10 Desktop Runtime. --headless keeps the
 // phase-2 dll output with VBControl stubs (runs anywhere, used by
@@ -117,9 +119,46 @@ try
               StringComparison.OrdinalIgnoreCase)
             ? project.ExeName
             : project.ExeName + ".exe";
+    // OCX/COM references: read the type library on Windows so OCX
+    // controls compile to the generated ActiveX wrapper (real
+    // hosting) and the made exe targets the OCX bitness. Without a
+    // model (off Windows / file missing / unregistered) the control
+    // falls back to the placeholder with a warning, never silently.
+    var activeXLibraries = new List<AxTypeLibrary>();
     foreach (var comReference in project.ComReferences)
-        Console.WriteLine($"reference: {comReference} " +
-            "(COM/OCX: placeholder only, no AxHost hosting yet)");
+    {
+        var path = ResolveOcxPath(comReference, project.ProjectDirectory);
+        if (path is not null &&
+            AxTypeLibReader.TryRead(path, out var library, out _) &&
+            library is not null)
+        {
+            activeXLibraries.Add(library);
+            Console.WriteLine($"reference: {comReference.Name} " +
+                $"({path}) ActiveX type library {library.Name} " +
+                $"v{library.Version}, {library.Bitness.Describe()}, " +
+                $"{library.Classes.Count} coclass(es)");
+            continue;
+        }
+        if (comReference.Guid is not null &&
+            Guid.TryParse(comReference.Guid, out var typeLibGuid) &&
+            AxTypeLibReader.TryReadRegistered(typeLibGuid,
+                comReference.Version, out var registered, out _) &&
+            registered is not null)
+        {
+            activeXLibraries.Add(registered);
+            Console.WriteLine($"reference: {comReference.Name} " +
+                $"registered ActiveX type library {registered.Name} " +
+                $"v{registered.Version}, " +
+                $"{registered.Bitness.Describe()}");
+            continue;
+        }
+        Console.WriteLine($"reference: {comReference.Name} " +
+            $"({comReference.Path}) COM/OCX type library not read " +
+            (OperatingSystem.IsWindows()
+                ? "(file/registration missing)"
+                : "(building off Windows)") +
+            "; OCX controls compile to the placeholder");
+    }
     // Exe icon: project icon (VB7Icon= in the .vbp), else the
     // startup form's VB7Icon (VB6 IconForm behavior), else the
     // shipped VB7 default — never the generic apphost icon.
@@ -153,7 +192,15 @@ try
         new CompileOptions(winForms, startupForm, Version: effectiveVersion,
             ReferenceAssemblies: project.ReferenceAssemblies,
             ProjectIcon: projectIcon,
-            ProjectDirectory: project.ProjectDirectory));
+            ProjectDirectory: project.ProjectDirectory,
+            ActiveXTypeLibraries: activeXLibraries));
+    foreach (var warning in result.Warnings ??
+                            Array.Empty<string>())
+        Console.WriteLine("warning:   " + warning);
+    var runtimeId = result.ActiveXDecision?.RuntimeId ?? "win-x64";
+    if (result.ActiveXDecision is { } decision &&
+        decision.RuntimeId != "win-x64")
+        Console.WriteLine($"activex:   {decision.Reason}");
     var csPath = BuildOutputLayout.GeneratedSourcePath(
         inputPath, outDir, project.AssemblyName, keepGenerated);
     Directory.CreateDirectory(Path.GetDirectoryName(csPath)!);
@@ -171,7 +218,7 @@ try
         await PublishDeployment(deploy, inputPath, project.AssemblyName,
             result.GeneratedCSharp, outDir, project.ReferenceAssemblies,
             effectiveVersion, exeFileName, exeIcon,
-            result.IconResources);
+            result.IconResources, runtimeId);
         Console.WriteLine($"icon:      {exeIconSource}");
         await PersistIncrementedVersion(inputPath, project, version);
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
@@ -207,26 +254,28 @@ try
         var exePath = Path.Combine(outDir, project.AssemblyName + ".exe");
         var apphost = VbCompiler.CreateAppHost(
             project.AssemblyName + ".dll", effectiveVersion, exeFileName,
-            exeIcon);
+            exeIcon, runtimeId);
         await File.WriteAllBytesAsync(exePath, apphost);
         await File.WriteAllTextAsync(
             Path.Combine(outDir, project.AssemblyName + ".deps.json"),
             VbCompiler.DepsJson(project.AssemblyName,
                 project.ReferenceAssemblies
-                    .Select(Path.GetFileName).Cast<string>().ToList()));
+                    .Select(Path.GetFileName).Cast<string>().ToList(),
+                runtimeId));
         var winFormsDll = VbCompiler.FindWinFormsAssembly()
             ?? throw new CompileException("VB7.WinForms.dll not found");
         var winFormsDest = Path.Combine(outDir, "VB7.WinForms.dll");
         File.Copy(winFormsDll, winFormsDest, overwrite: true);
 
-        Console.WriteLine($"compiled:  {exePath}  {apphost.Length:N0} bytes (apphost, win-x64)");
+        Console.WriteLine($"compiled:  {exePath}  {apphost.Length:N0} bytes (apphost, {runtimeId})");
         Console.WriteLine($"           {dllPath}  {dllBytes.Length:N0} bytes");
         Console.WriteLine($"runtime:   {runtimeDest}  {new FileInfo(runtimeDest).Length:N0} bytes");
         Console.WriteLine($"           {winFormsDest}  {new FileInfo(winFormsDest).Length:N0} bytes");
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
         Console.WriteLine($"icon:      {exeIconSource}");
-        Console.WriteLine("run:       on Windows with .NET 10 Desktop Runtime: " +
-                          Path.GetFileName(exePath));
+        Console.WriteLine("run:       on Windows with .NET 10 Desktop Runtime" +
+                          (runtimeId == "win-x86" ? " (32-bit)" : "") +
+                          ": " + Path.GetFileName(exePath));
     }
     else
     {
@@ -244,6 +293,26 @@ catch (CompileException ex)
 {
     Console.Error.WriteLine("vb7c: " + ex.Message);
     return 1;
+}
+
+/// <summary>Locate an OCX/COM reference file: stored path first,
+/// then the Windows system folders for bare VB6 file names
+/// (MSCOMCTL.OCX lives in SysWOW64).</summary>
+static string? ResolveOcxPath(ProjectReference reference,
+    string projectDirectory)
+{
+    var resolved = reference.ResolvePath(projectDirectory);
+    if (resolved is not null && File.Exists(resolved)) return resolved;
+    var fileName = Path.GetFileName(reference.Path.Replace('\\', '/'));
+    if (fileName.Length == 0) return null;
+    var windows = Environment.GetFolderPath(
+        Environment.SpecialFolder.Windows);
+    foreach (var folder in new[] { "SysWOW64", "System32" })
+    {
+        var candidate = Path.Combine(windows, folder, fileName);
+        if (File.Exists(candidate)) return candidate;
+    }
+    return null;
 }
 
 static async Task<ProjectInputs> LoadInputs(string inputPath)
@@ -269,7 +338,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
             DeploymentMode.FrameworkDependent, KeepGenerated: false,
             Version: null, AutoIncrementVersion: false,
             ReferenceAssemblies: new List<string>(),
-            ComReferences: new List<string>(), ExeName: null,
+            ComReferences: new List<ProjectReference>(), ExeName: null,
             IconPath: null,
             ProjectDirectory: Path.GetDirectoryName(inputPath)!);
     }
@@ -288,7 +357,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     var hasVersionKeys = false;
     var autoIncrementVersion = false;
     var referenceAssemblies = new List<string>();
-    var comReferences = new List<string>();
+    var comReferences = new List<ProjectReference>();
     string? exeName = null;
     string? iconPath = null;
     var vbpText = SourceText.Decode(
@@ -360,7 +429,8 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
             case "vb7ocx":
             {
                 // External references: .NET assemblies join the
-                // compile; COM/OCX are reported (placeholder only).
+                // compile; COM/OCX type libraries are read for
+                // real ActiveX hosting (see above).
                 if (ProjectReference.TryParseVbpLine(key, value,
                         out var reference))
                 {
@@ -379,8 +449,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
                     }
                     else
                     {
-                        comReferences.Add(
-                            $"{reference.Name} ({reference.Path})");
+                        comReferences.Add(reference);
                     }
                 }
                 break;
@@ -492,7 +561,8 @@ static async Task PublishDeployment(DeploymentMode deploy,
     string inputPath, string assemblyName, string generatedCSharp,
     string outDir, IReadOnlyList<string> referenceAssemblies,
     VersionInfo version, string exeFileName, byte[]? exeIcon,
-    IReadOnlyDictionary<string, byte[]>? iconResources)
+    IReadOnlyDictionary<string, byte[]>? iconResources,
+    string runtimeId = "win-x64")
 {
     var dotnet = FindDotnet()
         ?? throw new CompileException(
@@ -528,7 +598,7 @@ static async Task PublishDeployment(DeploymentMode deploy,
         await File.WriteAllTextAsync(projectPath,
             DeploymentPublish.ProjectXml(
                 assemblyName, runtimeDll, winFormsDll,
-                referenceAssemblies, embedded));
+                referenceAssemblies, runtimeId, embedded));
 
         var start = new ProcessStartInfo(dotnet)
         {
@@ -538,7 +608,7 @@ static async Task PublishDeployment(DeploymentMode deploy,
             CreateNoWindow = true,
         };
         foreach (var argument in DeploymentPublish.PublishArguments(
-                     deploy, projectPath, publishDir))
+                     deploy, projectPath, publishDir, runtimeId))
             start.ArgumentList.Add(argument);
         using var process = Process.Start(start)
             ?? throw new CompileException($"Could not start {dotnet}");
@@ -661,6 +731,7 @@ static async Task PersistIncrementedVersion(string inputPath,
 sealed record ProjectInputs(List<ModuleInput> Inputs, string AssemblyName,
     string? StartupForm, bool StartupIsSubMain, DeploymentMode Deployment,
     bool KeepGenerated, VersionInfo? Version, bool AutoIncrementVersion,
-    List<string> ReferenceAssemblies, List<string> ComReferences,
+    List<string> ReferenceAssemblies,
+    List<ProjectReference> ComReferences,
     string? ExeName, string? IconPath, string ProjectDirectory);
 

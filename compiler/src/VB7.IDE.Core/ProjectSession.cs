@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using VB7.Compiler;
+using VB7.Compiler.ActiveX;
 using VB7.Designer;
 
 namespace VB7.Ide;
@@ -661,8 +662,66 @@ public sealed class ProjectSession
         return result;
     }
 
+    private IReadOnlyList<AxTypeLibrary>? _activeXCache;
+
+    /// <summary>OCX type-library models for the project's OCX/COM
+    /// references (real ActiveX hosting). Read on Windows via
+    /// AxTypeLibReader from the referenced file (bare VB6 file names
+    /// are searched in System32/SysWOW64), falling back to the
+    /// registered type library by GUID. Off Windows, or when the
+    /// file/registration is missing, the reference contributes no
+    /// model and its controls render/compile as placeholders with
+    /// the reason. Cached until references change.</summary>
+    public IReadOnlyList<AxTypeLibrary> ActiveXTypeLibraries()
+    {
+        if (_activeXCache is not null) return _activeXCache;
+        var result = new List<AxTypeLibrary>();
+        foreach (var reference in Project.References.Where(r =>
+                     r.Kind is ReferenceKind.OcxControl or
+                               ReferenceKind.ComTypeLibrary))
+        {
+            var path = ResolveOcxPath(reference);
+            if (path is not null &&
+                AxTypeLibReader.TryRead(path, out var library, out _) &&
+                library is not null)
+            {
+                result.Add(library);
+                continue;
+            }
+            if (reference.Guid is not null &&
+                Guid.TryParse(reference.Guid, out var guid) &&
+                AxTypeLibReader.TryReadRegistered(guid,
+                    reference.Version, out var registered, out _) &&
+                registered is not null)
+                result.Add(registered);
+        }
+        _activeXCache = result;
+        return result;
+    }
+
+    private string? ResolveOcxPath(ProjectReference reference)
+    {
+        var resolved = reference.ResolvePath(ProjectDirectory);
+        if (resolved is not null && File.Exists(resolved))
+            return resolved;
+        // VB6 Object= lines often carry a bare file name
+        // (MSCOMCTL.OCX) that lives in the Windows system folders.
+        var fileName = Path.GetFileName(
+            reference.Path.Replace('\\', '/'));
+        if (fileName.Length == 0) return null;
+        var windows = Environment.GetFolderPath(
+            Environment.SpecialFolder.Windows);
+        foreach (var folder in new[] { "SysWOW64", "System32" })
+        {
+            var candidate = Path.Combine(windows, folder, fileName);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
+
     /// <summary>Toolbox Custom-group entries: chosen .NET controls
-    /// plus one entry per OCX reference. A chosen control whose
+    /// plus OCX controls (one per coclass when the type library is
+    /// readable, else one per OCX reference). A chosen control whose
     /// assembly is missing still appears (placing it yields a
     /// placeholder with a clear message, not a crash).</summary>
     public IReadOnlyList<PaletteItem> CustomPaletteItems()
@@ -683,9 +742,25 @@ public sealed class ProjectSession
                     2415, 1215, entry.AssemblyName, entry.FullTypeName,
                     entry.AssemblyPath));
         }
-        foreach (var reference in Project.References.Where(r =>
-                     r.Kind == ReferenceKind.OcxControl))
-            items.Add(PaletteItem.ForOcx(reference.Name));
+        var libraries = ActiveXTypeLibraries();
+        var ocxReferences = Project.References.Where(r =>
+            r.Kind == ReferenceKind.OcxControl).ToList();
+        if (libraries.Count > 0 && ocxReferences.Count > 0)
+        {
+            foreach (var library in libraries)
+            {
+                var controls = library.Classes
+                    .Where(c => c.IsControl).ToList();
+                foreach (var coclass in controls.Count > 0
+                             ? controls : library.Classes)
+                    items.Add(PaletteItem.ForOcx(coclass));
+            }
+        }
+        else
+        {
+            foreach (var reference in ocxReferences)
+                items.Add(PaletteItem.ForOcx(reference.Name));
+        }
         return items;
     }
 
@@ -708,18 +783,24 @@ public sealed class ProjectSession
         Project.References.AddRange(references);
         Project.ToolboxControls.Clear();
         Project.ToolboxControls.AddRange(toolboxControls);
+        _activeXCache = null;
         SyncCustomControls();
         RaiseChanged();
     }
 
-    /// <summary>Push current custom-control descriptors into every
-    /// open form's designer session.</summary>
+    /// <summary>Push current custom-control descriptors and OCX
+    /// type-library models into every open form's designer
+    /// session.</summary>
     public void SyncCustomControls()
     {
         var infos = CustomControlInfos();
+        var libraries = ActiveXTypeLibraries();
         foreach (var document in _documents)
             if (document.Designer is { } designer)
+            {
                 designer.CustomControls = infos;
+                designer.ActiveXTypeLibraries = libraries;
+            }
     }
 
     private string MakeRelative(string path)

@@ -115,6 +115,9 @@ public static class DeploymentPublish
     public static string ProjectXml(string assemblyName,
         string runtimeDllPath, string winFormsDllPath,
         IReadOnlyList<string>? referenceAssemblyPaths = null,
+        // win-x86 when the project hosts a 32-bit OCX: the publish
+        // must produce a 32-bit exe or the OCX cannot load.
+        string runtimeId = "win-x64",
         // Icon manifest resources (logical name -> file in the
         // temp project folder): the publish recompile must embed
         // the same VB7.ProjectIcon/FormIcon resources the Roslyn
@@ -144,6 +147,7 @@ public static class DeploymentPublish
             <ImplicitUsings>disable</ImplicitUsings>
             <Nullable>enable</Nullable>
             <AssemblyName>{Escape(assemblyName)}</AssemblyName>
+            <PlatformTarget>{(runtimeId == "win-x86" ? "x86" : "x64")}</PlatformTarget>
             <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
             <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
             <DebugType>none</DebugType>
@@ -172,13 +176,14 @@ public static class DeploymentPublish
     /// FrameworkDependent never reaches publish (vb7c emits it
     /// directly), so it is rejected here.</summary>
     public static IReadOnlyList<string> PublishArguments(
-        DeploymentMode mode, string projectPath, string outputDirectory)
+        DeploymentMode mode, string projectPath, string outputDirectory,
+        string runtimeId = "win-x64")
     {
         var args = new List<string>
         {
             "publish", projectPath,
             "-c", "Release",
-            "-r", "win-x64",
+            "-r", runtimeId,
             "-o", outputDirectory,
             "--nologo",
         };

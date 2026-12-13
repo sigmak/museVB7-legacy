@@ -163,9 +163,54 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
       체크 해제 → OK하면 참조와 도구상자 항목이 함께 사라진다.
       Cancel하면 기존 설정 그대로다. .vbp에
       Object={GUID}#버전#0; 전체경로 줄이 생긴다
-- [ ] COM/OCX 탭에서 .ocx를 등록하면 Custom 그룹에 뜨고, 폼에
-      올리면 이름 적힌 플레이스홀더로 그려진다 (실제 ActiveX
-      호스팅 아님). Make가 되고 공통 이벤트(Click)가 동작한다
+- [ ] COM/OCX 탭에서 .ocx를 등록하면 Custom 그룹에 coclass마다
+      항목이 뜨고, 폼에 올리면 실제 컨트롤이 그려진다
+      (플레이스홀더 아님). 단, 32비트 OCX는 IDE도 win-x86으로
+      실행해야 한다(아래 ActiveX 호스팅 항목 참조)
+
+## 실제 ActiveX(OCX) 호스팅 + 비트수
+
+준비: 알려진 32비트 OCX 하나(예: MSFLXGRD.OCX/MSCOMCTL.OCX)를
+등록한다(regsvr32, 32비트 OCX는 SysWOW64의 regsvr32). 32비트
+.NET 10 Desktop Runtime을 설치한다. IDE를 win-x86으로
+퍼블리시/실행한다(64비트 IDE에서는 32비트 OCX가 플레이스홀더+
+안내 배너로 그려지는 것이 정상이다).
+
+- [ ] 32비트 OCX 참조를 추가하면 도구상자 Custom 그룹에
+      coclass별 항목(예: MSFlexGrid)이 뜬다. 폼에 올리면 실제
+      그리드가 그려진다(회색 플레이스홀더 아님)
+- [ ] Object Inspector에 타입 라이브러리의 속성(Rows/Cols 등)이
+      OCX 카테고리로 뜨고, Rows를 바꾸면 캔버스의 실제 그리드
+      행 수가 바뀐다. BackColor는 색상 선택, Font는 폰트
+      대화상자로 편집된다
+- [ ] Events 탭에 OCX 이벤트(Click/RowColChange 등)가 서명과
+      함께 뜨고, 더블클릭하면 그 서명의 핸들러 스텁이 생긴다
+- [ ] 코드에서 `grid.TextMatrix(0, 0) = "이름"`,
+      `grid.AddItem "Alpha"`를 쓰고 Make → exe가 win-x86으로
+      만들어지고(빌드 출력에 win-x86 명시) 실행하면 실제
+      컨트롤이 동작한다. Click/RowColChange 핸들러가 불리고,
+      ByRef Cancel 이벤트에서 Cancel=True가 편집을 막는다
+- [ ] 폼을 저장했다 다시 열면 OCX 속성값이 유지된다(.frm 왕복)
+- [ ] VB6에서 만든 .frm+.frx(OleObjectBlob 있음)를 열면 디자인
+      타임 속성 상태가 실제 컨트롤에 로드된다
+- [ ] 64비트 IDE로 같은 프로젝트를 열면 32비트 OCX는 이유와
+      win-x86 안내 배너가 있는 플레이스홀더로 그려지고 IDE가
+      죽지 않는다. Make 결과 exe는 그래도 win-x86이다
+- [ ] OCX 등록을 해제하고 실행하면 CLSID와 regsvr32 안내가 든
+      명확한 오류가 난다(조용한 빈 화면 아님). 디자이너에서는
+      이유 적힌 플레이스홀더가 뜨고 죽지 않는다
+- [ ] 참조 파일이 없거나 타입 라이브러리를 읽을 수 없으면
+      플레이스홀더+빌드 경고로 떨어진다(조용히 넘어가지 않음)
+- [ ] (64비트 OCX가 있으면) 64비트 OCX 프로젝트는 win-x64 exe가
+      되고 64비트 IDE에서 실제 컨트롤이 그려진다. 32+64 혼합
+      프로젝트는 명확한 컴파일 오류로 멈춘다
+- [ ] publish 배포 형태(single-file/self-contained)도 win-x86으로
+      퍼블리시되어 OCX 프로젝트가 동작한다. framework Make에서
+      win-x86 apphost 팩이 없으면 안내 오류가 뜨고,
+      `dotnet publish -r win-x86` 한 번 뒤에는 된다
+- [ ] 디자이너에서 실제 OCX 표면을 클릭해 선택/이동/크기 조절이
+      된다(OCX 자식 창이 마우스를 먹는 컨트롤이면 선택 프레임
+      그립/인스펙터 선택기로 선택되는지 확인)
 - [ ] VB6 프로젝트(Reference=/Object= 줄 있음)를 열면 References
       노드에 그대로 보이고, 저장해도 줄이 사라지지 않는다
 - [ ] Current 탭에서 참조를 제거하고 OK하면 도구상자 Custom

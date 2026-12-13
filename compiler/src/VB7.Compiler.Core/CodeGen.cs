@@ -301,6 +301,9 @@ public sealed partial class CodeGen
             sb.AppendLine("    }");
             sb.AppendLine("}");
         }
+        // Generated ActiveX wrappers (WinFormsCodeGen.cs) come last;
+        // also decides the made-exe RID from hosted OCX bitness.
+        GenActiveXWrappers(sb);
         return sb.ToString();
     }
 
@@ -2118,6 +2121,16 @@ public sealed partial class CodeGen
                 : GenExpr(m.Target, ctx);
             return ($"{targetCode}.set_{canonical}", null);
         }
+        // Indexed OCX property (grid.TextMatrix(r, c) = "x") with a
+        // type-library model: same get_/set_ lowering.
+        if (IsControlRef(sym?.RefType) &&
+            IsOcxIndexedProperty(ControlTypeOf(sym?.RefType), m.Name))
+        {
+            var targetCode = m.Target is null
+                ? ctx.WithStack[^1].Temp
+                : GenExpr(m.Target, ctx);
+            return ($"{targetCode}.set_{m.Name}", null);
+        }
         if (IsIndexedProperty(m, ctx))
         {
             var sym2 = m.Target is null
@@ -2296,6 +2309,10 @@ public sealed partial class CodeGen
 
     private VbType ControlMemberType(string name, string controlType = "")
     {
+        // OCX member with a type-library model: the real type, so
+        // assignments/conversions match the generated facade.
+        if (OcxMemberVbType(controlType, name) is { } ocxType)
+            return ocxType;
         var shortType = controlType[(controlType.LastIndexOf('.') + 1)..];
         // Value differs per control: OptionButton/CommandButton Boolean,
         // CheckBox 0/1/2 and scroll bars Integer/Long. Headless
@@ -2835,6 +2852,9 @@ public sealed partial class CodeGen
                     string.Equals(p, m.Name, StringComparison.OrdinalIgnoreCase));
                 return $"{targetCode}.get_{canonical}({GenPlainArgs(c, ctx)})";
             }
+            if (IsOcxIndexedProperty(
+                    ControlTypeOf(targetSym?.RefType), m.Name))
+                return $"{targetCode}.get_{m.Name}({GenPlainArgs(c, ctx)})";
             return $"{targetCode}.{m.Name}({GenPlainArgs(c, ctx)})";
         }
         var targetType = m.Target is null

@@ -2643,5 +2643,304 @@ Check("reference dialog: apply validates before mutating (atomic)", () =>
 });
 
 
+
+// ---- Registered COM/OCX list stability (2026-12-13) --------------------
+// Items appeared/disappeared in the Add Reference COM/OCX list:
+// name-only unstable sort over duplicate display names, catalog
+// merge order following unspecified registry enumeration, list
+// rebuilt (clear + re-add, no BeginUpdate) on every tab switch
+// and search keystroke, and an unguarded async completion that
+// could land after close / before the handle existed. The model
+// fixes are tested here; the dialog render skip/debounce is
+// WinForms-only and verified by build + Windows check.
+
+static RegisteredComSnapshot ComStabilitySnapshot(bool reversed)
+{
+    var clsids = new RawClsidEntry[]
+    {
+        // Duplicate display names, deliberately not in CLSID order.
+        new("{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}",
+            "Acme Gauge", "Acme.Gauge2", @"C:\B\gauge2.ocx",
+            null, "1.0", true, Array.Empty<string>(), true),
+        new("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}",
+            "Acme Gauge", "Acme.Gauge1", @"C:\A\gauge1.ocx",
+            "{11111111-1111-1111-1111-111111111111}",
+            null, true, Array.Empty<string>(), true),
+        // Same CLSID, 64-bit view: merges, 32-bit row wins path.
+        new("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}",
+            "Acme Gauge", "Acme.Gauge1", @"C:\A64\gauge1.ocx",
+            "{11111111-1111-1111-1111-111111111111}",
+            null, true, Array.Empty<string>(), false),
+        new("{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}",
+            "acme gauge", "Acme.Gauge3", @"C:\C\gauge3.ocx",
+            null, null, true, Array.Empty<string>(), true),
+        new("{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}",
+            "Zeta Control", "Zeta.Control", @"C:\Z\Zeta.ocx",
+            null, "3.0", true, Array.Empty<string>(), false),
+    };
+    var typeLibs = new RawTypeLibEntry[]
+    {
+        new("{11111111-1111-1111-1111-111111111111}", "1.0",
+            "Acme Gauge Type Library", @"C:\A\gauge1.ocx",
+            null, true),
+        // Standalone library, same GUID+version in both views
+        // with different name/path: 32-bit row must win either
+        // way round (equal-version overwrite flipped it before).
+        new("{22222222-2222-2222-2222-222222222222}", "2.0",
+            "Shared Library (64-bit)", null,
+            @"C:\Lib64\shared.tlb", false),
+        new("{22222222-2222-2222-2222-222222222222}", "2.0",
+            "Shared Library", @"C:\Lib32\shared.tlb",
+            null, true),
+        // Another standalone library with the same display name.
+        new("{33333333-3333-3333-3333-333333333333}", "1.0",
+            "Shared Library", @"C:\Lib\shared1.tlb", null, true),
+    };
+    if (reversed)
+    {
+        Array.Reverse(clsids);
+        Array.Reverse(typeLibs);
+    }
+    return new RegisteredComSnapshot(clsids, typeLibs);
+}
+
+Check("registered COM stability: deterministic total order, input-order independent", () =>
+{
+    var catalog = RegisteredComCatalogBuilder.Build(
+        ComStabilitySnapshot(reversed: false));
+    var reversedCatalog = RegisteredComCatalogBuilder.Build(
+        ComStabilitySnapshot(reversed: true));
+    Assert(catalog.Components.Count == 6,
+        "4 controls (one CLSID merged) + 2 libraries, got " +
+        catalog.Components.Count);
+    // Exact expected order: name, then CLSID/GUID, then path.
+    var expectedPaths = new[]
+    {
+        @"C:\A\gauge1.ocx",   // Acme Gauge {AAAA...}, 32-bit row
+        @"C:\B\gauge2.ocx",   // Acme Gauge {BBBB...}
+        @"C:\C\gauge3.ocx",   // acme gauge {CCCC...}
+        @"C:\Lib32\shared.tlb", // Shared Library {2222...}
+        @"C:\Lib\shared1.tlb",  // Shared Library {3333...}
+        @"C:\Z\Zeta.ocx",       // Zeta Control
+    };
+    Assert(catalog.Components.Select(c => c.FilePath)
+               .SequenceEqual(expectedPaths),
+        "duplicate names ordered by CLSID/GUID then path: " +
+        string.Join(" | ", catalog.Components.Select(
+            c => c.Name + "/" + c.FilePath)));
+    Assert(reversedCatalog.Components.Select(c => c.StableKey)
+               .SequenceEqual(catalog.Components.Select(
+                   c => c.StableKey)) &&
+           reversedCatalog.Components.Select(c => c.DisplayText)
+               .SequenceEqual(catalog.Components.Select(
+                   c => c.DisplayText)),
+        "reversed registry enumeration gives identical catalog");
+    var merged = catalog.Components[0];
+    Assert(merged.Is32Bit && merged.Is64Bit &&
+           merged.Version == "1.0",
+        "both views merged, version from type library");
+    Assert(catalog.Components[3].Name == "Shared Library" &&
+           catalog.Components[3].Is32Bit &&
+           catalog.Components[3].Is64Bit,
+        "equal-version type library: 32-bit name/path wins, " +
+        "both bitnesses kept");
+    // Filter stability: same input -> same rows, same order,
+    // catalog order preserved.
+    var first = catalog.Filter("acme gauge", controlsOnly: true);
+    var second = catalog.Filter("acme gauge", controlsOnly: true);
+    Assert(first.Count == 3 &&
+           first.Select(c => c.StableKey).SequenceEqual(
+               second.Select(c => c.StableKey)) &&
+           first.Select(c => c.FilePath).SequenceEqual(
+               expectedPaths.Take(3)),
+        "filter is stable and keeps catalog order");
+    Assert(catalog.Filter("", controlsOnly: false)
+               .Select(c => c.StableKey).SequenceEqual(
+                   catalog.Components.Select(c => c.StableKey)),
+        "unfiltered view is the catalog order");
+    Assert(catalog.Filter("shared", controlsOnly: true).Count == 0 &&
+           catalog.Filter("shared", controlsOnly: false).Count == 2,
+        "controls-only filter unchanged");
+});
+
+Check("registered COM stability: load once, checked survives tab/search refreshes", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "ComStable");
+        var state = new ReferenceDialogState(session);
+        var source = new FixtureComSource(
+            () => ComStabilitySnapshot(reversed: false));
+        var loader = new RegisteredComLoader();
+        Assert(loader.LoadAsync(source).GetAwaiter().GetResult(),
+            "first load publishes");
+        Assert(source.ReadCount == 1 && loader.Catalog is not null,
+            "catalog loaded from fixture source");
+        Assert(!loader.LoadAsync(source).GetAwaiter().GetResult() &&
+               source.ReadCount == 1,
+            "load once per dialog: no re-enumeration");
+
+        var shown = loader.Shown("", controlsOnly: true);
+        Assert(shown.Count == 4, "controls-only rows");
+        Assert(ReferenceEquals(shown,
+                   loader.Shown("  ", controlsOnly: true)),
+            "equivalent refresh returns same rows instance " +
+            "(dialog skips re-render: no flicker/scroll reset)");
+
+        // Check two controls, then simulate tab switches and
+        // search/filter refreshes at model level.
+        state.SetRegisteredComChecked(shown[0], true);
+        state.SetRegisteredComChecked(shown[3], true);
+        var checkedKeys = new HashSet<string>
+            { shown[0].StableKey, shown[3].StableKey };
+        foreach (var (tab, search, controlsOnly) in new[]
+                 {
+                     (0, "", true), (1, "acme", true),
+                     (2, "", true), (1, "zeta", true),
+                     (1, "", false), (1, "shared", false),
+                     (0, "", true), (1, "", true),
+                 })
+        {
+            state.SelectedTabIndex = tab;
+            state.ComSearch = search;
+            state.ComControlsOnly = controlsOnly;
+            var rows = loader.Shown(
+                state.ComSearch, state.ComControlsOnly);
+            // Checked state always comes from the dialog state,
+            // never from the rendered rows.
+            foreach (var row in rows)
+                Assert(state.IsRegisteredComChecked(row) ==
+                       checkedKeys.Contains(row.StableKey),
+                    $"checked preserved on tab {tab} " +
+                    $"search '{search}' controlsOnly={controlsOnly}");
+            Assert(loader.Catalog!.Components
+                       .Where(state.IsRegisteredComChecked)
+                       .Select(c => c.StableKey)
+                       .ToHashSet().SetEquals(checkedKeys),
+                "staged checks unchanged by refreshes");
+        }
+        Assert(ReferenceEquals(shown,
+                   loader.Shown("", controlsOnly: true)),
+            "returning to the same view gives the same rows");
+
+        // Uncheck sticks across refreshes too (no re-check reset).
+        state.SetRegisteredComChecked(shown[0], false);
+        Assert(!state.IsRegisteredComChecked(
+                   loader.Shown("", true)[0]),
+            "uncheck survives refresh");
+        Assert(session.Project.References.Count == 0,
+            "nothing applied before OK");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("registered COM stability: async completion ordering (stale/closed/error)", () =>
+{
+    RegisteredComSnapshot OneControl(string name) =>
+        new(new RawClsidEntry[]
+            {
+                new("{EEEEEEEE-EEEE-EEEE-EEEE-EEEEEEEEEEEE}",
+                    name, "X.Control", @"C:\X\x.ocx",
+                    null, "1.0", true, Array.Empty<string>(), true),
+            },
+            Array.Empty<RawTypeLibEntry>());
+
+    // Slow load superseded by a newer one: slow finishing last
+    // must not overwrite the newer catalog.
+    var slowGate = new ManualResetEventSlim(false);
+    var slow = new FixtureComSource(
+        () => OneControl("Slow Control"), gate: slowGate);
+    var fast = new FixtureComSource(() => OneControl("Fast Control"));
+    var loader = new RegisteredComLoader();
+    var slowTask = loader.LoadAsync(slow);
+    Assert(!loader.LoadAsync(fast).GetAwaiter().GetResult(),
+        "second load while loading is a no-op (load once)");
+    var fastTask = loader.LoadAsync(fast, forceRestart: true);
+    Assert(fastTask.GetAwaiter().GetResult() &&
+           loader.Catalog!.Components[0].Name == "Fast Control",
+        "newer load publishes");
+    slowGate.Set();
+    Assert(!slowTask.GetAwaiter().GetResult() &&
+           loader.Catalog!.Components[0].Name == "Fast Control" &&
+           loader.Error is null,
+        "stale slow completion dropped, catalog untouched");
+
+    // Completion after close: dropped, no catalog, no error,
+    // and no new load starts on a closed loader.
+    var closeGate = new ManualResetEventSlim(false);
+    var closedLoader = new RegisteredComLoader();
+    var closedTask = closedLoader.LoadAsync(new FixtureComSource(
+        () => OneControl("Late Control"), gate: closeGate));
+    closedLoader.Close();
+    closeGate.Set();
+    Assert(!closedTask.GetAwaiter().GetResult() &&
+           closedLoader.Catalog is null &&
+           closedLoader.Error is null &&
+           !closedLoader.LoadAsync(fast).GetAwaiter().GetResult(),
+        "completion after close dropped");
+
+    // Stale error after a newer success: dropped.
+    var failGate = new ManualResetEventSlim(false);
+    var slowFail = new FixtureComSource(
+        () => throw new IOException("registry gone"),
+        gate: failGate);
+    var errorLoader = new RegisteredComLoader();
+    var failTask = errorLoader.LoadAsync(slowFail);
+    Assert(errorLoader.LoadAsync(fast, forceRestart: true)
+               .GetAwaiter().GetResult(),
+        "newer load publishes over pending failure");
+    failGate.Set();
+    Assert(!failTask.GetAwaiter().GetResult() &&
+           errorLoader.Error is null &&
+           errorLoader.Catalog is not null,
+        "stale error dropped");
+
+    // Current-generation failure publishes, then retry works;
+    // unavailable source reports its reason.
+    var retryLoader = new RegisteredComLoader();
+    Assert(retryLoader.LoadAsync(new FixtureComSource(
+                   () => throw new IOException("boom")))
+               .GetAwaiter().GetResult() &&
+           retryLoader.Error is { } error &&
+           error.Contains("boom") &&
+           retryLoader.Catalog is null,
+        "failure publishes as error, no catalog");
+    Assert(retryLoader.LoadAsync(fast).GetAwaiter().GetResult() &&
+           retryLoader.Catalog is not null &&
+           retryLoader.Error is null,
+        "retry after failure loads");
+    var unavailableLoader = new RegisteredComLoader();
+    Assert(unavailableLoader.LoadAsync(new FixtureComSource(
+                   () => OneControl("Never"),
+                   available: false,
+                   reason: "registry unavailable here"))
+               .GetAwaiter().GetResult() &&
+           unavailableLoader.Error == "registry unavailable here",
+        "unavailable reason published");
+});
+
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;
+
+/// <summary>Fixture IRegisteredComSource for the registered-COM
+/// stability checks: canned snapshot (or failure), optional gate
+/// to hold a load in flight while a newer one / Close() wins.</summary>
+sealed class FixtureComSource(
+    Func<RegisteredComSnapshot> read,
+    bool available = true,
+    string? reason = null,
+    ManualResetEventSlim? gate = null) : IRegisteredComSource
+{
+    public int ReadCount { get; private set; }
+    public bool IsAvailable => available;
+    public string? UnavailableReason => reason;
+
+    public RegisteredComSnapshot Read()
+    {
+        ReadCount++;
+        gate?.Wait();
+        return read();
+    }
+}

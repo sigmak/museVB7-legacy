@@ -1,4 +1,5 @@
 using VB7.Compiler;
+using VB7.Compiler.ActiveX;
 using VB7.WinForms;
 
 namespace VB7.Designer;
@@ -14,6 +15,10 @@ namespace VB7.Designer;
 //
 // Menus and timers have no runtime visual: menus render as a menu bar
 // strip under the form title bar, timers as a labeled placeholder.
+// OCX controls render as the REAL ActiveX control (VbAxHost) when
+// the type-library model is known, the OCX is registered, and its
+// bitness matches this process; otherwise a labeled placeholder
+// with the reason plus a guidance banner (never a crash).
 // ---------------------------------------------------------------------
 
 public sealed class DesignCanvas : Panel
@@ -142,9 +147,14 @@ public sealed class DesignCanvas : Panel
             .Where(IsTray).ToList();
         var trayH = trayControls.Count > 0 ? 84 : 0;
 
+        // OCX guidance banner: shown when any OCX control cannot be
+        // hosted for real here (missing model/registration or
+        // bitness mismatch), with the fix — not a silent placeholder.
+        var ocxBanner = OcxBannerText(root);
+        var bannerH = ocxBanner is null ? 0 : 30;
         _surface = new Panel
         {
-            Location = new Point(28, 28),
+            Location = new Point(28, 28 + bannerH),
             Size = new Size(clientW + 2, 30 + menuH + clientH + trayH + 1),
             BackColor = Theme.Surface,
             BorderStyle = BorderStyle.FixedSingle,
@@ -315,6 +325,21 @@ public sealed class DesignCanvas : Panel
         }
 
         AddVisuals(root, _client);
+        if (ocxBanner is not null)
+        {
+            var banner = new Label
+            {
+                Text = ocxBanner,
+                Font = Theme.UiSmall,
+                ForeColor = Theme.Accent,
+                BackColor = Theme.AccentSoft,
+                Location = new Point(28, 4),
+                Size = new Size(Math.Max(200, clientW + 2), 26),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(8, 0, 8, 0),
+            };
+            Controls.Add(banner);
+        }
         Controls.Add(_surface);
         DrawAdornments();
         ResumeLayout();
@@ -457,7 +482,9 @@ public sealed class DesignCanvas : Panel
         }
         if (CustomControlType.IsExternalOcxType(control.TypeName))
             return control.Name + "\n" + control.TypeName +
-                   "\n(OCX placeholder)";
+                   "\n(OCX placeholder)" +
+                   (OcxPlaceholderReason(control) is { } reason
+                       ? "\n" + reason : "");
         return IsTray(control)
             ? control.Name + "\n" + control.ShortType
             : control.Name;
@@ -518,6 +545,119 @@ public sealed class DesignCanvas : Panel
         }
     }
 
+    // ---- OCX real hosting ----------------------------------------------
+
+    /// <summary>Why this OCX control cannot be hosted for real in
+    /// this process, or null when it can (model known, registered,
+    /// bitness matches or is unknown-but-attemptable).</summary>
+    private string? OcxPlaceholderReason(FrmControl control)
+    {
+        if (_session.ActiveXInfoFor(control) is not { } model)
+            return "type library not loaded: add the OCX reference " +
+                   "and open the project on Windows";
+        if (model.Library.Bitness != AxBitness.Unknown &&
+            AxProjectBitness.DesignerPlaceholderReason(
+                model.Library.Bitness, PeBitness.CurrentProcess)
+                is { } bitnessReason)
+            return bitnessReason;
+        if (!VbAxHost.IsRegistered(
+                model.CoClass.Clsid.ToString("B")))
+            return "OCX is not registered on this PC: register it " +
+                   "with regsvr32 (32-bit OCX: SysWOW64\\regsvr32.exe)";
+        return null;
+    }
+
+    private string? OcxBannerText(FrmControl root)
+    {
+        foreach (var control in root.Descendants())
+        {
+            if (!CustomControlType.IsExternalOcxType(control.TypeName) ||
+                CustomControlType.IsCustom(control.TypeName))
+                continue;
+            if (OcxPlaceholderReason(control) is { } reason)
+                return "ActiveX: " + control.Name + " (" +
+                       control.TypeName + ") is a placeholder — " +
+                       reason;
+        }
+        return null;
+    }
+
+    /// <summary>Host the real OCX control on the design surface.
+    /// Any failure (unregistered, bitness, control error) returns
+    /// null and the caller shows the placeholder with the reason:
+    /// the designer never crashes on a broken OCX.</summary>
+    private Control? TryCreateOcxVisual(FrmControl control)
+    {
+        if (OcxPlaceholderReason(control) is not null) return null;
+        var model = _session.ActiveXInfoFor(control)!.Value;
+        try
+        {
+            var host = new VbAxHost(
+                model.CoClass.Clsid.ToString("B"),
+                model.Library.Name + "." + model.CoClass.Name,
+                model.CoClass.EventInterfaceId == Guid.Empty
+                    ? null
+                    : model.CoClass.EventInterfaceId.ToString("B"));
+            // Force creation now so a broken OCX falls back to the
+            // placeholder instead of failing later on the canvas.
+            host.EnsureOcx();
+            return host;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or
+                                       System.Runtime.InteropServices
+                                           .COMException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Apply stored .frm properties to the hosted OCX
+    /// (design-time only; the model stays the source of truth).
+    /// Failures are ignored per property — a misbehaving setter
+    /// must not break the designer.</summary>
+    private void ApplyOcxDesignProperties(FrmControl control,
+        VbAxHost host)
+    {
+        if (_session.ActiveXInfoFor(control) is not { } model) return;
+        foreach (var property in control.Properties)
+        {
+            if (property.IsBlock ||
+                property.Value is FrmValue.FrxReference)
+                continue;
+            var descriptor = model.CoClass.FindProperty(property.Name);
+            if (descriptor is null || descriptor.IsIndexed ||
+                !(descriptor.CanPut || descriptor.CanPutRef))
+                continue;
+            object? value = property.Value switch
+            {
+                FrmValue.String text => text.Value,
+                FrmValue.Number number => descriptor.Type.Kind ==
+                    AxVarType.Boolean
+                    ? number.Value != 0
+                    : number.Value,
+                _ => null,
+            };
+            if (value is null) continue;
+            try
+            {
+                host.SetOcxProperty(descriptor.Name,
+                    descriptor.DispId, value,
+                    (int)descriptor.Type.Kind);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException
+                                           or System.Runtime
+                                               .InteropServices
+                                               .COMException)
+            {
+                // Design-time only.
+            }
+        }
+        if (control.GetInt("BackColor") is { } back)
+            host.BackColor = back;
+        if (control.GetInt("ForeColor") is { } fore)
+            host.ForeColor = fore;
+    }
+
     private Control CreateVisual(FrmControl control)
     {
         Control visual;
@@ -527,11 +667,15 @@ public sealed class DesignCanvas : Panel
         }
         else if (CustomControlType.IsExternalOcxType(control.TypeName))
         {
-            visual = new VbOcxPlaceholder
-            {
-                OcxTypeName = control.TypeName,
-                Caption = control.GetString("Caption") ?? control.Name,
-            };
+            visual = TryCreateOcxVisual(control) ??
+                new VbOcxPlaceholder
+                {
+                    OcxTypeName = control.TypeName,
+                    Caption = control.GetString("Caption") ??
+                              control.Name,
+                    Reason = OcxPlaceholderReason(control) ??
+                             "real control could not be created",
+                };
         }
         else
         {
@@ -569,7 +713,8 @@ public sealed class DesignCanvas : Panel
             };
         }
         visual.Tag = control;
-        visual.Font = FontFrom(control) ?? Theme.Ui;
+        if (visual is not VbAxHost)
+            visual.Font = FontFrom(control) ?? Theme.Ui;
         ApplyDesignProperties(control, visual);
         var bounds = _session.GetBounds(control);
         visual.Bounds = IsTray(control)
@@ -749,6 +894,9 @@ public sealed class DesignCanvas : Panel
                 break;
             case VbOcxPlaceholder ocx:
                 ocx.Caption = caption ?? control.Name;
+                break;
+            case VbAxHost axHost:
+                ApplyOcxDesignProperties(control, axHost);
                 break;
             case Panel placeholder: // Timer / tray / missing custom
                 placeholder.BorderStyle = BorderStyle.FixedSingle;

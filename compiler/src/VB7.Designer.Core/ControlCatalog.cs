@@ -1,4 +1,5 @@
 using VB7.Compiler;
+using VB7.Compiler.ActiveX;
 
 namespace VB7.Designer;
 
@@ -76,10 +77,16 @@ public sealed record PaletteItem(
         info.ShortTypeName, 2415, 1215,
         info.AssemblyName, info.FullTypeName, info.AssemblyPath);
 
-    /// <summary>Palette entry for an OCX placeholder control.</summary>
+    /// <summary>Palette entry for an OCX control. When the type
+    /// library is known there is one entry per coclass (real
+    /// hosting); the .frm type stays VB7Ocx.<Name> and the model is
+    /// matched by coclass name.</summary>
     public static PaletteItem ForOcx(string name) => new(
         CustomControlType.OcxPrefix + name, name,
         ControlCatalog.CustomGroup, name, 2415, 1215);
+
+    public static PaletteItem ForOcx(AxCoClass coclass) =>
+        ForOcx(coclass.Name);
 }
 
 /// <summary>One event a control can raise, with its VB6 handler signature.</summary>
@@ -669,6 +676,90 @@ public static class ControlCatalog
     public static PropertyDescriptor? FindProperty(string shortType, string name) =>
         PropertiesFor(shortType).FirstOrDefault(p =>
             p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    // ---- OCX inspector rows from the type-library model ---------------
+
+    /// <summary>Object Inspector rows for an OCX control whose type
+    /// library is known: extender geometry/Dock/Anchors plus every
+    /// writable non-indexed property of the default interface, typed
+    /// by VARTYPE (OLE_COLOR -> color row, IFontDisp -> font row).
+    /// Indexed properties (TextMatrix) are code-only, as in VB6.</summary>
+    public static IReadOnlyList<PropertyDescriptor> OcxPropertiesFor(
+        AxCoClass coclass)
+    {
+        var list = new List<PropertyDescriptor>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(PropertyDescriptor descriptor)
+        {
+            if (seen.Add(descriptor.Name)) list.Add(descriptor);
+        }
+        if (coclass.FindProperty("Caption") is not null)
+            Add(T("Caption"));
+        foreach (var geometry in Geometry) Add(geometry);
+        Add(DockDescriptor(coclass.Name));
+        Add(AnchorsDescriptor);
+        foreach (var property in coclass.Props)
+        {
+            if (property.Hidden || property.IsIndexed ||
+                !(property.CanPut || property.CanPutRef))
+                continue;
+            if (OcxPropertyKind(property) is { } kind)
+                Add(new PropertyDescriptor(property.Name, kind,
+                    Category: "OCX"));
+        }
+        // Common extender surface, when the OCX does not declare it.
+        foreach (var common in new[]
+                 {
+                     B("Enabled"), B("Visible"), C("BackColor"),
+                     C("ForeColor"), I("TabIndex"), B("TabStop"),
+                     T("ToolTipText"), T("Tag"), I("Index"),
+                 })
+            Add(common);
+        return list;
+    }
+
+    private static PropertyKind? OcxPropertyKind(AxProperty property)
+    {
+        if (property.Type.IsColor) return PropertyKind.Color;
+        if (property.Type.IsFont) return PropertyKind.Font;
+        if (property.Type.IsPicture) return null; // opaque .frx
+        return property.Type.Kind switch
+        {
+            AxVarType.String => PropertyKind.Text,
+            AxVarType.Boolean => PropertyKind.Boolean,
+            AxVarType.Short or AxVarType.Long or AxVarType.Byte or
+            AxVarType.UInt16 or AxVarType.UInt32 or AxVarType.Int or
+            AxVarType.UInt or AxVarType.Error => PropertyKind.Integer,
+            AxVarType.Single or AxVarType.Double or
+            AxVarType.Currency or AxVarType.Decimal =>
+                PropertyKind.Number,
+            AxVarType.Date => PropertyKind.Text,
+            _ => null, // dispatch/variant/array: not inspector-editable
+        };
+    }
+
+    /// <summary>Events-tab rows for an OCX control: the type
+    /// library's events with their VB6 handler signatures (stub
+    /// generation uses these), plus the common host events the OCX
+    /// does not declare.</summary>
+    public static IReadOnlyList<EventDescriptor> OcxEventsFor(
+        AxCoClass coclass)
+    {
+        var list = coclass.Evts
+            .Select(e => new EventDescriptor(e.Name, e.VbSignature,
+                e.IsDefault ||
+                (coclass.DefaultEvent?.Name == e.Name &&
+                 !coclass.Evts.Any(x => x.IsDefault))))
+            .ToList();
+        foreach (var common in new[]
+                 {
+                     Ev("GotFocus"), Ev("LostFocus"), Ev("Resize"),
+                 })
+            if (!list.Any(e => e.Name.Equals(common.Name,
+                    StringComparison.OrdinalIgnoreCase)))
+                list.Add(common);
+        return list;
+    }
 
     // ---- events --------------------------------------------------------
 

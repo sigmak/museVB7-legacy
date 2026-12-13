@@ -458,15 +458,16 @@ public class VbFontDialog
 }
 
 /// <summary>
-/// Placeholder for an OCX/COM control (external references,
-/// 2026-12-13). VB7 does not host real ActiveX controls yet — that
-/// needs Windows, a registered OCX, and AxHost interop generation
-/// (AxImp/tlbimp). Until then an OCX control on a form compiles and
-/// renders as this clearly-labeled placeholder: geometry/Caption/
-/// common properties work in VB6 units (twips/OLE), common events
-/// (Click etc.) fire, and OCX-specific properties/events are
-/// reported as not-mapped comments in the generated code instead of
-/// silently pretending to work.
+/// Placeholder for an OCX/COM control that cannot be hosted here
+/// (real hosting is VbAxHost + the generated wrapper, 2026-12-13).
+/// Used when the type library is unavailable (no reference / file
+/// missing / not on Windows), the OCX is not registered, or its
+/// bitness does not match the designer process: the designer renders
+/// this clearly-labeled placeholder with the reason instead of
+/// crashing, and a compile without a type-library model falls back
+/// to it with OCX-specific properties/events reported as not-mapped
+/// comments. Geometry/Caption/common properties work in VB6 units
+/// (twips/OLE) and common events (Click etc.) fire.
 /// </summary>
 public class VbOcxPlaceholder : Panel, IVbControl
 {
@@ -481,6 +482,11 @@ public class VbOcxPlaceholder : Panel, IVbControl
     /// <summary>Original OCX type name, e.g.
     /// "MSFlexGridLib.MSFlexGrid" (set by generated code).</summary>
     public string OcxTypeName { get; set; } = "";
+
+    /// <summary>Why the real control is not hosted (designer:
+    /// missing/unregistered/bitness mismatch). Shown under the
+    /// type name; empty for the compile-time fallback.</summary>
+    public string Reason { get; set; } = "";
 
     public string Caption { get => Text ?? ""; set => Text = value; }
     public new int Left { get => VbConvert.PxToTwips(base.Left); set => base.Left = VbConvert.TwipsToPx(value); }
@@ -497,7 +503,8 @@ public class VbOcxPlaceholder : Panel, IVbControl
         base.OnPaint(e);
         var label = (Name.Length > 0 ? Name + "\n" : "") +
                     (OcxTypeName.Length > 0 ? OcxTypeName : "OCX") +
-                    "\n(OCX placeholder)";
+                    "\n(OCX placeholder)" +
+                    (Reason.Length > 0 ? "\n" + Reason : "");
         TextRenderer.DrawText(e.Graphics, label, Font, ClientRectangle,
             SystemColors.GrayText,
             TextFormatFlags.HorizontalCenter |

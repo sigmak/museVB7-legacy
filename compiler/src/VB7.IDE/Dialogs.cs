@@ -911,9 +911,11 @@ internal static class GoToLineDialog
 ///             (HKCR CLSID/TypeLib, 32-bit WOW6432Node + 64-bit
 ///             views, searchable, VB6 Components-dialog style) with
 ///             checkboxes, plus browse-an-.ocx/.dll/.tlb. OCX
-///             controls get a toolbox entry and render/compile as
-///             placeholders (real AxHost hosting is not implemented
-///             yet — the tab says so).
+///             controls get a toolbox entry and are hosted for
+///             real (AxHost + generated wrapper from the type
+///             library); a placeholder with the reason is shown
+///             only when the OCX is missing/unregistered or its
+///             bitness does not match this IDE process.
 ///   Current   the staged references with remove.
 ///
 /// All state lives in ReferenceDialogState (IDE.Core), staged:
@@ -921,6 +923,15 @@ internal static class GoToLineDialog
 /// or rebuilding a list (search/filter) never loses checks, and
 /// reopening shows the project's current setup pre-filled. OK
 /// applies atomically; Cancel leaves the project untouched.
+///
+/// Registered-list stability (2026-12-13): the registry is read
+/// once per dialog into a cached catalog (RegisteredComLoader,
+/// generation-guarded); tab switches only re-render the incoming
+/// tab, search keystrokes are debounced, and a refresh whose
+/// rows/checks are unchanged does not touch the list at all.
+/// A refresh that does change rows runs under BeginUpdate/
+/// EndUpdate and preserves scroll position and selection, so
+/// items no longer flicker, jump, or appear/disappear.
 /// </summary>
 internal sealed class AddReferenceDialog : Form
 {
@@ -935,9 +946,20 @@ internal sealed class AddReferenceDialog : Form
     private readonly CheckBox _comControlsOnly;
     private readonly Label _comStatus;
     private readonly ListBox _current;
-    private RegisteredComCatalog? _comCatalog;
+    private readonly RegisteredComLoader _comLoader = new();
+    private readonly System.Windows.Forms.Timer _comSearchTimer =
+        new() { Interval = 150 };
     private IReadOnlyList<RegisteredComComponent> _comShown =
         Array.Empty<RegisteredComComponent>();
+    // What the COM list currently shows (row key + checked), so
+    // an unchanged refresh can skip touching the control.
+    private List<string> _comRendered = new();
+    // Checked row keys derived from ReferenceDialogState, cached
+    // against the staged-reference signature: recomputed only
+    // when staged references actually change, not per keystroke.
+    private HashSet<string> _comCheckedKeys = new();
+    private string? _comCheckedSignature;
+    private List<string> _netRendered = new();
     private bool _refreshing;
 
     public AddReferenceDialog(ProjectSession project)
@@ -956,11 +978,24 @@ internal sealed class AddReferenceDialog : Form
         tabs.SelectedIndexChanged += (_, _) =>
         {
             _state.SelectedTabIndex = tabs.SelectedIndex;
-            // Re-render from staged state: nothing is rebuilt from
-            // the project, so in-dialog edits survive tab switches.
-            RefreshNetControls();
+            // Re-render only the incoming tab, from staged state:
+            // nothing is rebuilt from the project and hidden lists
+            // are not churned, so in-dialog edits survive tab
+            // switches and the COM list does not flicker/reset.
+            // A pending debounced search is flushed by rendering
+            // with the already-updated search text.
+            _comSearchTimer.Stop();
+            switch (tabs.SelectedIndex)
+            {
+                case 0: RefreshNetControls(); break;
+                case 1: RefreshComList(); break;
+                default: RefreshCurrent(); break;
+            }
+        };
+        _comSearchTimer.Tick += (_, _) =>
+        {
+            _comSearchTimer.Stop();
             RefreshComList();
-            RefreshCurrent();
         };
 
         // ---- .NET tab -------------------------------------------------
@@ -988,8 +1023,11 @@ internal sealed class AddReferenceDialog : Form
         {
             if (_refreshing) return;
             var fullType = (string)_netControls.Items[e.Index];
-            _state.SetDotNetControlChecked(
-                fullType, e.NewValue == CheckState.Checked);
+            var chosen = e.NewValue == CheckState.Checked;
+            _state.SetDotNetControlChecked(fullType, chosen);
+            if (e.Index < _netRendered.Count)
+                _netRendered[e.Index] =
+                    fullType + (chosen ? "\u001f1" : "\u001f0");
             RefreshCurrent();
         };
         var netHint = DialogHelpers.MakeLabel(
@@ -1022,7 +1060,10 @@ internal sealed class AddReferenceDialog : Form
         _comSearch.TextChanged += (_, _) =>
         {
             _state.ComSearch = _comSearch.Text;
-            RefreshComList();
+            // Debounce: rebuilding the list on every keystroke
+            // flickered and reset scroll/selection while typing.
+            _comSearchTimer.Stop();
+            _comSearchTimer.Start();
         };
         _comControlsOnly = new CheckBox
         {
@@ -1047,9 +1088,18 @@ internal sealed class AddReferenceDialog : Form
         _comList.ItemCheck += (_, e) =>
         {
             if (_refreshing) return;
-            _state.SetRegisteredComChecked(
-                _comShown[e.Index],
-                e.NewValue == CheckState.Checked);
+            var component = _comShown[e.Index];
+            var chosen = e.NewValue == CheckState.Checked;
+            _state.SetRegisteredComChecked(component, chosen);
+            // Keep the rendered/checked caches in step so the
+            // next refresh sees "unchanged" and stays a no-op
+            // instead of rebuilding the list around the click.
+            if (chosen) _comCheckedKeys.Add(component.StableKey);
+            else _comCheckedKeys.Remove(component.StableKey);
+            _comCheckedSignature = ComCheckedSignature();
+            if (e.Index < _comRendered.Count)
+                _comRendered[e.Index] =
+                    RenderedKey(component, chosen);
             RefreshCurrent();
             UpdateComStatus();
         };
@@ -1085,11 +1135,14 @@ internal sealed class AddReferenceDialog : Form
         comAdd.Width = 136;
         comAdd.Click += (_, _) => AddOcx();
         var comInfo = DialogHelpers.MakeLabel(
-            "Added OCX controls join the toolbox Custom group on OK. " +
-            "Note: real ActiveX hosting (AxHost) is not implemented " +
-            "yet — OCX controls render and compile as labeled " +
-            "placeholders; common properties/events work, " +
-            "OCX-specific ones are reported as not mapped.");
+            "Added OCX controls join the toolbox Custom group on OK " +
+            "and are hosted for real (AxHost) with their actual " +
+            "properties/events from the type library. Most OCXs " +
+            "are 32-bit: such projects build as win-x86, and the " +
+            "designer shows the live control when this IDE runs " +
+            "as win-x86; otherwise a labeled placeholder explains " +
+            "why. The OCX must be registered (regsvr32) on the " +
+            "target PC, as with VB6.");
         comInfo.Location = new Point(16, 446);
         comInfo.MaximumSize = new Size(580, 0);
         comInfo.AutoSize = true;
@@ -1131,7 +1184,37 @@ internal sealed class AddReferenceDialog : Form
         RefreshNetControls();
         RefreshOcxFields();
         RefreshCurrent();
+        // The registry load starts in OnLoad, not here: the
+        // window handle does not exist yet in the constructor,
+        // and a fast completion marshaling back before Show
+        // could be lost, leaving "Reading the registry…" (or an
+        // empty list) for the whole session.
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
         LoadRegisteredCom();
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        // Invalidate any in-flight registry load and stop the
+        // debounce timer: a completion landing after close must
+        // not touch this dialog.
+        _comLoader.Close();
+        _comSearchTimer.Stop();
+        base.OnFormClosed(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _comLoader.Close();
+            _comSearchTimer.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private void ApplyAndClose()
@@ -1152,76 +1235,149 @@ internal sealed class AddReferenceDialog : Form
     }
 
     /// <summary>Enumerate registered COM/OCX components off the UI
-    /// thread (both registry views can hold thousands of keys).</summary>
-    private void LoadRegisteredCom()
+    /// thread (both registry views can hold thousands of keys),
+    /// once per dialog. The loader's generation guard drops a
+    /// completion that lands after the dialog closed or after a
+    /// newer load; awaiting (instead of BeginInvoke from the
+    /// background thread) resumes on the UI thread and cannot
+    /// race a not-yet-created/disposed window handle.</summary>
+    private async void LoadRegisteredCom()
     {
-        var source = new WindowsRegisteredComSource();
-        if (!source.IsAvailable)
+        bool applied;
+        try
         {
-            _comStatus.Text = source.UnavailableReason;
+            applied = await _comLoader.LoadAsync(
+                new WindowsRegisteredComSource());
+        }
+        catch (Exception ex)
+        {
+            // LoadAsync turns source failures into loader Error;
+            // this is only a last-resort guard for async void.
+            if (IsDisposed || _comLoader.IsClosed) return;
+            _comStatus.Text = "Could not read the registry: " +
+                ex.Message + " Browse for a file instead.";
             return;
         }
-        Task.Run(() =>
+        if (!applied || IsDisposed || _comLoader.IsClosed) return;
+        if (_comLoader.Error is { } error)
         {
-            RegisteredComCatalog catalog;
-            try
-            {
-                catalog = RegisteredComCatalogBuilder.Build(
-                    source.Read());
-            }
-            catch (Exception ex)
-            {
-                BeginInvoke(() => _comStatus.Text =
-                    "Could not read the registry: " + ex.Message +
-                    " Browse for a file instead.");
-                return;
-            }
-            BeginInvoke(() =>
-            {
-                if (IsDisposed) return;
-                _comCatalog = catalog;
-                RefreshComList();
-            });
-        });
+            _comStatus.Text = error;
+            return;
+        }
+        RefreshComList();
+    }
+
+    private static string RenderedKey(
+        RegisteredComComponent component, bool isChecked) =>
+        component.StableKey + (isChecked ? "\u001f1" : "\u001f0");
+
+    private string ComCheckedSignature() => string.Join(
+        "\n", _state.References.Select(r => r.Identity));
+
+    /// <summary>Checked row keys, always derived from
+    /// ReferenceDialogState (the staged source of truth) but
+    /// cached until the staged references change, so search /
+    /// tab-switch refreshes do not re-scan every component
+    /// against every reference on each keystroke.</summary>
+    private HashSet<string> ComCheckedKeys()
+    {
+        var signature = ComCheckedSignature();
+        if (_comCheckedSignature == signature)
+            return _comCheckedKeys;
+        _comCheckedKeys = new HashSet<string>();
+        if (_comLoader.Catalog is { } catalog)
+            foreach (var component in catalog.Components)
+                if (_state.IsRegisteredComChecked(component))
+                    _comCheckedKeys.Add(component.StableKey);
+        _comCheckedSignature = signature;
+        return _comCheckedKeys;
     }
 
     private void RefreshComList()
     {
-        if (_comCatalog is null) return;
-        _comShown = _comCatalog.Filter(
+        if (_comLoader.Catalog is null) return;
+        var shown = _comLoader.Shown(
             _state.ComSearch, _state.ComControlsOnly);
+        var checkedKeys = ComCheckedKeys();
+        var rendered = shown
+            .Select(c => RenderedKey(
+                c, checkedKeys.Contains(c.StableKey)))
+            .ToList();
+        if (rendered.SequenceEqual(_comRendered))
+        {
+            _comShown = shown;
+            // Tab switch / equivalent search / re-render with
+            // the same rows and checks: leave the control (and
+            // its scroll position and selection) untouched.
+            UpdateComStatus();
+            return;
+        }
+        // Preserve scroll + selection by row identity across a
+        // real change (filter narrowed/widened, check changed
+        // from the Current tab, catalog just loaded).
+        // _comShown still holds the previously rendered rows.
+        var topIndex = _comList.TopIndex;
+        var selectedIndex = _comList.SelectedIndex;
+        var selectedKey = selectedIndex >= 0 &&
+                          selectedIndex < _comShown.Count
+            ? _comShown[selectedIndex].StableKey
+            : null;
+        _comShown = shown;
         _refreshing = true;
+        _comList.BeginUpdate();
         try
         {
             _comList.Items.Clear();
-            foreach (var component in _comShown)
+            foreach (var component in shown)
                 _comList.Items.Add(component.DisplayText,
-                    _state.IsRegisteredComChecked(component));
+                    checkedKeys.Contains(component.StableKey));
+            if (shown.Count > 0)
+            {
+                var restored = -1;
+                if (selectedKey is not null)
+                    for (var i = 0; i < shown.Count; i++)
+                        if (shown[i].StableKey == selectedKey)
+                        { restored = i; break; }
+                if (restored >= 0)
+                    _comList.SelectedIndex = restored;
+                else if (selectedIndex >= 0)
+                    _comList.SelectedIndex = Math.Min(
+                        selectedIndex, shown.Count - 1);
+                _comList.TopIndex = Math.Min(
+                    Math.Max(topIndex, 0), shown.Count - 1);
+            }
         }
-        finally { _refreshing = false; }
+        finally
+        {
+            _comList.EndUpdate();
+            _refreshing = false;
+        }
+        _comRendered = rendered;
         UpdateComStatus();
     }
 
     private void UpdateComStatus()
     {
-        if (_comCatalog is null) return;
-        var staged = _comCatalog.Components.Count(
-            _state.IsRegisteredComChecked);
-        _comStatus.Text =
-            $"{_comShown.Count} of {_comCatalog.Components.Count} " +
+        if (_comLoader.Catalog is not { } catalog) return;
+        var checkedKeys = ComCheckedKeys();
+        var staged = catalog.Components.Count(
+            c => checkedKeys.Contains(c.StableKey));
+        var text =
+            $"{_comShown.Count} of {catalog.Components.Count} " +
             "registered component(s)" +
-            (_comCatalog.SkippedCount > 0
-                ? $"; {_comCatalog.SkippedCount} skipped " +
+            (catalog.SkippedCount > 0
+                ? $"; {catalog.SkippedCount} skipped " +
                   "(no server file, or .NET COM-visible — use " +
                   "the .NET tab)"
                 : "") +
             $". {staged} checked (applied on OK).";
+        if (_comStatus.Text != text) _comStatus.Text = text;
     }
 
     private void RefreshNetControls()
     {
         var catalog = _state.NetCatalog;
-        _netInfo.Text = catalog is null
+        var info = catalog is null
             ? "Choose a .NET assembly (.dll). Its types become " +
               "usable from VB6 code via DotNet.Call/New, and " +
               "checked WinForms controls join the toolbox Custom " +
@@ -1230,7 +1386,17 @@ internal sealed class AddReferenceDialog : Form
               $"{_state.NetPath}\n" +
               $"{catalog.Types.Count} public type(s), " +
               $"{catalog.ControlTypes.Count} designable control(s).";
+        if (_netInfo.Text != info) _netInfo.Text = info;
+        var rendered = catalog is null
+            ? new List<string>()
+            : catalog.ControlTypes.Select(type =>
+                type.FullName + (_state.IsDotNetControlChecked(
+                    type.FullName) ? "\u001f1" : "\u001f0")).ToList();
+        if (rendered.SequenceEqual(_netRendered)) return;
+        var topIndex = _netControls.TopIndex;
+        var selectedIndex = _netControls.SelectedIndex;
         _refreshing = true;
+        _netControls.BeginUpdate();
         try
         {
             _netControls.Items.Clear();
@@ -1238,8 +1404,23 @@ internal sealed class AddReferenceDialog : Form
                 foreach (var type in catalog.ControlTypes)
                     _netControls.Items.Add(type.FullName,
                         _state.IsDotNetControlChecked(type.FullName));
+            if (_netControls.Items.Count > 0)
+            {
+                if (selectedIndex >= 0)
+                    _netControls.SelectedIndex = Math.Min(
+                        selectedIndex,
+                        _netControls.Items.Count - 1);
+                _netControls.TopIndex = Math.Min(
+                    Math.Max(topIndex, 0),
+                    _netControls.Items.Count - 1);
+            }
         }
-        finally { _refreshing = false; }
+        finally
+        {
+            _netControls.EndUpdate();
+            _refreshing = false;
+        }
+        _netRendered = rendered;
     }
 
     private void RefreshOcxFields()
@@ -1306,16 +1487,28 @@ internal sealed class AddReferenceDialog : Form
 
     private void RefreshCurrent()
     {
-        _current.Items.Clear();
-        foreach (var reference in _state.References)
+        var rows = _state.References.Select(reference =>
+            $"{reference.Name}  [{reference.Kind}]  " +
+            $"{reference.Path}" +
+            (reference.FileExists(_project.ProjectDirectory)
+                ? "" : "  (missing)")).ToList();
+        if (rows.Count == 0) rows.Add("(no references)");
+        if (rows.SequenceEqual(
+                _current.Items.Cast<string>())) return;
+        var topIndex = _current.TopIndex;
+        var selectedIndex = _current.SelectedIndex;
+        _current.BeginUpdate();
+        try
         {
-            var exists = reference.FileExists(_project.ProjectDirectory);
-            _current.Items.Add(
-                $"{reference.Name}  [{reference.Kind}]  " +
-                $"{reference.Path}" + (exists ? "" : "  (missing)"));
+            _current.Items.Clear();
+            foreach (var row in rows) _current.Items.Add(row);
+            if (selectedIndex >= 0)
+                _current.SelectedIndex = Math.Min(
+                    selectedIndex, rows.Count - 1);
+            _current.TopIndex = Math.Min(
+                Math.Max(topIndex, 0), rows.Count - 1);
         }
-        if (_current.Items.Count == 0)
-            _current.Items.Add("(no references)");
+        finally { _current.EndUpdate(); }
     }
 
     private void RemoveSelected()
