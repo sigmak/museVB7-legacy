@@ -365,7 +365,12 @@ public static class AssemblyCatalog
         var currentAssembly = assembly;
         var current = type;
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        while (true)
+        // Bounded by construction: visited-set cycle break plus a
+        // hard iteration cap, so a base chain cycling through
+        // sibling assemblies (or a pathologically deep chain in a
+        // browsed DLL) terminates instead of overflowing the
+        // stack on the Add Reference OK path (2026-12-13).
+        for (var step = 0; step < 256; step++)
         {
             AddMembers(current);
             if (!visited.Add(currentAssembly.Name + "|" + current.FullName))
@@ -490,11 +495,28 @@ public static class AssemblyCatalog
             return ns.Length > 0 ? ns + "." + name : name;
         }
 
+        // Depth guard for specification decoding: a crafted or
+        // corrupt signature blob nesting type specifications
+        // without bound must fail as InvalidDataException (the
+        // dialog shows it; CatalogFor treats it as not-a-.NET-
+        // assembly), not recurse until StackOverflow.
+        [ThreadStatic] private static int _specDepth;
+
         public string GetTypeFromSpecification(MetadataReader reader,
             object? genericContext, TypeSpecificationHandle handle,
-            byte rawTypeKind) =>
-            reader.GetTypeSpecification(handle)
-                .DecodeSignature(this, genericContext);
+            byte rawTypeKind)
+        {
+            if (_specDepth >= 64)
+                throw new InvalidDataException(
+                    "type signature nested too deeply");
+            _specDepth++;
+            try
+            {
+                return reader.GetTypeSpecification(handle)
+                    .DecodeSignature(this, genericContext);
+            }
+            finally { _specDepth--; }
+        }
 
         public string GetSZArrayType(string elementType) => elementType + "[]";
         public string GetArrayType(string elementType, ArrayShape shape) =>

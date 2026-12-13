@@ -676,6 +676,11 @@ public sealed class ProjectSession
     {
         if (_activeXCache is not null) return _activeXCache;
         var result = new List<AxTypeLibrary>();
+        // Publish the cache before filling it: a re-entrant call
+        // (COM callbacks during type-library reading, refresh
+        // handlers) returns the partially built list instead of
+        // recursing into another full read.
+        _activeXCache = result;
         foreach (var reference in Project.References.Where(r =>
                      r.Kind is ReferenceKind.OcxControl or
                                ReferenceKind.ComTypeLibrary))
@@ -695,7 +700,6 @@ public sealed class ProjectSession
                 registered is not null)
                 result.Add(registered);
         }
-        _activeXCache = result;
         return result;
     }
 
@@ -880,7 +884,13 @@ public sealed class ProjectSession
                 $"Name '{name.Trim()}' is already in use in this project");
     }
 
-    private void RaiseChanged() => Changed?.Invoke();
+    // Bounded coalescing notification: a Changed handler that
+    // mutates the project again (refresh -> apply -> refresh)
+    // queues one more round instead of recursing until
+    // StackOverflow (Add Reference OK path, 2026-12-13).
+    private readonly ChangeGuard _changeGuard = new();
+
+    private void RaiseChanged() => _changeGuard.Raise(Changed);
 }
 
 /// <summary>The VB6 "Standard EXE" new-project template.</summary>

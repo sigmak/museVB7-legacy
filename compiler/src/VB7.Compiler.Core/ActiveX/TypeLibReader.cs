@@ -261,10 +261,20 @@ public static class AxTypeLibReader
 
     /// <summary>Members of a dispatch interface, including inherited
     /// ones (dual interfaces derive from a custom base; IDispatch /
-    /// IUnknown bases contribute nothing).</summary>
+    /// IUnknown bases contribute nothing). The inheritance walk is
+    /// bounded by a visited set of interface GUIDs plus the depth
+    /// cap: a type library whose interface graph cycles (an
+    /// interface implementing itself, directly or through others)
+    /// must terminate, not overflow the stack — this runs on the
+    /// Add Reference OK path, where a StackOverflowException
+    /// killed the IDE (2026-12-13 Windows test).</summary>
     private static Members ReadMembers(
-        ITypeInfo info, bool isEventInterface, int depth = 0)
+        ITypeInfo info, bool isEventInterface, int depth = 0,
+        HashSet<Guid>? visitedInterfaces = null)
     {
+        visitedInterfaces ??= new HashSet<Guid>();
+        if (!visitedInterfaces.Add(TypeGuid(info)))
+            return new Members(new(), new(), new());
         var properties = new Dictionary<string, AxProperty>(
             StringComparer.OrdinalIgnoreCase);
         var methods = new List<AxMethod>();
@@ -294,7 +304,8 @@ public static class AxTypeLibReader
                         baseGuid == IunknownGuid)
                         continue;
                     var inherited = ReadMembers(baseInfo,
-                        isEventInterface, depth + 1);
+                        isEventInterface, depth + 1,
+                        visitedInterfaces);
                     foreach (var property in inherited.Properties)
                         properties[property.Name] = property;
                     methods.AddRange(inherited.Methods);
@@ -442,8 +453,18 @@ public static class AxTypeLibReader
     }
 
     /// <summary>TYPEDESC -> AxType, resolving pointers (ByRef),
-    /// user-defined types (enum/alias/interface), and arrays.</summary>
-    private static AxType ResolveType(ITypeInfo info, TypeDesc desc)
+    /// user-defined types (enum/alias/interface), and arrays.
+    /// Pointer and alias hops are bounded by a BoundedChain
+    /// (visited alias names + depth cap): a type library with a
+    /// cyclic alias chain (alias to itself, directly or through
+    /// other aliases) or a self-referential pointer chain must
+    /// degrade to Variant, not recurse until StackOverflow —
+    /// this runs on the Add Reference OK path (2026-12-13).</summary>
+    private static AxType ResolveType(ITypeInfo info, TypeDesc desc) =>
+        ResolveType(info, desc, new BoundedChain());
+
+    private static AxType ResolveType(
+        ITypeInfo info, TypeDesc desc, BoundedChain chain)
     {
         var vt = desc.VarType;
         var byRef = (vt & VarTypeByRef) != 0;
@@ -454,14 +475,24 @@ public static class AxTypeLibReader
             case 26: // VT_PTR
             {
                 if (desc.Union == IntPtr.Zero) return AxType.Variant;
+                // Pointer chains are finite in a well-formed type
+                // library; bound them anyway (a Union that points
+                // back at itself would recurse forever).
+                if (!chain.TryEnter(
+                        "ptr:" + desc.Union.ToInt64()))
+                    return AxType.Variant;
+                try
+                {
                 var inner = Marshal.PtrToStructure<TypeDesc>(desc.Union);
-                var innerType = ResolveType(info, inner);
+                var innerType = ResolveType(info, inner, chain);
                 // Pointer to interface/object is the object itself;
                 // pointer to a scalar is a ByRef parameter.
                 return innerType.Kind is AxVarType.Dispatch or
                            AxVarType.Unknown or AxVarType.Variant
                     ? innerType with { IsArray = isArray }
                     : innerType with { ByRef = true, IsArray = isArray };
+                }
+                finally { chain.Exit(); }
             }
             case 29: // VT_USERDEFINED
             {
@@ -481,20 +512,39 @@ public static class AxTypeLibReader
                                 attrPtr);
                         }
                         finally { refInfo.ReleaseTypeAttr(attrPtr); }
-                        return attr.TypeKind switch
+                        if (attr.TypeKind == TypeKind.Alias)
                         {
-                            TypeKind.Enum => new AxType(AxVarType.Long,
-                                typeName, byRef, isArray),
-                            TypeKind.Alias => ResolveType(refInfo,
-                                attr.AliasTypeDesc) with
+                            // Alias hop: bound it. An alias chain
+                            // that cycles back to a name already on
+                            // this chain (or runs past the depth
+                            // cap) degrades to Variant instead of
+                            // recursing until StackOverflow.
+                            var key = "alias:" +
+                                (typeName ?? attr.Guid.ToString());
+                            if (!chain.TryEnter(key))
+                                return AxType.Variant with
                                 {
                                     TypeName = typeName,
                                     ByRef = byRef,
                                     IsArray = isArray,
-                                },
-                            _ => new AxType(AxVarType.Dispatch,
-                                typeName, byRef, isArray),
-                        };
+                                };
+                            try
+                            {
+                                return ResolveType(refInfo,
+                                    attr.AliasTypeDesc, chain) with
+                                {
+                                    TypeName = typeName,
+                                    ByRef = byRef,
+                                    IsArray = isArray,
+                                };
+                            }
+                            finally { chain.Exit(); }
+                        }
+                        return attr.TypeKind == TypeKind.Enum
+                            ? new AxType(AxVarType.Long,
+                                typeName, byRef, isArray)
+                            : new AxType(AxVarType.Dispatch,
+                                typeName, byRef, isArray);
                     }
                     return new AxType(AxVarType.Dispatch, typeName,
                         byRef, isArray);

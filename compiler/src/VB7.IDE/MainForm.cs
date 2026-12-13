@@ -1751,7 +1751,39 @@ internal sealed class MainForm : Form
 
     // ---- refresh / status ---------------------------------------------------------------------
 
+    private bool _refreshingAll;
+    private bool _refreshAllPending;
+
     private void RefreshAll()
+    {
+        // Reentrancy guard: RefreshAll is the project Changed
+        // handler; anything it touches that raises Changed again
+        // (palette/explorer/status side effects) must queue one
+        // more round, not recurse until StackOverflow
+        // (Add Reference OK path, 2026-12-13).
+        if (_refreshingAll)
+        {
+            _refreshAllPending = true;
+            return;
+        }
+        _refreshingAll = true;
+        try
+        {
+            for (var round = 0; round < 16; round++)
+            {
+                _refreshAllPending = false;
+                RefreshAllCore();
+                if (!_refreshAllPending) break;
+            }
+        }
+        finally
+        {
+            _refreshingAll = false;
+            _refreshAllPending = false;
+        }
+    }
+
+    private void RefreshAllCore()
     {
         // Close views whose document left the project (Remove).
         if (_project is not null)

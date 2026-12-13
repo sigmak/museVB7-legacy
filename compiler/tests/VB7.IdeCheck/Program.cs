@@ -2921,6 +2921,175 @@ Check("registered COM stability: async completion ordering (stale/closed/error)"
 });
 
 
+// ---- StackOverflow on Add Reference OK (2026-12-13) --------------------
+// Selecting a DLL/OCX and clicking OK overflowed the stack on
+// Windows. The OK path walks external type graphs (type-library
+// alias/interface chains, assembly base chains through sibling
+// dlls) and raises Changed into refresh handlers. Every walk is
+// now bounded by construction; these checks reproduce the cycle
+// shapes headlessly and prove termination.
+
+Check("stackoverflow: bounded chain + change guard terminate on cycles", () =>
+{
+    // Alias chain A -> B -> A -> ... (type-library shape).
+    var chain = new BoundedChain();
+    var hops = 0;
+    var current = "alias:A";
+    while (chain.TryEnter(current))
+    {
+        hops++;
+        current = current == "alias:A" ? "alias:B" : "alias:A";
+        Assert(hops < 100, "alias cycle walk terminates");
+    }
+    Assert(hops == 2, $"cycle stops at revisit (hops={hops})");
+
+    // Self-referential pointer chain: same key every hop.
+    var ptrChain = new BoundedChain();
+    Assert(ptrChain.TryEnter("ptr:1234") &&
+           !ptrChain.TryEnter("ptr:1234"),
+        "self-pointer hop rejected on second entry");
+
+    // Deep acyclic chain: hard depth cap.
+    var deep = new BoundedChain();
+    var entered = 0;
+    while (deep.TryEnter("hop:" + entered)) entered++;
+    Assert(entered == BoundedChain.MaxDepth,
+        $"depth cap enforced (entered={entered})");
+
+    // Change handler that unconditionally re-raises: bounded.
+    var guard = new ChangeGuard();
+    var rounds = 0;
+    Action? handler = null;
+    handler = () => { rounds++; guard.Raise(handler); };
+    guard.Raise(handler);
+    Assert(rounds == ChangeGuard.MaxRounds,
+        $"unconditional re-raise bounded (rounds={rounds})");
+
+    // Handler that re-raises once still gets both notifications.
+    var guard2 = new ChangeGuard();
+    var seen = 0;
+    Action? once = null;
+    once = () => { seen++; if (seen == 1) guard2.Raise(once); };
+    guard2.Raise(once);
+    Assert(seen == 2, $"single re-raise delivered (seen={seen})");
+});
+
+Check("stackoverflow: dialog apply with re-entrant Changed handler terminates", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "ReenterTest");
+        File.Copy(acmeDll, Path.Combine(dir, "AcmeControls.dll"));
+        var state = new ReferenceDialogState(session);
+        state.StageDotNetAssembly(
+            Path.Combine(dir, "AcmeControls.dll"));
+        // Simulate a refresh handler that applies/mutates again on
+        // every Changed (the OK -> Changed -> refresh -> apply
+        // loop shape): must coalesce and terminate, with the
+        // reference applied exactly once.
+        var handlerCalls = 0;
+        session.Changed += () =>
+        {
+            handlerCalls++;
+            Assert(handlerCalls < 100,
+                "Changed handler loop terminates");
+            state.Apply();
+        };
+        state.Apply();
+        Assert(handlerCalls <= ChangeGuard.MaxRounds,
+            $"apply re-entry bounded (calls={handlerCalls})");
+        Assert(session.Project.References.Count == 1 &&
+               session.CustomPaletteItems().Any(i =>
+                   i.DisplayName == "Gauge"),
+            "reference applied once, toolbox entry present");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("stackoverflow: cyclic base chain through sibling dlls terminates", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        // CycleA.ControlA : CycleB.ControlB and
+        // CycleB.ControlB : CycleA.ControlA, plus a type whose
+        // base is itself. No C# compiler emits this; craft the
+        // metadata directly (a hostile/corrupt browsed DLL can).
+        WriteCyclicAssembly(dir, "CycleA", "CycleB",
+            "ControlA", selfBaseType: "SelfBase");
+        WriteCyclicAssembly(dir, "CycleB", "CycleA",
+            "ControlB", selfBaseType: null);
+        var catalog = AssemblyCatalog.Read(
+            Path.Combine(dir, "CycleA.dll"));
+        var controlA = catalog.FindType("Cycle.ControlA");
+        Assert(controlA is not null && !controlA.IsControl &&
+               !controlA.IsDesignable,
+            "cyclic base chain resolves to not-a-control");
+        var selfBase = catalog.FindType("Cycle.SelfBase");
+        Assert(selfBase is not null && !selfBase.IsControl,
+            "self-base type resolves without recursion");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+static void WriteCyclicAssembly(string dir, string assemblyName,
+    string otherAssembly, string typeName, string? selfBaseType)
+{
+    var builder = new System.Reflection.Metadata.Ecma335.MetadataBuilder();
+    builder.AddModule(0,
+        builder.GetOrAddString(assemblyName + ".dll"),
+        builder.GetOrAddGuid(Guid.NewGuid()),
+        default, default);
+    builder.AddAssembly(
+        builder.GetOrAddString(assemblyName),
+        new Version(1, 0, 0, 0), default, default, default,
+        System.Reflection.AssemblyHashAlgorithm.None);
+    var otherRef = builder.AddAssemblyReference(
+        builder.GetOrAddString(otherAssembly),
+        new Version(1, 0, 0, 0), default, default, default, default);
+    var otherType = builder.AddTypeReference(otherRef,
+        builder.GetOrAddString("Cycle"),
+        builder.GetOrAddString(
+            typeName == "ControlA" ? "ControlB" : "ControlA"));
+    // Row 1 must be <Module>.
+    builder.AddTypeDefinition(default, default,
+        builder.GetOrAddString("<Module>"), default,
+        System.Reflection.Metadata.Ecma335.MetadataTokens.FieldDefinitionHandle(1),
+        System.Reflection.Metadata.Ecma335.MetadataTokens.MethodDefinitionHandle(1));
+    builder.AddTypeDefinition(
+        System.Reflection.TypeAttributes.Public |
+        System.Reflection.TypeAttributes.Class,
+        builder.GetOrAddString("Cycle"),
+        builder.GetOrAddString(typeName), otherType,
+        System.Reflection.Metadata.Ecma335.MetadataTokens.FieldDefinitionHandle(1),
+        System.Reflection.Metadata.Ecma335.MetadataTokens.MethodDefinitionHandle(1));
+    if (selfBaseType is not null)
+    {
+        // Row 3: base type is itself.
+        var selfHandle = System.Reflection.Metadata.Ecma335.MetadataTokens
+            .TypeDefinitionHandle(3);
+        builder.AddTypeDefinition(
+            System.Reflection.TypeAttributes.Public |
+            System.Reflection.TypeAttributes.Class,
+            builder.GetOrAddString("Cycle"),
+            builder.GetOrAddString(selfBaseType), selfHandle,
+            System.Reflection.Metadata.Ecma335.MetadataTokens.FieldDefinitionHandle(1),
+            System.Reflection.Metadata.Ecma335.MetadataTokens.MethodDefinitionHandle(1));
+    }
+    var peBuilder = new System.Reflection.PortableExecutable
+        .ManagedPEBuilder(
+            System.Reflection.PortableExecutable.PEHeaderBuilder
+                .CreateLibraryHeader(),
+            new System.Reflection.Metadata.Ecma335
+                .MetadataRootBuilder(builder),
+            new System.Reflection.Metadata.BlobBuilder());
+    var blob = new System.Reflection.Metadata.BlobBuilder();
+    peBuilder.Serialize(blob);
+    File.WriteAllBytes(Path.Combine(dir, assemblyName + ".dll"),
+        blob.ToArray());
+}
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;
 
