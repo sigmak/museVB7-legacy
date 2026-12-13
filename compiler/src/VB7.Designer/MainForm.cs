@@ -32,6 +32,8 @@ internal sealed class MainForm : Form
         _inspector.SetSession(session);
 
         Text = "VB7 Designer";
+        using (var iconStream = new MemoryStream(DefaultIcon.Bytes))
+            Icon = new Icon(iconStream);
         Font = Theme.Ui;
         BackColor = Theme.Background;
         Size = new Size(1280, 800);

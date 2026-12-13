@@ -114,7 +114,13 @@ public static class DeploymentPublish
     /// </summary>
     public static string ProjectXml(string assemblyName,
         string runtimeDllPath, string winFormsDllPath,
-        IReadOnlyList<string>? referenceAssemblyPaths = null)
+        IReadOnlyList<string>? referenceAssemblyPaths = null,
+        // Icon manifest resources (logical name -> file in the
+        // temp project folder): the publish recompile must embed
+        // the same VB7.ProjectIcon/FormIcon resources the Roslyn
+        // compile did, or form icons vanish in publish modes.
+        IReadOnlyList<(string LogicalName, string FileName)>?
+            embeddedResources = null)
     {
         var extraReferences = string.Concat(
             (referenceAssemblyPaths ?? Array.Empty<string>()).Select(path =>
@@ -122,6 +128,12 @@ public static class DeploymentPublish
                 Escape(Path.GetFileNameWithoutExtension(path)) + "\">\n" +
                 "              <HintPath>" + Escape(path) + "</HintPath>\n" +
                 "            </Reference>"));
+        var extraResources = string.Concat(
+            (embeddedResources ??
+             Array.Empty<(string, string)>()).Select(resource =>
+                "\n            <EmbeddedResource Include=\"" +
+                Escape(resource.FileName) + "\" LogicalName=\"" +
+                Escape(resource.LogicalName) + "\" />"));
         return $"""
         <Project Sdk="Microsoft.NET.Sdk">
           <PropertyGroup>
@@ -147,7 +159,7 @@ public static class DeploymentPublish
             </Reference>
             <Reference Include="VB7.WinForms">
               <HintPath>{Escape(winFormsDllPath)}</HintPath>
-            </Reference>{extraReferences}
+            </Reference>{extraReferences}{extraResources}
           </ItemGroup>
         </Project>
         """;

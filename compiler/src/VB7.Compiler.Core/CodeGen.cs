@@ -15,7 +15,13 @@ public sealed record CodeGenOptions(
     // join the DotNet allow-list (the project opted in by adding the
     // reference) and their controls can appear on forms.
     IReadOnlyList<string>? ReferenceAssemblies = null,
-    IReadOnlyList<CustomControlInfo>? CustomControls = null);
+    IReadOnlyList<CustomControlInfo>? CustomControls = null,
+    // Icons embedded as manifest resources by the compiler:
+    // HasProjectIcon = VB7.ProjectIcon.ico present (forms without
+    // their own icon use it); FormIconForms = form names with a
+    // VB7.FormIcon.<Form>.ico resource (VB7Icon .frm property).
+    bool HasProjectIcon = false,
+    IReadOnlyCollection<string>? FormIconForms = null);
 
 /// <summary>
 /// Semantic analysis + C# code generation, roadmap phases 1-2.

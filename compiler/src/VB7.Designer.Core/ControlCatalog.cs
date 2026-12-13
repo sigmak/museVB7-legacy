@@ -22,6 +22,7 @@ public enum PropertyKind
     Color,     // OLE color: &H00BBGGRR& or &H800000xx& system color
     Enum,      // integer with named choices
     Font,      // BeginProperty Font block; edited via font picker
+    Icon,      // .ico file path (form VB7Icon); edited via file picker
 }
 
 /// <summary>One editable property of a control type.</summary>
@@ -190,7 +191,7 @@ public static class ControlCatalog
         "showrootlines" or "headerstyle" or "tickstyle" or
         "displaystyle" or "gripstyle" or "style" or "format" or
         "customformat" or "showtoday" or "showtodaycircle" or
-        "showweeknumbers" or "scrollbars" or "wordwrap"
+        "showweeknumbers" or "scrollbars" or "wordwrap" or "icon"
             => "Appearance",
         "enabled" or "locked" or "readonly" or "default" or
         "cancel" or "checked" or "checkonclick" or "checkboxes" or
@@ -259,6 +260,7 @@ public static class ControlCatalog
                     E("StartUpPosition", "Manual", "CenterOwner",
                         "CenterScreen", "Windows Default"),
                     E("WindowState", "Normal", "Minimized", "Maximized"),
+                    new PropertyDescriptor("Icon", PropertyKind.Icon),
                     I("ScaleMode"), FontDescriptor, T("Tag"),
                     I("MousePointer"),
                 });
@@ -808,6 +810,7 @@ public static class ControlCatalog
         switch (descriptor.Kind)
         {
             case PropertyKind.Text:
+            case PropertyKind.Icon:
                 // Accept an optionally quoted string.
                 if (text.Length >= 2 && text[0] == '"' && text[^1] == '"')
                     text = text[1..^1].Replace("\"\"", "\"");

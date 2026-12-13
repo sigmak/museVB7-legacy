@@ -1145,6 +1145,224 @@ Check("custom controls: palette add, inspector rows, handler stub, OCX", () =>
         "OCX common events");
 });
 
+
+// ---- form icon (VB7Icon, 2026-12-13) ------------------------------------
+//
+// Inspector Icon row <-> VB7Icon .frm property, import copy into
+// the .frm folder, missing/invalid placeholder state, legacy .frx
+// Icon handling, WinForms codegen + embedded resource, missing
+// icon compile error.
+
+static byte[] MakeTestIcoBytes(int size)
+{
+    var xor = new byte[size * size * 4];
+    for (var i = 0; i < size * size; i++)
+        xor[i * 4 + 3] = 255;
+    var maskRow = (size + 31) / 32 * 4;
+    var dib = new byte[40 + xor.Length + maskRow * size];
+    BitConverter.GetBytes(40).CopyTo(dib, 0);
+    BitConverter.GetBytes(size).CopyTo(dib, 4);
+    BitConverter.GetBytes(size * 2).CopyTo(dib, 8);
+    BitConverter.GetBytes((ushort)1).CopyTo(dib, 12);
+    BitConverter.GetBytes((ushort)32).CopyTo(dib, 14);
+    xor.CopyTo(dib, 40);
+    var ico = new byte[6 + 16 + dib.Length];
+    BitConverter.GetBytes((ushort)1).CopyTo(ico, 2);
+    BitConverter.GetBytes((ushort)1).CopyTo(ico, 4);
+    ico[6] = (byte)size;
+    ico[7] = (byte)size;
+    BitConverter.GetBytes((ushort)1).CopyTo(ico, 10);
+    BitConverter.GetBytes((ushort)32).CopyTo(ico, 12);
+    BitConverter.GetBytes((uint)dib.Length).CopyTo(ico, 14);
+    BitConverter.GetBytes(22u).CopyTo(ico, 18);
+    dib.CopyTo(ico, 22);
+    return ico;
+}
+
+Check("form icon: inspector row, VB7Icon storage, round-trip", () =>
+{
+    var session = DesignerSession.NewForm("Form1");
+    var root = session.Document.Root;
+    var row = session.GetPropertyRows(root)
+        .First(r => r.Descriptor.Name == "Icon");
+    Assert(row.Descriptor.Kind == PropertyKind.Icon &&
+           row.Text == "" && !row.IsSet,
+        "Icon row present, unset = program icon");
+    Assert(session.IconState(root) ==
+           DesignerSession.FormIconState.Unset, "state Unset");
+
+    session.SetPropertyFromText(root, "Icon", "app.ico");
+    var text = session.SaveToString();
+    Assert(text.Contains("VB7Icon") && text.Contains("\"app.ico\""),
+        "stored as VB7Icon extension property");
+    var reparsed = FrmParser.Parse(text);
+    Assert(FrmSerializer.Serialize(reparsed) == text,
+        "VB7Icon .frm round-trips byte-identical");
+    row = session.GetPropertyRows(root)
+        .First(r => r.Descriptor.Name == "Icon");
+    Assert(row.IsSet && row.Text.Contains("app.ico"),
+        "row shows the icon path");
+    Assert(session.IconState(root) ==
+           DesignerSession.FormIconState.Missing,
+        "missing file state (placeholder, no crash)");
+    Assert(row.Text.Contains("(not found)"),
+        "missing placeholder text in inspector row");
+
+    session.SetPropertyFromText(root, "Icon", "");
+    Assert(!session.SaveToString().Contains("VB7Icon"),
+        "clearing removes VB7Icon (back to program icon)");
+});
+
+Check("form icon: import copies next to .frm, states transition", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(),
+        "vb7-icon-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var frmPath = Path.Combine(dir, "Form1.frm");
+        var session = DesignerSession.NewForm("Form1");
+        session.Save(frmPath);
+        var elsewhere = Path.Combine(Path.GetTempPath(),
+            "vb7-icon-src-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(elsewhere);
+        try
+        {
+            var source = Path.Combine(elsewhere, "mine.ico");
+            File.WriteAllBytes(source, MakeTestIcoBytes(32));
+            var name = session.ImportFormIcon(
+                session.Document.Root, source);
+            Assert(name == "mine.ico" &&
+                   File.Exists(Path.Combine(dir, "mine.ico")),
+                "icon copied into the .frm folder");
+            Assert(session.IconState(session.Document.Root) ==
+                   DesignerSession.FormIconState.Ok, "state Ok");
+            // Corrupt the copied file: Invalid, not a crash.
+            File.WriteAllText(Path.Combine(dir, "mine.ico"), "junk");
+            Assert(session.IconState(session.Document.Root) ==
+                   DesignerSession.FormIconState.Invalid,
+                "state Invalid for a non-icon file");
+            var row = session.GetPropertyRows(session.Document.Root)
+                .First(r => r.Descriptor.Name == "Icon");
+            Assert(row.Text.Contains("(invalid .ico)"),
+                "invalid placeholder text in inspector row");
+            // Invalid source never imports.
+            var bad = Path.Combine(elsewhere, "bad.ico");
+            File.WriteAllText(bad, "hello");
+            AssertThrows<CompileException>(
+                () => session.ImportFormIcon(
+                    session.Document.Root, bad),
+                "invalid .ico rejected at import");
+        }
+        finally { Directory.Delete(elsewhere, recursive: true); }
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("form icon: legacy .frx Icon placeholder + replacement", () =>
+{
+    var source =
+        "VERSION 5.00\n" +
+        "Begin VB.Form Form1\n" +
+        "   Caption         =   \"Form1\"\n" +
+        "   Icon            =   \"Form1.frx\":0000\n" +
+        "End\n" +
+        "Attribute VB_Name = \"Form1\"\n";
+    var session = DesignerSession.FromSource(source);
+    var root = session.Document.Root;
+    var row = session.GetPropertyRows(root)
+        .First(r => r.Descriptor.Name == "Icon");
+    Assert(row.Text.Contains(".frx") && !row.IsSet,
+        "legacy .frx Icon shown as not-loaded placeholder");
+    Assert(session.SaveToString() == source,
+        "unmodified legacy .frm round-trips byte-identical");
+    session.SetPropertyFromText(root, "Icon", "new.ico");
+    var text = session.SaveToString();
+    Assert(text.Contains("VB7Icon") && !text.Contains(".frx"),
+        "setting a VB7 icon replaces the legacy .frx Icon");
+});
+
+Check("form icon: WinForms codegen, embedded resource, errors", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(),
+        "vb7-icon-gen-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        File.WriteAllBytes(Path.Combine(dir, "app.ico"),
+            MakeTestIcoBytes(32));
+        var frm =
+            "VERSION 5.00\n" +
+            "Begin VB.Form Form1\n" +
+            "   Caption         =   \"Form1\"\n" +
+            "   VB7Icon         =   \"app.ico\"\n" +
+            "End\n" +
+            "Attribute VB_Name = \"Form1\"\n";
+        var result = VbCompiler.CompileProject(
+            new[]
+            {
+                new ModuleInput(frm, "Form1", ModuleKind.Form,
+                    Path.Combine(dir, "Form1.frm")),
+            },
+            "IconGen",
+            new CompileOptions(WinForms: true, StartupForm: "Form1"));
+        Assert(result.GeneratedCSharp.Contains(
+                   "VB7.WinForms.VbIcon.FromResource") &&
+               result.GeneratedCSharp.Contains(
+                   "VB7.FormIcon.Form1.ico"),
+            "generated code sets Form.Icon from embedded resource");
+        Assert(result.IconResources is not null &&
+               result.IconResources.ContainsKey(
+                   "VB7.FormIcon.Form1.ico"),
+            "icon resource reported for publish re-embedding");
+        Assert(System.Text.Encoding.UTF8.GetString(result.Dll)
+                   .Contains("VB7.FormIcon.Form1.ico"),
+            "icon manifest resource embedded in dll");
+
+        // Project icon fallback for a form without its own.
+        var plainFrm = frm.Replace(
+            "   VB7Icon         =   \"app.ico\"\n", "");
+        var fallback = VbCompiler.CompileProject(
+            new[]
+            {
+                new ModuleInput(plainFrm, "Form1", ModuleKind.Form,
+                    Path.Combine(dir, "Form1.frm")),
+            },
+            "IconGen2",
+            new CompileOptions(WinForms: true, StartupForm: "Form1",
+                ProjectIcon: MakeTestIcoBytes(48)));
+        Assert(fallback.GeneratedCSharp.Contains(
+                   "VB7.ProjectIcon.ico"),
+            "form without icon uses the project icon resource");
+
+        // Missing form icon: clear compile error naming the file.
+        var missingFrm = frm.Replace("app.ico", "gone.ico");
+        try
+        {
+            VbCompiler.CompileProject(
+                new[]
+                {
+                    new ModuleInput(missingFrm, "Form1",
+                        ModuleKind.Form,
+                        Path.Combine(dir, "Form1.frm")),
+                },
+                "IconGen3",
+                new CompileOptions(WinForms: true,
+                    StartupForm: "Form1"));
+            throw new InvalidOperationException(
+                "missing form icon compiled");
+        }
+        catch (CompileException ex)
+        {
+            Assert(ex.Message.Contains("gone.ico") &&
+                   ex.Message.Contains("Form1"),
+                "missing form icon error is clear: " + ex.Message);
+        }
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

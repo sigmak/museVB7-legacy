@@ -526,6 +526,8 @@ public sealed partial class CodeGen
                         sb.AppendLine(pad + $"// VB6 ScaleMode = {mode} (not twips): " +
                                       "coordinates still generated as twips (documented limit)");
                     break;
+                case "vb7icon":
+                    break; // form icon assignment emitted below
                 case "icon": case "picture": case "mouseicon":
                     sb.AppendLine(pad + $"// VB6 {name} from .frx binary " +
                                   $"({FrmSerializer.FormatValue(property.Value)}) not loaded (documented limit)");
@@ -542,6 +544,21 @@ public sealed partial class CodeGen
             sb.AppendLine(pad + $"ClientSize = new System.Drawing.Size(" +
                           $"{TwipsToPx(w)}, {TwipsToPx(h)}); // {w}x{h} twips / 15");
         }
+        // Form icon: own VB7Icon resource, else the project icon
+        // resource, else the exe icon shows through (WinForms
+        // default). The .ico bytes are embedded manifest
+        // resources; see IcoFile.cs for the format choices.
+        if (_options.FormIconForms is { } formIcons &&
+            formIcons.Contains(form.Name, StringComparer.OrdinalIgnoreCase))
+            sb.AppendLine(pad + "Icon = VB7.WinForms.VbIcon.FromResource(" +
+                          $"typeof({form.Name}).Assembly, " +
+                          $"{StrLit(IconResources.FormIcon(form.Name))});" +
+                          $" // VB7Icon = \"{form.GetString("VB7Icon")}\"");
+        else if (_options.HasProjectIcon)
+            sb.AppendLine(pad + "Icon = VB7.WinForms.VbIcon.FromResource(" +
+                          $"typeof({form.Name}).Assembly, " +
+                          $"{StrLit(IconResources.ProjectIcon)});" +
+                          " // project icon (VB7Icon in .vbp)");
         // StartUpPosition: 0 Manual, 1 CenterOwner, 2 CenterScreen,
         // 3 WindowsDefault. Absent = Manual when Left/Top given.
         sb.AppendLine(pad + "StartPosition = " + (form.GetInt("StartUpPosition") switch

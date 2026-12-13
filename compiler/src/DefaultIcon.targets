@@ -1,0 +1,93 @@
+<Project>
+  <!--
+    VB7 default icon for the IDE/designer exe (ApplicationIcon).
+
+    The icon bytes are NOT a binary vb7.ico in the repo: the repo
+    is pushed through a UTF-8-only snapshot tool that cannot carry
+    binary files. The single source of truth is the base64 block
+    in VB7.Compiler.Core/DefaultIcon.cs (the same bytes the
+    compiler stamps into produced exes and the shells use as
+    their window icon at runtime). This target extracts that
+    block at build time into the intermediate output folder and
+    points ApplicationIcon at the generated file, so a fresh
+    clone builds with the icon present and no .ico is checked in.
+  -->
+  <PropertyGroup>
+    <_Vb7DefaultIconSource>$(MSBuildThisFileDirectory)VB7.Compiler.Core\DefaultIcon.cs</_Vb7DefaultIconSource>
+    <!-- IntermediateOutputPath is not final when this file is
+         imported, so name the obj folder explicitly. -->
+    <ApplicationIcon>$(MSBuildProjectDirectory)\obj\vb7-default.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <UsingTask TaskName="Vb7WriteDefaultIcon"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <SourceFile ParameterType="System.String" Required="true" />
+      <OutputFile ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Class" Language="cs"><![CDATA[
+using System;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using Microsoft.Build.Framework;
+using Microsoft.Build.Utilities;
+
+public sealed class Vb7WriteDefaultIcon : Task
+{
+    public string SourceFile { get; set; }
+    public string OutputFile { get; set; }
+
+    public override bool Execute()
+    {
+        var text = File.ReadAllText(SourceFile);
+        var start = text.IndexOf(
+            "<vb7-default-icon-base64>", StringComparison.Ordinal);
+        var end = text.IndexOf(
+            "</vb7-default-icon-base64>", StringComparison.Ordinal);
+        if (start < 0 || end <= start)
+        {
+            Log.LogError(
+                "Default icon base64 markers not found in " +
+                SourceFile);
+            return false;
+        }
+        var block = text.Substring(start, end - start);
+        var base64 = new StringBuilder();
+        foreach (Match match in Regex.Matches(block, "\"([^\"]+)\""))
+            base64.Append(match.Groups[1].Value);
+        byte[] bytes;
+        try
+        {
+            bytes = Convert.FromBase64String(base64.ToString());
+        }
+        catch (FormatException ex)
+        {
+            Log.LogError(
+                "Default icon base64 in " + SourceFile +
+                " is invalid: " + ex.Message);
+            return false;
+        }
+        Directory.CreateDirectory(
+            Path.GetDirectoryName(Path.GetFullPath(OutputFile)));
+        File.WriteAllBytes(OutputFile, bytes);
+        return true;
+    }
+}
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="GenerateVb7DefaultIcon"
+          BeforeTargets="CoreCompile"
+          Inputs="$(_Vb7DefaultIconSource)"
+          Outputs="$(ApplicationIcon)">
+    <Vb7WriteDefaultIcon SourceFile="$(_Vb7DefaultIconSource)"
+                         OutputFile="$(ApplicationIcon)" />
+    <ItemGroup>
+      <FileWrites Include="$(ApplicationIcon)" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -349,6 +349,18 @@ public sealed class ObjectInspector : Panel
                 if (!property.IsSet)
                     row.Cells[0].Style.ForeColor = Theme.Muted;
                 row.Cells[1] = ValueCell(property);
+                if (property.Descriptor.Kind == PropertyKind.Icon)
+                {
+                    if (property.Text.Length == 0)
+                    {
+                        row.Cells[1].Value = "(program icon)";
+                        row.Cells[1].Style.ForeColor = Theme.Muted;
+                    }
+                    row.Cells[1].ToolTipText =
+                        "Double-click to choose an .ico file " +
+                        "(copied next to the .frm); clear the " +
+                        "text to use the program icon.";
+                }
                 // Modified (explicitly set) values are bold, VS-style.
                 if (property.IsSet)
                     row.Cells[1].Style.Font = Theme.UiBold;
@@ -453,6 +465,7 @@ public sealed class ObjectInspector : Panel
             name.StartsWith("category:", StringComparison.Ordinal))
             return;
         var text = row.Cells[1].Value?.ToString() ?? "";
+        if (text == "(program icon)") text = "";
         try
         {
             _session.SetPropertyFromText(control, name, text);
@@ -486,6 +499,46 @@ public sealed class ObjectInspector : Panel
                 var color = dialog.Color;
                 _session.SetPropertyFromText(control, name,
                     $"#{color.R:X2}{color.G:X2}{color.B:X2}");
+            }
+        }
+        else if (descriptor?.Kind == PropertyKind.Icon)
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Title = $"Icon for {control.Name}",
+                Filter = "Icon files (*.ico)|*.ico|All files (*.*)|*.*",
+                CheckFileExists = true,
+            };
+            if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
+            try
+            {
+                _session.ImportFormIcon(control, dialog.FileName);
+            }
+            catch (IOException ex)
+            {
+                // Same-name file with different content: ask, retry.
+                if (MessageBox.Show(FindForm(),
+                        ex.Message + "\n\nOverwrite it?",
+                        "VB7 Designer", MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question) != DialogResult.Yes)
+                    return;
+                try
+                {
+                    _session.ImportFormIcon(
+                        control, dialog.FileName, overwrite: true);
+                }
+                catch (Exception retryEx)
+                {
+                    MessageBox.Show(FindForm(), retryEx.Message,
+                        "VB7 Designer", MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(FindForm(), ex.Message,
+                    "VB7 Designer", MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
             }
         }
         else if (descriptor?.Kind == PropertyKind.Font)

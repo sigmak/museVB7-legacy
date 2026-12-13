@@ -120,9 +120,40 @@ try
     foreach (var comReference in project.ComReferences)
         Console.WriteLine($"reference: {comReference} " +
             "(COM/OCX: placeholder only, no AxHost hosting yet)");
+    // Exe icon: project icon (VB7Icon= in the .vbp), else the
+    // startup form's VB7Icon (VB6 IconForm behavior), else the
+    // shipped VB7 default — never the generic apphost icon.
+    // Missing/invalid icon files are clear errors.
+    byte[]? projectIcon = null;
+    byte[]? exeIcon = null;
+    var exeIconSource = "VB7 default";
+    if (winForms)
+    {
+        if (project.IconPath is not null)
+        {
+            var iconFullPath = Path.IsPathRooted(project.IconPath)
+                ? project.IconPath
+                : Path.GetFullPath(Path.Combine(project.ProjectDirectory,
+                    project.IconPath.Replace('\\',
+                        Path.DirectorySeparatorChar)));
+            (projectIcon, _) = IcoFile.Load(iconFullPath,
+                $"Project icon (VB7Icon = {project.IconPath})");
+            exeIcon = projectIcon;
+            exeIconSource = project.IconPath;
+        }
+        else if (startupForm is not null &&
+                 StartupFormIcon(project, startupForm) is { } formIcon)
+        {
+            exeIcon = formIcon.Bytes;
+            exeIconSource = formIcon.Source;
+        }
+        exeIcon ??= DefaultIcon.Bytes;
+    }
     var result = VbCompiler.CompileProject(project.Inputs, project.AssemblyName,
         new CompileOptions(winForms, startupForm, Version: effectiveVersion,
-            ReferenceAssemblies: project.ReferenceAssemblies));
+            ReferenceAssemblies: project.ReferenceAssemblies,
+            ProjectIcon: projectIcon,
+            ProjectDirectory: project.ProjectDirectory));
     var csPath = BuildOutputLayout.GeneratedSourcePath(
         inputPath, outDir, project.AssemblyName, keepGenerated);
     Directory.CreateDirectory(Path.GetDirectoryName(csPath)!);
@@ -139,7 +170,9 @@ try
         Console.WriteLine($"generated: {csPath}");
         await PublishDeployment(deploy, inputPath, project.AssemblyName,
             result.GeneratedCSharp, outDir, project.ReferenceAssemblies,
-            effectiveVersion, exeFileName);
+            effectiveVersion, exeFileName, exeIcon,
+            result.IconResources);
+        Console.WriteLine($"icon:      {exeIconSource}");
         await PersistIncrementedVersion(inputPath, project, version);
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
         Console.WriteLine($"version:   {effectiveVersion.FileVersionText}" +
@@ -173,7 +206,8 @@ try
     {
         var exePath = Path.Combine(outDir, project.AssemblyName + ".exe");
         var apphost = VbCompiler.CreateAppHost(
-            project.AssemblyName + ".dll", effectiveVersion, exeFileName);
+            project.AssemblyName + ".dll", effectiveVersion, exeFileName,
+            exeIcon);
         await File.WriteAllBytesAsync(exePath, apphost);
         await File.WriteAllTextAsync(
             Path.Combine(outDir, project.AssemblyName + ".deps.json"),
@@ -190,6 +224,7 @@ try
         Console.WriteLine($"runtime:   {runtimeDest}  {new FileInfo(runtimeDest).Length:N0} bytes");
         Console.WriteLine($"           {winFormsDest}  {new FileInfo(winFormsDest).Length:N0} bytes");
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
+        Console.WriteLine($"icon:      {exeIconSource}");
         Console.WriteLine("run:       on Windows with .NET 10 Desktop Runtime: " +
                           Path.GetFileName(exePath));
     }
@@ -225,12 +260,15 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
         var name = Path.GetFileNameWithoutExtension(inputPath);
         var source = await File.ReadAllTextAsync(inputPath);
         return new ProjectInputs(
-            new List<ModuleInput> { new(source, name, kind) }, name,
+            new List<ModuleInput> { new(source, name, kind, inputPath) },
+            name,
             StartupForm: null, StartupIsSubMain: false,
             DeploymentMode.FrameworkDependent, KeepGenerated: false,
             Version: null, AutoIncrementVersion: false,
             ReferenceAssemblies: new List<string>(),
-            ComReferences: new List<string>(), ExeName: null);
+            ComReferences: new List<string>(), ExeName: null,
+            IconPath: null,
+            ProjectDirectory: Path.GetDirectoryName(inputPath)!);
     }
 
     // .vbp project file: Form=Form1.frm / Module=Mod1; Mod1.bas /
@@ -249,6 +287,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     var referenceAssemblies = new List<string>();
     var comReferences = new List<string>();
     string? exeName = null;
+    string? iconPath = null;
     foreach (var rawLine in await File.ReadAllLinesAsync(inputPath))
     {
         var line = rawLine.Trim();
@@ -341,6 +380,11 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
                 }
                 break;
             }
+            case "vb7icon":
+                // VB7 extension key: project icon .ico path,
+                // relative to the project folder.
+                iconPath = value.Length == 0 ? null : value;
+                break;
             case "exename32":
                 // Make output name; vb7c still writes Name.exe and
                 // the IDE renames, but the version resource must
@@ -359,7 +403,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
                 inputs.Add(new ModuleInput(
                     await File.ReadAllTextAsync(path),
                     Path.GetFileNameWithoutExtension(path),
-                    ModuleKind.Form));
+                    ModuleKind.Form, path));
                 break;
             }
             case "module":
@@ -374,7 +418,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
                     moduleName,
                     key.Equals("class", StringComparison.OrdinalIgnoreCase)
                         ? ModuleKind.Class
-                        : ModuleKind.Standard));
+                        : ModuleKind.Standard, path));
                 break;
             }
         }
@@ -384,7 +428,8 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     return new ProjectInputs(inputs, assemblyName, startupForm,
         startupIsSubMain, deployment, keepGenerated,
         hasVersionKeys ? version : null, autoIncrementVersion,
-        referenceAssemblies, comReferences, exeName);
+        referenceAssemblies, comReferences, exeName, iconPath,
+        projectDir);
 }
 
 static string ResolveProjectFile(string projectDir, string value)
@@ -405,10 +450,42 @@ static string ResolveProjectFile(string projectDir, string value)
 /// PATH (or DOTNET_ROOT / ~/.dotnet). Publish output is reported
 /// as total size/file count; failures surface the publish tail.
 /// </summary>
+/// <summary>The startup form's VB7Icon, loaded for the exe icon
+/// when the project sets none (VB6 IconForm behavior). Null when
+/// the startup form has no icon; missing/invalid files throw.</summary>
+static (byte[] Bytes, string Source)? StartupFormIcon(
+    ProjectInputs project, string startupForm)
+{
+    foreach (var input in project.Inputs.Where(
+                 i => i.KindHint == ModuleKind.Form))
+    {
+        if (!FrmParser.HasDesignerSection(input.Source)) continue;
+        var designer = FrmParser.Parse(input.Source);
+        if (!designer.Root.Name.Equals(startupForm,
+                StringComparison.OrdinalIgnoreCase))
+            continue;
+        var iconPath = designer.Root.GetString("VB7Icon");
+        if (string.IsNullOrWhiteSpace(iconPath)) return null;
+        var anchor = input.SourcePath is { } sourcePath
+            ? Path.GetDirectoryName(Path.GetFullPath(sourcePath))!
+            : project.ProjectDirectory;
+        var fullPath = Path.IsPathRooted(iconPath)
+            ? iconPath
+            : Path.GetFullPath(Path.Combine(anchor,
+                iconPath.Replace('\\', Path.DirectorySeparatorChar)));
+        var (bytes, _) = IcoFile.Load(fullPath,
+            $"Icon of startup form {startupForm} " +
+            $"(VB7Icon = \"{iconPath}\")");
+        return (bytes, $"{iconPath} (startup form {startupForm})");
+    }
+    return null;
+}
+
 static async Task PublishDeployment(DeploymentMode deploy,
     string inputPath, string assemblyName, string generatedCSharp,
     string outDir, IReadOnlyList<string> referenceAssemblies,
-    VersionInfo version, string exeFileName)
+    VersionInfo version, string exeFileName, byte[]? exeIcon,
+    IReadOnlyDictionary<string, byte[]>? iconResources)
 {
     var dotnet = FindDotnet()
         ?? throw new CompileException(
@@ -428,10 +505,23 @@ static async Task PublishDeployment(DeploymentMode deploy,
         var projectPath = Path.Combine(tempDir, assemblyName + ".csproj");
         await File.WriteAllTextAsync(
             Path.Combine(tempDir, assemblyName + ".cs"), generatedCSharp);
+        // Icon manifest resources: write the .ico files into the
+        // temp project and embed them under the same logical
+        // names the Roslyn compile used.
+        var embedded = new List<(string, string)>();
+        var iconIndex = 0;
+        foreach (var (logicalName, bytes) in
+                 iconResources ?? new Dictionary<string, byte[]>())
+        {
+            var fileName = $"vb7-icon-{iconIndex++}.ico";
+            await File.WriteAllBytesAsync(
+                Path.Combine(tempDir, fileName), bytes);
+            embedded.Add((logicalName, fileName));
+        }
         await File.WriteAllTextAsync(projectPath,
             DeploymentPublish.ProjectXml(
                 assemblyName, runtimeDll, winFormsDll,
-                referenceAssemblies));
+                referenceAssemblies, embedded));
 
         var start = new ProcessStartInfo(dotnet)
         {
@@ -479,7 +569,7 @@ static async Task PublishDeployment(DeploymentMode deploy,
         // The resource tree (manifest included) is preserved and
         // the single-file bundle overlay is never moved.
         PeVersionResource.StampFile(exePath, version, exeFileName,
-            assemblyName);
+            assemblyName, exeIcon);
         Console.WriteLine($"compiled:  {exePath}  " +
                           $"{new FileInfo(exePath).Length:N0} bytes");
         Console.WriteLine($"deploy:    {deploy.CliName()}  " +
@@ -561,5 +651,5 @@ sealed record ProjectInputs(List<ModuleInput> Inputs, string AssemblyName,
     string? StartupForm, bool StartupIsSubMain, DeploymentMode Deployment,
     bool KeepGenerated, VersionInfo? Version, bool AutoIncrementVersion,
     List<string> ReferenceAssemblies, List<string> ComReferences,
-    string? ExeName);
+    string? ExeName, string? IconPath, string ProjectDirectory);
 

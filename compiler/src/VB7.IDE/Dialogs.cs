@@ -365,11 +365,20 @@ internal sealed class ProjectPropertiesDialog : Form
     private readonly TextBox _trademark = new();
     private readonly TextBox _comments = new();
     private readonly CheckBox _autoIncrement = new();
+    private readonly PictureBox _iconPreview = new();
+    private readonly Label _iconPath = new();
+    private readonly ProjectSession _session;
+    // Chosen icon source file (copied into the project folder on
+    // OK), or null; _iconCleared distinguishes "clear" from
+    // "unchanged".
+    private string? _iconSourcePath;
+    private bool _iconCleared;
     private const string FirstFormChoice = "(First form)";
     private const string SubMainChoice = "Sub Main";
 
     public ProjectPropertiesDialog(ProjectSession session)
     {
+        _session = session;
         Text = "Project Properties";
         Font = Theme.Ui;
         BackColor = Theme.Surface;
@@ -411,6 +420,36 @@ internal sealed class ProjectPropertiesDialog : Form
         AddField("Project name", _name, session.Project.Name);
         AddField("Executable name (blank = project name)", _exeName,
             session.Project.ExeName ?? "");
+
+        // Program icon: .ico picker + preview. Unset = startup
+        // form icon, else the VB7 default (preview shows default).
+        AddLabel("Program icon (.ico; blank = startup form / VB7 default)");
+        _iconPreview.Location = new Point(20, y);
+        _iconPreview.Size = new Size(32, 32);
+        _iconPreview.SizeMode = PictureBoxSizeMode.StretchImage;
+        _iconPreview.BorderStyle = BorderStyle.FixedSingle;
+        _iconPreview.BackColor = Theme.Background;
+        scroll.Controls.Add(_iconPreview);
+        _iconPath.Font = Theme.Ui;
+        _iconPath.ForeColor = Theme.Text;
+        _iconPath.Location = new Point(62, y + 7);
+        _iconPath.AutoSize = true;
+        scroll.Controls.Add(_iconPath);
+        var browseIcon = DialogHelpers.MakeButton("Browse…");
+        browseIcon.Location = new Point(320, y + 1);
+        browseIcon.Click += (_, _) => BrowseIcon();
+        scroll.Controls.Add(browseIcon);
+        var clearIcon = DialogHelpers.MakeButton("Clear");
+        clearIcon.Location = new Point(424, y + 1);
+        clearIcon.Click += (_, _) =>
+        {
+            _iconSourcePath = null;
+            _iconCleared = true;
+            RefreshIconPreview();
+        };
+        scroll.Controls.Add(clearIcon);
+        y += 42;
+        RefreshIconPreview();
 
         AddLabel("Startup object");
         _startup.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -504,6 +543,65 @@ internal sealed class ProjectPropertiesDialog : Form
         AcceptButton = ok;
         CancelButton = cancel;
     }
+
+    private void BrowseIcon()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Program icon",
+            Filter = "Icon files (*.ico)|*.ico|All files (*.*)|*.*",
+            CheckFileExists = true,
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            // Validate now so OK never accepts a non-icon.
+            IcoFile.Load(dialog.FileName, "Chosen icon");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "Project Properties",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        _iconSourcePath = dialog.FileName;
+        _iconCleared = false;
+        RefreshIconPreview();
+    }
+
+    private void RefreshIconPreview()
+    {
+        var path = _iconSourcePath ??
+            (_iconCleared ? null : _session.ProjectIconPath);
+        _iconPath.Text = _iconSourcePath is not null
+            ? Path.GetFileName(_iconSourcePath)
+            : _iconCleared || _session.Project.Icon is null
+                ? "(default)"
+                : _session.Project.Icon +
+                  (path is not null && File.Exists(path)
+                      ? "" : " (not found)");
+        try
+        {
+            var bytes = path is not null && File.Exists(path)
+                ? File.ReadAllBytes(path)
+                : DefaultIcon.Bytes;
+            using var stream = new MemoryStream(bytes);
+            using var icon = new Icon(stream, 32, 32);
+            _iconPreview.Image?.Dispose();
+            _iconPreview.Image = icon.ToBitmap();
+        }
+        catch
+        {
+            _iconPreview.Image?.Dispose();
+            _iconPreview.Image = null; // placeholder: empty box
+        }
+    }
+
+    /// <summary>Chosen icon source file to import on OK, or null.</summary>
+    public string? IconSourcePath => _iconSourcePath;
+
+    /// <summary>True when the user cleared the project icon.</summary>
+    public bool IconCleared => _iconCleared;
 
     public string ProjectName => _name.Text.Trim();
     public string? ExeName =>

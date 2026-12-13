@@ -248,3 +248,36 @@ public static class VbDialogs
         return dialog.ShowDialog() == DialogResult.OK ? textBox.Text : "";
     }
 }
+
+/// <summary>Loads form/project icons embedded as manifest
+/// resources by the compiler (VB7Icon in the .frm/.vbp; the .ico
+/// bytes travel inside the dll, no loose file at runtime).</summary>
+public static class VbIcon
+{
+    // Icon(Stream) may keep reading from the stream, so the
+    // stream is cached alongside the icon for the process life.
+    private static readonly Dictionary<string, (Icon Icon, MemoryStream Stream)>
+        Cache = new();
+
+    public static Icon FromResource(
+        System.Reflection.Assembly assembly, string resourceName)
+    {
+        var key = assembly.FullName + "|" + resourceName;
+        lock (Cache)
+        {
+            if (Cache.TryGetValue(key, out var cached))
+                return cached.Icon;
+            using var resource = assembly.GetManifestResourceStream(resourceName)
+                ?? throw new InvalidOperationException(
+                    $"Embedded icon resource '{resourceName}' is " +
+                    $"missing from {assembly.GetName().Name}.dll. " +
+                    "Rebuild the project with vb7c.");
+            var stream = new MemoryStream();
+            resource.CopyTo(stream);
+            stream.Position = 0;
+            var icon = new Icon(stream);
+            Cache[key] = (icon, stream);
+            return icon;
+        }
+    }
+}

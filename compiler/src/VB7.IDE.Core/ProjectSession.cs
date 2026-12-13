@@ -435,6 +435,37 @@ public sealed class ProjectSession
         RaiseChanged();
     }
 
+    /// <summary>Project icon (VB7Icon= in the .vbp): relative
+    /// .ico path, or null for startup-form/default icon.</summary>
+    public void SetProjectIcon(string? relativePath)
+    {
+        Project.Icon = string.IsNullOrWhiteSpace(relativePath)
+            ? null : relativePath.Trim();
+        RaiseChanged();
+    }
+
+    /// <summary>Choose a project icon file: validate it, copy it
+    /// into the project folder, and record the relative name.
+    /// Throws IOException on a same-name conflict unless
+    /// overwrite (the shell asks first); CompileException when
+    /// the file is not a valid .ico.</summary>
+    public string ImportProjectIcon(string sourcePath,
+        bool overwrite = false)
+    {
+        var fileName = IconImport.CopyInto(
+            sourcePath, ProjectDirectory, overwrite);
+        SetProjectIcon(fileName);
+        return fileName;
+    }
+
+    /// <summary>Full path of the project icon, or null when unset.
+    /// The file may be missing (the UI shows a placeholder and
+    /// vb7c reports it clearly at Make).</summary>
+    public string? ProjectIconPath => Project.Icon is null
+        ? null
+        : Path.GetFullPath(Path.Combine(ProjectDirectory,
+            Project.Icon.Replace('\\', Path.DirectorySeparatorChar)));
+
     /// <summary>Keep the model in sync after vb7c auto-incremented
     /// RevisionVer in the .vbp during a successful build.</summary>
     public bool AutoIncrementVersionEnabled =>
