@@ -96,6 +96,38 @@ public static class AxTypeLibraryJson
             ["bitness"] = library.Bitness.ToString(),
             ["classes"] = new JsonArray(library.Classes
                 .Select(c => (JsonNode)SerializeCoClass(c)).ToArray()),
+            ["enums"] = new JsonArray(library.EnumDefs
+                .Select(e => (JsonNode)new JsonObject
+                {
+                    ["name"] = e.Name,
+                    ["hidden"] = e.Hidden,
+                    ["restricted"] = e.Restricted,
+                    ["members"] = new JsonArray(e.MemberList
+                        .Select(m => (JsonNode)new JsonObject
+                        {
+                            ["name"] = m.Name,
+                            ["value"] = m.Value,
+                        }).ToArray()),
+                }).ToArray()),
+            ["modules"] = new JsonArray(library.ModuleDefs
+                .Select(m => (JsonNode)new JsonObject
+                {
+                    ["name"] = m.Name,
+                    ["constants"] = SerializeConstants(m.Consts),
+                }).ToArray()),
+            ["records"] = new JsonArray(library.RecordDefs
+                .Select(r => (JsonNode)new JsonObject
+                {
+                    ["name"] = r.Name,
+                    ["fields"] = new JsonArray(r.FieldList
+                        .Select(f => (JsonNode)new JsonObject
+                        {
+                            ["name"] = f.Name,
+                            ["type"] = SerializeType(f.Type),
+                        }).ToArray()),
+                }).ToArray()),
+            ["diagnostics"] = new JsonArray(library.Notes
+                .Select(n => (JsonNode)JsonValue.Create(n)!).ToArray()),
         };
 
     public static AxTypeLibrary DeserializeLibrary(JsonObject obj) =>
@@ -108,7 +140,40 @@ public static class AxTypeLibraryJson
                 ignoreCase: true, out var bitness)
                 ? bitness : AxBitness.Unknown,
             Arr(obj, "classes").Select(n =>
-                DeserializeCoClass(Obj(n))).ToList());
+                DeserializeCoClass(Obj(n))).ToList(),
+            Arr(obj, "enums").Select(n =>
+            {
+                var e = Obj(n);
+                return new AxEnum(
+                    Str(e, "name") ?? "",
+                    Arr(e, "members").Select(mn =>
+                    {
+                        var m = Obj(mn);
+                        return new AxEnumMember(
+                            Str(m, "name") ?? "", Int(m, "value"));
+                    }).ToList(),
+                    Bool(e, "hidden"), Bool(e, "restricted"));
+            }).ToList(),
+            Arr(obj, "modules").Select(n =>
+            {
+                var m = Obj(n);
+                return new AxModule(Str(m, "name") ?? "",
+                    DeserializeConstants(m["constants"] as JsonArray));
+            }).ToList(),
+            Arr(obj, "records").Select(n =>
+            {
+                var r = Obj(n);
+                return new AxRecord(Str(r, "name") ?? "",
+                    Arr(r, "fields").Select(fn =>
+                    {
+                        var f = Obj(fn);
+                        return new AxRecordField(
+                            Str(f, "name") ?? "",
+                            DeserializeType(Obj(f["type"])));
+                    }).ToList());
+            }).ToList(),
+            Arr(obj, "diagnostics").Select(n =>
+                n?.GetValue<string>() ?? "").ToList());
 
     private static JsonObject SerializeCoClass(AxCoClass c) => new()
     {
@@ -119,6 +184,11 @@ public static class AxTypeLibraryJson
         ["eventInterface"] = c.EventInterface,
         ["eventInterfaceId"] = c.EventInterfaceId.ToString("B"),
         ["isControl"] = c.IsControl,
+        ["hidden"] = c.Hidden,
+        ["restricted"] = c.Restricted,
+        ["predeclaredId"] = c.PredeclaredId,
+        ["licensed"] = c.Licensed,
+        ["constants"] = SerializeConstants(c.Consts),
         ["properties"] = new JsonArray(c.Props
             .Select(p => (JsonNode)new JsonObject
             {
@@ -131,6 +201,12 @@ public static class AxTypeLibraryJson
                 ["index"] = SerializeParams(p.Index),
                 ["isDefault"] = p.IsDefault,
                 ["hidden"] = p.Hidden,
+                ["restricted"] = p.Restricted,
+                ["bindable"] = p.Bindable,
+                ["requestEdit"] = p.RequestEdit,
+                ["defaultBind"] = p.DefaultBind,
+                ["displayBind"] = p.DisplayBind,
+                ["nonBrowsable"] = p.NonBrowsable,
             }).ToArray()),
         ["methods"] = new JsonArray(c.Meths
             .Select(m => (JsonNode)new JsonObject
@@ -140,6 +216,7 @@ public static class AxTypeLibraryJson
                 ["returnType"] = SerializeType(m.ReturnType),
                 ["params"] = SerializeParams(m.Params),
                 ["hidden"] = m.Hidden,
+                ["restricted"] = m.Restricted,
             }).ToArray()),
         ["events"] = new JsonArray(c.Evts
             .Select(e => (JsonNode)new JsonObject
@@ -148,6 +225,8 @@ public static class AxTypeLibraryJson
                 ["dispId"] = e.DispId,
                 ["params"] = SerializeParams(e.Params),
                 ["isDefault"] = e.IsDefault,
+                ["hidden"] = e.Hidden,
+                ["restricted"] = e.Restricted,
             }).ToArray()),
     };
 
@@ -172,7 +251,13 @@ public static class AxTypeLibraryJson
                 Bool(p, "canPutRef"),
                 DeserializeParams(p["index"] as JsonArray),
                 Bool(p, "isDefault"),
-                Bool(p, "hidden"));
+                Bool(p, "hidden"),
+                Bool(p, "restricted"),
+                Bool(p, "bindable"),
+                Bool(p, "requestEdit"),
+                Bool(p, "defaultBind"),
+                Bool(p, "displayBind"),
+                Bool(p, "nonBrowsable"));
         }).ToList(),
         Arr(obj, "methods").Select(n =>
         {
@@ -182,7 +267,8 @@ public static class AxTypeLibraryJson
                 Int(m, "dispId"),
                 DeserializeType(Obj(m["returnType"])),
                 DeserializeParams(m["params"] as JsonArray),
-                Bool(m, "hidden"));
+                Bool(m, "hidden"),
+                Bool(m, "restricted"));
         }).ToList(),
         Arr(obj, "events").Select(n =>
         {
@@ -191,9 +277,16 @@ public static class AxTypeLibraryJson
                 Str(e, "name") ?? "",
                 Int(e, "dispId"),
                 DeserializeParams(e["params"] as JsonArray),
-                Bool(e, "isDefault"));
+                Bool(e, "isDefault"),
+                Bool(e, "hidden"),
+                Bool(e, "restricted"));
         }).ToList(),
-        Bool(obj, "isControl", true));
+        Bool(obj, "isControl", true),
+        DeserializeConstants(obj["constants"] as JsonArray),
+        Bool(obj, "hidden"),
+        Bool(obj, "restricted"),
+        Bool(obj, "predeclaredId"),
+        Bool(obj, "licensed"));
 
     private static JsonArray SerializeParams(
         IReadOnlyList<AxParameter> parameters) =>
@@ -202,6 +295,7 @@ public static class AxTypeLibraryJson
             ["name"] = p.Name,
             ["type"] = SerializeType(p.Type),
             ["optional"] = p.Optional,
+            ["paramArray"] = p.IsParamArray,
             ["hasDefault"] = p.HasDefault,
             ["default"] = SerializeDefault(p.DefaultValue),
         }).ToArray());
@@ -217,7 +311,8 @@ public static class AxTypeLibraryJson
                     DeserializeType(Obj(p["type"])),
                     Bool(p, "optional"),
                     DeserializeDefault(p["default"] as JsonObject),
-                    Bool(p, "hasDefault"));
+                    Bool(p, "hasDefault"),
+                    Bool(p, "paramArray"));
             }).ToList();
 
     private static JsonObject SerializeType(AxType type) => new()
@@ -226,18 +321,53 @@ public static class AxTypeLibraryJson
         ["typeName"] = type.TypeName,
         ["byRef"] = type.ByRef,
         ["isArray"] = type.IsArray,
+        ["enumName"] = type.EnumName,
+        ["element"] = type.ElementType is { } element
+            ? SerializeType(element) : null,
     };
 
-    private static AxType DeserializeType(JsonObject obj) => new(
-        Enum.IsDefined(typeof(AxVarType), Int(obj, "kind"))
-            ? (AxVarType)Int(obj, "kind") : AxVarType.Variant,
-        Str(obj, "typeName"),
-        Bool(obj, "byRef"),
-        Bool(obj, "isArray"));
+    private static AxType DeserializeType(JsonObject obj) =>
+        DeserializeType(obj, depth: 0);
 
-    // Default values cross the wire with a type tag: the model only
-    // ever carries the VariantToObject set (short/int/float/double/
-    // bool/string/byte/null).
+    private static AxType DeserializeType(JsonObject obj, int depth) =>
+        new(
+            Enum.IsDefined(typeof(AxVarType), Int(obj, "kind"))
+                ? (AxVarType)Int(obj, "kind") : AxVarType.Variant,
+            Str(obj, "typeName"),
+            Bool(obj, "byRef"),
+            Bool(obj, "isArray"),
+            depth < 4 && obj["element"] is JsonObject element
+                ? DeserializeType(element, depth + 1) : null,
+            Str(obj, "enumName"));
+
+    private static JsonArray SerializeConstants(
+        IReadOnlyList<AxConstant> constants) =>
+        new(constants.Select(c => (JsonNode)new JsonObject
+        {
+            ["name"] = c.Name,
+            ["value"] = SerializeDefault(c.Value),
+            ["type"] = c.Type is { } t ? SerializeType(t) : null,
+            ["owner"] = c.OwnerName,
+        }).ToArray());
+
+    private static List<AxConstant> DeserializeConstants(
+        JsonArray? arr) =>
+        arr is null
+            ? new List<AxConstant>()
+            : arr.Select(n =>
+            {
+                var c = Obj(n);
+                return new AxConstant(
+                    Str(c, "name") ?? "",
+                    DeserializeDefault(c["value"] as JsonObject),
+                    c["type"] is JsonObject t
+                        ? DeserializeType(t) : null,
+                    Str(c, "owner"));
+            }).ToList();
+
+    // Default/constant values cross the wire with a type tag covering
+    // the whole VariantToObject set (numeric widths, bool, string,
+    // Date, Currency/Decimal, null).
     private static JsonNode? SerializeDefault(object? value) =>
         value switch
         {
@@ -257,7 +387,19 @@ public static class AxTypeLibraryJson
             int i => new JsonObject
                 { ["t"] = "long", ["v"] = i },
             long l => new JsonObject
-                { ["t"] = "long", ["v"] = l },
+                { ["t"] = "i64", ["v"] = l },
+            uint u => new JsonObject
+                { ["t"] = "u32", ["v"] = u },
+            ushort u => new JsonObject
+                { ["t"] = "u16", ["v"] = (int)u },
+            DateTime d => new JsonObject
+                { ["t"] = "date", ["v"] = d.Ticks },
+            decimal d => new JsonObject
+            {
+                ["t"] = "decimal",
+                ["v"] = d.ToString(
+                    System.Globalization.CultureInfo.InvariantCulture),
+            },
             _ => new JsonObject
                 { ["t"] = "string", ["v"] = value.ToString() },
         };
@@ -274,6 +416,15 @@ public static class AxTypeLibraryJson
             "byte" => (byte)(obj["v"]?.GetValue<int>() ?? 0),
             "short" => (short)(obj["v"]?.GetValue<int>() ?? 0),
             "long" => obj["v"]?.GetValue<int>(),
+            "i64" => obj["v"]?.GetValue<long>(),
+            "u32" => obj["v"]?.GetValue<uint>(),
+            "u16" => (ushort)(obj["v"]?.GetValue<int>() ?? 0),
+            "date" => new DateTime(obj["v"]?.GetValue<long>() ?? 0),
+            "decimal" => decimal.TryParse(
+                obj["v"]?.GetValue<string>(),
+                System.Globalization.NumberStyles.Number,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var dec) ? dec : 0m,
             _ => null,
         };
     }

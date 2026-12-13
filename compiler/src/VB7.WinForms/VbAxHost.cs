@@ -115,7 +115,82 @@ public static class VbAxConvert
             System.Globalization.CultureInfo.InvariantCulture),
         _ => 0m,
     };
+
+    /// <summary>Enum-typed facade value from a boxed VARIANT.</summary>
+    public static T ToEnum<T>(object? value) where T : struct, Enum =>
+        (T)Enum.ToObject(typeof(T), ToInt32(value));
+
+    /// <summary>SAFEARRAY result -> typed array. The host already
+    /// materializes VT_ARRAY as a CLR array (typed when the element
+    /// VARTYPE is known, object[] for VT_VARIANT); this coerces
+    /// element-wise so e.g. a VT_ARRAY|VT_I2 result still fills an
+    /// int[] facade slot. Null/Empty -> empty array (VB6 arrays
+    /// are never null).</summary>
+    public static T[] ToArray<T>(object? value,
+        Func<object?, T> convert)
+    {
+        switch (value)
+        {
+            case null:
+            case VB7.VB.VBEmpty:
+                return Array.Empty<T>();
+            case T[] typed:
+                return typed;
+            case Array array:
+            {
+                var result = new T[array.Length];
+                var i = 0;
+                foreach (var item in array)
+                    result[i++] = convert(item);
+                return result;
+            }
+            default:
+                return new[] { convert(value) };
+        }
+    }
+
+    public static object?[] ToObjectArray(object? value) =>
+        ToArray<object?>(value, item => item);
+    public static string[] ToStringArray(object? value) =>
+        ToArray(value, ToStringValue);
+    public static int[] ToInt32Array(object? value) =>
+        ToArray(value, ToInt32);
+    public static long[] ToInt64Array(object? value) =>
+        ToArray(value, ToInt64);
+    public static double[] ToDoubleArray(object? value) =>
+        ToArray(value, ToDouble);
+    public static bool[] ToBooleanArray(object? value) =>
+        ToArray(value, ToBoolean);
+    public static DateTime[] ToDateTimeArray(object? value) =>
+        ToArray(value, ToDateTime);
+    public static decimal[] ToDecimalArray(object? value) =>
+        ToArray(value, ToDecimal);
 }
+
+/// <summary>The VB6 "argument omitted" sentinel: an optional
+/// parameter with no type-library default must reach the OCX as
+/// VT_ERROR/DISP_E_PARAMNOTFOUND (Type.Missing semantics), not as
+/// 0/"" — controls branch on IsMissing (Farpoint optional args).
+/// Generated facades substitute this when the caller omits such an
+/// argument; codegen may pass it directly too.</summary>
+public static class VbAxMissing
+{
+    public static readonly object Value = new MissingSentinel();
+    private sealed class MissingSentinel
+    {
+        public override string ToString() => "<Missing>";
+    }
+    public static bool IsMissing(object? value) =>
+        ReferenceEquals(value, Value) || value is Type { } t &&
+        t == typeof(System.Reflection.Missing) ||
+        value == System.Reflection.Missing.Value;
+}
+
+/// <summary>StdFont values read back from an OCX Font property.</summary>
+public sealed record VbAxFontInfo(
+    string Name, double Size, bool Bold, bool Italic,
+    bool Underline, bool Strikethrough, int Weight = 400,
+    int Charset = 0);
 
 /// <summary>AxHost-based ActiveX host with VB6 extender semantics and
 /// late-bound IDispatch access. Generated wrappers derive from this;
@@ -126,8 +201,8 @@ public class VbAxHost : AxHost, IVbControl
     private readonly string _clsid;
     private readonly string? _eventInterfaceId;
     private AxEventSink? _sink;
-    private IConnectionPoint? _connectionPoint;
-    private int _connectionCookie;
+    private readonly List<(IConnectionPoint Point, int Cookie)>
+        _connections = new();
     private bool _sinkAttached;
     // Design-time property sets (InitializeComponent) arrive before
     // the OCX is sited/activated; like AxHost BeginInit/EndInit they
@@ -411,10 +486,10 @@ public class VbAxHost : AxHost, IVbControl
     private const int VtUInt32 = 19;
     private const int DispIdPropertyPut = -3;
 
-    private IDispatch Dispatch =>
+    internal IDispatch Dispatch =>
         (IDispatch)EnsureOcx();
 
-    private int ResolveDispId(IDispatch dispatch, string name, int dispid)
+    internal int ResolveDispId(IDispatch dispatch, string name, int dispid)
     {
         if (dispid != 0) return dispid;
         var names = new[] { name };
@@ -427,7 +502,7 @@ public class VbAxHost : AxHost, IVbControl
         return ids[0];
     }
 
-    private string DisplayName() =>
+    internal string DisplayName() =>
         OcxTypeName.Length > 0 ? OcxTypeName : "ActiveX control " + _clsid;
 
     /// <summary>Property get by dispid (0 = resolve by name), with
@@ -537,11 +612,356 @@ public class VbAxHost : AxHost, IVbControl
         SetOcxProperty(name, ids[0], value, vtHint);
     }
 
+    // ---- public late-bound API (any member, incl. hidden) -------------
+    // The generated facade covers the type library; this is the
+    // escape hatch for everything else (members the facade cannot
+    // express, name-based designer access, VB6 CallByName-style
+    // code). Args arrays are mutated in place for ByRef slots when
+    // vtHints mark them (hint | 0x4000); pass VbAxMissing.Value for
+    // an omitted optional argument.
+
+    /// <summary>Dispid of a member by name (throws VB6-438-style
+    /// when absent). Hidden/restricted members resolve too.</summary>
+    public int GetDispId(string name) =>
+        ResolveDispId(Dispatch, name, 0);
+
+    public bool TryGetDispId(string name, out int dispid)
+    {
+        dispid = 0;
+        if (!_ocxCreated) return false;
+        var ids = new int[1];
+        if (Dispatch.GetIDsOfNames(Guid.Empty, new[] { name }, 1,
+                0, ids) < 0)
+            return false;
+        dispid = ids[0];
+        return true;
+    }
+
+    /// <summary>True when the OCX has a member of this name
+    /// (creates the OCX; false when it cannot be created).</summary>
+    public bool HasMember(string name)
+    {
+        try { GetDispId(name); return true; }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    /// <summary>Call any method by name. The args array is mutated
+    /// for ByRef parameters when vtHints are supplied.</summary>
+    public object? CallMember(string name, object?[] args,
+        int[]? vtHints = null) =>
+        InvokeDispatch(name, 0, DispatchFlags.Method, args, vtHints);
+
+    public object? CallMember(string name, params object?[] args) =>
+        CallMember(name, args, null);
+
+    /// <summary>Call any method by dispid (hidden members and
+    /// standard dispids included; -4 is _NewEnum).</summary>
+    public object? CallMemberByDispId(int dispid, object?[] args,
+        int[]? vtHints = null) =>
+        InvokeDispatchCore(Dispatch, DisplayName(),
+            "dispid " + dispid, dispid, DispatchFlags.Method, args,
+            vtHints);
+
+    /// <summary>Get any property by name, indexed when indexArgs
+    /// are given.</summary>
+    public object? GetMember(string name,
+        params object?[] indexArgs) =>
+        GetOcxProperty(name, 0,
+            indexArgs.Length == 0 ? null : indexArgs);
+
+    public object? GetMemberByDispId(int dispid,
+        params object?[] indexArgs) =>
+        InvokeDispatchCore(Dispatch, DisplayName(),
+            "dispid " + dispid, dispid,
+            DispatchFlags.PropertyGet, indexArgs, null);
+
+    /// <summary>Set any property by name (indexed when indexArgs
+    /// precede the value in the overload below).</summary>
+    public void SetMember(string name, object? value,
+        int vtHint = 0) =>
+        SetOcxProperty(name, 0, value, vtHint);
+
+    public void SetMember(string name, object?[] indexArgs,
+        object? value, int vtHint = 0) =>
+        SetOcxProperty(name, 0, value, vtHint, indexArgs);
+
+    public void SetMemberRef(string name, object? value,
+        int vtHint = 0) =>
+        SetOcxPropertyRef(name, 0, value, vtHint);
+
+    public void SetMemberByDispId(int dispid, object? value,
+        int vtHint = 0, bool byRef = false)
+    {
+        var args = new object?[] { value };
+        InvokeDispatchCore(Dispatch, DisplayName(),
+            "dispid " + dispid, dispid,
+            byRef ? DispatchFlags.PropertyPutRef
+                  : DispatchFlags.PropertyPut,
+            args, new[] { vtHint });
+    }
+
+    /// <summary>Full-control invoke: method/get/put/putref by name
+    /// or dispid (dispid 0 resolves by name; name may be "" when a
+    /// dispid is given). Args mutated for ByRef hints.</summary>
+    public object? InvokeMember(string name, int dispid,
+        VbAxInvokeKind kind, object?[] args, int[]? vtHints = null) =>
+        InvokeDispatch(name.Length > 0 ? name : "dispid " + dispid,
+            dispid, kind switch
+            {
+                VbAxInvokeKind.PropertyGet =>
+                    DispatchFlags.PropertyGet,
+                VbAxInvokeKind.PropertyPut =>
+                    DispatchFlags.PropertyPut,
+                VbAxInvokeKind.PropertyPutRef =>
+                    DispatchFlags.PropertyPutRef,
+                _ => DispatchFlags.Method,
+            }, args, vtHints);
+
+    /// <summary>_NewEnum (DISPID -4) as a CLR enumerator for
+    /// VB6 For Each over the control. Throws a clear error when
+    /// the control is not enumerable.</summary>
+    public System.Collections.IEnumerator GetOcxEnumerator()
+    {
+        var result = CallMemberByDispId(-4, Array.Empty<object?>());
+        return VbAxEnumerator.FromObject(result, DisplayName());
+    }
+
+    // ---- property pages (ISpecifyPropertyPages) ------------------------
+
+    /// <summary>Property-page CLSIDs the control offers
+    /// (ISpecifyPropertyPages); empty when it has none.</summary>
+    public Guid[] GetPropertyPageClsids()
+    {
+        var ocx = EnsureOcx();
+        if (ocx is not ISpecifyPropertyPages specify)
+            return Array.Empty<Guid>();
+        var hr = specify.GetPages(out var pages);
+        if (hr < 0 || pages.Count == 0 || pages.Elements == IntPtr.Zero)
+            return Array.Empty<Guid>();
+        try
+        {
+            var result = new Guid[pages.Count];
+            for (var i = 0; i < pages.Count; i++)
+                result[i] = Marshal.PtrToStructure<Guid>(
+                    pages.Elements + i * Marshal.SizeOf<Guid>());
+            return result;
+        }
+        finally { Marshal.FreeCoTaskMem(pages.Elements); }
+    }
+
+    /// <summary>True when the control offers property pages
+    /// (AxHost.HasPropertyPages is the same probe on the base).</summary>
+    public bool HasOcxPropertyPages =>
+        GetPropertyPageClsids().Length > 0;
+
+    /// <summary>Show the control's own property pages (the VB6
+    /// design-time "(Custom)" dialog) via OleCreatePropertyFrame.
+    /// Returns false when the control offers no pages; the
+    /// designer then falls back to the Object Inspector. Edits
+    /// apply to the live control; the designer re-reads property
+    /// values afterwards.</summary>
+    public bool ShowPropertyPages(IWin32Window? owner = null,
+        string? caption = null)
+    {
+        var pages = GetPropertyPageClsids();
+        if (pages.Length == 0) return false;
+        var ocx = EnsureOcx();
+        var unknown = Marshal.GetIUnknownForObject(ocx);
+        var objects = Marshal.AllocHGlobal(IntPtr.Size);
+        var pageIds = Marshal.AllocHGlobal(
+            pages.Length * Marshal.SizeOf<Guid>());
+        try
+        {
+            Marshal.WriteIntPtr(objects, unknown);
+            for (var i = 0; i < pages.Length; i++)
+                Marshal.StructureToPtr(pages[i],
+                    pageIds + i * Marshal.SizeOf<Guid>(),
+                    fDeleteOld: false);
+            var hr = OleCreatePropertyFrame(
+                owner?.Handle ?? Handle, 0, 0,
+                caption ?? (OcxTypeName.Length > 0
+                    ? OcxTypeName : Name),
+                1, objects, (uint)pages.Length, pageIds,
+                0, 0, IntPtr.Zero);
+            if (hr < 0)
+                throw new InvalidOperationException(
+                    $"{DisplayName()}: OleCreatePropertyFrame " +
+                    $"failed (HRESULT 0x{hr:X8}).");
+            return true;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(objects);
+            Marshal.FreeHGlobal(pageIds);
+            Marshal.Release(unknown);
+        }
+    }
+
+    [DllImport("oleaut32.dll", CharSet = CharSet.Unicode)]
+    private static extern int OleCreatePropertyFrame(
+        IntPtr hwndOwner, int x, int y, string caption,
+        uint objectCount, IntPtr objects, uint pageCount,
+        IntPtr pageClsids, int lcid, uint reserved,
+        IntPtr reservedPtr);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Cauuid
+    {
+        public uint Count;
+        public IntPtr Elements;
+    }
+
+    [ComImport]
+    [Guid("B196B28B-BAB4-101A-B69C-00AA00341D07")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ISpecifyPropertyPages
+    {
+        [PreserveSig] int GetPages(out Cauuid pages);
+    }
+
+    // ---- ambient properties ---------------------------------------------
+    // AxHost's internal IOleControlSite answers GetAmbientProperty
+    // from the host control (BackColor/ForeColor/Font/UserMode...).
+    // These setters update the host side and notify the control via
+    // IOleControl.OnAmbientPropertyChange, which is how VB6's
+    // container ambient changes reach the OCX. Honest limit: the
+    // site answers themselves belong to AxHost and cannot be
+    // overridden from here.
+
+    /// <summary>DISPID_AMBIENT_* constants.</summary>
+    public static class AmbientDispId
+    {
+        public const int BackColor = -701;
+        public const int DisplayName = -702;
+        public const int Font = -703;
+        public const int ForeColor = -704;
+        public const int LocaleId = -705;
+        public const int ScaleUnits = -706;
+        public const int TextAlign = -707;
+        public const int UserMode = -709;
+        public const int MessageReflect = -710;
+        public const int SupportsMnemonics = -712;
+        public const int Appearance = -716;
+    }
+
+    private bool _ambientUserMode = true;
+    private int _ambientLocaleId;
+    private string _ambientDisplayName = "";
+
+    /// <summary>Ambient UserMode: false in the designer, true at
+    /// run time. Changing it notifies the control (-709).</summary>
+    public bool AmbientUserMode
+    {
+        get => _ambientUserMode;
+        set
+        {
+            if (_ambientUserMode == value) return;
+            _ambientUserMode = value;
+            NotifyAmbientPropertyChange(AmbientDispId.UserMode);
+        }
+    }
+
+    public int AmbientLocaleId
+    {
+        get => _ambientLocaleId;
+        set
+        {
+            if (_ambientLocaleId == value) return;
+            _ambientLocaleId = value;
+            NotifyAmbientPropertyChange(AmbientDispId.LocaleId);
+        }
+    }
+
+    public string AmbientDisplayName
+    {
+        get => _ambientDisplayName;
+        set
+        {
+            _ambientDisplayName = value;
+            NotifyAmbientPropertyChange(AmbientDispId.DisplayName);
+        }
+    }
+
+    /// <summary>Ambient BackColor (OLE color): sets the host
+    /// background the site reports and notifies the control,
+    /// without forcing the OCX's own BackColor property.</summary>
+    public int AmbientBackColor
+    {
+        get => VbConvert.ToOle(base.BackColor);
+        set
+        {
+            base.BackColor = VbConvert.FromOle(value);
+            NotifyAmbientPropertyChange(AmbientDispId.BackColor);
+        }
+    }
+
+    public int AmbientForeColor
+    {
+        get => VbConvert.ToOle(base.ForeColor);
+        set
+        {
+            base.ForeColor = VbConvert.FromOle(value);
+            NotifyAmbientPropertyChange(AmbientDispId.ForeColor);
+        }
+    }
+
+    /// <summary>Notify the control that an ambient property
+    /// changed (0 = all). No-op before creation or when the
+    /// control does not implement IOleControl.</summary>
+    public void NotifyAmbientPropertyChange(int dispid = 0)
+    {
+        if (!_ocxCreated) return;
+        try
+        {
+            if (GetOcx() is IOleControl oleControl)
+                oleControl.OnAmbientPropertyChange(dispid);
+        }
+        catch (COMException) { /* control gone: nothing to notify */ }
+    }
+
+    [ComImport]
+    [Guid("B196B288-BAB4-101A-B69C-00AA00341D07")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IOleControl
+    {
+        [PreserveSig] int GetControlInfo(IntPtr info);
+        [PreserveSig] int OnMnemonic(IntPtr message);
+        [PreserveSig] int OnAmbientPropertyChange(int dispid);
+        [PreserveSig] int FreezeEvents(
+            [MarshalAs(UnmanagedType.Bool)] bool freeze);
+    }
+
+    /// <summary>Freeze/unfreeze the control's event firing
+    /// (IOleControl.FreezeEvents); false when unsupported.</summary>
+    public bool FreezeOcxEvents(bool freeze)
+    {
+        if (!_ocxCreated) return false;
+        return GetOcx() is IOleControl oleControl &&
+               oleControl.FreezeEvents(freeze) >= 0;
+    }
+
+    // ---- license ---------------------------------------------------------
+
+    /// <summary>Design-time license key for licensed controls
+    /// (TYPEFLAG_FLICENSED), recorded for the designer. Honest
+    /// limit: .NET AxHost exposes no LicenseKey hook, so a
+    /// control that demands IClassFactory2 licensing at creation
+    /// still fails with the clear creation error.</summary>
+    public string? OcxLicenseKey { get; set; }
+
     private object? InvokeDispatch(string name, int dispid,
+        DispatchFlags flags, object?[] args, int[]? vtHints) =>
+        InvokeDispatchCore(Dispatch, DisplayName(), name,
+            ResolveDispId(Dispatch, name, dispid), flags, args,
+            vtHints);
+
+    /// <summary>Shared IDispatch invoke (host + VbComObject):
+    /// VARIANT marshaling with type-library hints, ByRef write-back
+    /// into args, SAFEARRAY/missing/enum handling in Variant.</summary>
+    internal static object? InvokeDispatchCore(IDispatch dispatch,
+        string displayName, string name, int id,
         DispatchFlags flags, object?[] args, int[]? vtHints)
     {
-        var dispatch = Dispatch;
-        var id = ResolveDispId(dispatch, name, dispid);
         var isPut = flags is DispatchFlags.PropertyPut or
                     DispatchFlags.PropertyPutRef;
         // DISPPARAMS.rgvarg is in reverse order.
@@ -589,7 +1009,7 @@ public class VbAxHost : AxHost, IVbControl
                     : null;
                 FreeExcepInfo(ref exception);
                 throw new InvalidOperationException(
-                    $"{DisplayName()}.{name} failed " +
+                    $"{displayName}.{name} failed " +
                     $"(HRESULT 0x{hr:X8}" +
                     (detail is null ? "" : ": " + detail) +
                     (argError != 0xFFFFFFFF
@@ -604,6 +1024,8 @@ public class VbAxHost : AxHost, IVbControl
                     byRefInners[i]);
                 args[i] = inner.ToObject();
                 Variant.Clear(ref inner);
+                Marshal.StructureToPtr(new Variant(),
+                    byRefInners[i], fDeleteOld: false);
             }
             var value = result.ToObject();
             Variant.Clear(ref result);
@@ -615,6 +1037,13 @@ public class VbAxHost : AxHost, IVbControl
             {
                 if (byRefInners[args.Length - 1 - i] != IntPtr.Zero)
                 {
+                    // Inner payload (BSTR/SAFEARRAY/interface) is
+                    // ours unless the write-back loop already
+                    // cleared it; VariantClear on a cleared variant
+                    // (VT_EMPTY) is a no-op, so always clear.
+                    var inner = Marshal.PtrToStructure<Variant>(
+                        byRefInners[args.Length - 1 - i]);
+                    Variant.Clear(ref inner);
                     Marshal.FreeHGlobal(byRefInners[args.Length - 1 - i]);
                 }
                 else
@@ -629,7 +1058,7 @@ public class VbAxHost : AxHost, IVbControl
         }
     }
 
-    private static void FreeExcepInfo(ref ExcepInfo exception)
+    internal static void FreeExcepInfo(ref ExcepInfo exception)
     {
         if (exception.SourcePtr != IntPtr.Zero)
             Marshal.FreeBSTR(exception.SourcePtr);
@@ -669,7 +1098,7 @@ public class VbAxHost : AxHost, IVbControl
                 throw new InvalidOperationException(
                     $"{DisplayName()}: writing the .frx OleObjectBlob " +
                     $"to a stream failed (HRESULT 0x{hr:X8}).");
-            streamObject.Seek(0, 0, IntPtr.Zero);
+            streamObject.Seek(0, 0, out _);
             if (ocx is IPersistStreamInit persistInit)
                 hr = persistInit.Load(streamObject);
             else if (ocx is IPersistStream persist)
@@ -690,6 +1119,122 @@ public class VbAxHost : AxHost, IVbControl
         {
             Marshal.ReleaseComObject(streamObject);
         }
+    }
+
+    /// <summary>Persist the control's design-time state through
+    /// IPersistStreamInit/IPersistStream (the OleObjectBlob the
+    /// designer writes into the .frx). Null when the control does
+    /// not implement persistence.</summary>
+    public byte[]? SaveOcxBlob()
+    {
+        var ocx = EnsureOcx();
+        var hr = CreateStreamOnHGlobal(IntPtr.Zero, true,
+            out var streamObject);
+        if (hr < 0 || streamObject is null) return null;
+        try
+        {
+            if (ocx is IPersistStreamInit persistInit)
+                hr = persistInit.Save(streamObject, false);
+            else if (ocx is IPersistStream persist)
+                hr = persist.Save(streamObject, false);
+            else
+                return null;
+            if (hr < 0)
+                throw new InvalidOperationException(
+                    $"{DisplayName()}: saving the OleObjectBlob " +
+                    $"failed (HRESULT 0x{hr:X8}).");
+            streamObject.Seek(0, 2 /* STREAM_SEEK_END */,
+                out var end);
+            var length = (int)end;
+            streamObject.Seek(0, 0, out _);
+            var bytes = new byte[length];
+            var read = 0;
+            streamObject.Read(bytes, length, ref read);
+            return bytes;
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(streamObject);
+        }
+    }
+
+    /// <summary>Set a Picture/Icon property from image bytes:
+    /// OleLoadPicture builds the StdPicture, putref assigns it.
+    /// No-op (false) when the control has no such property.</summary>
+    public bool SetOcxPicture(string propertyName, byte[] imageBytes)
+    {
+        var dispatch = Dispatch;
+        var ids = new int[1];
+        if (dispatch.GetIDsOfNames(Guid.Empty,
+                new[] { propertyName }, 1, 0, ids) < 0)
+            return false;
+        var hr = CreateStreamOnHGlobal(IntPtr.Zero, true,
+            out var streamObject);
+        if (hr < 0 || streamObject is null)
+            throw new InvalidOperationException(
+                $"{DisplayName()}: cannot create a stream for " +
+                "the picture.");
+        try
+        {
+            var written = 0;
+            streamObject.Write(imageBytes, imageBytes.Length,
+                ref written);
+            streamObject.Seek(0, 0, out _);
+            var iidPicture = new Guid(
+                "7BF80980-BF32-101A-8BBB-00AA00300CAB");
+            hr = OleLoadPicture(streamObject, imageBytes.Length,
+                false, ref iidPicture, out var picture);
+            if (hr < 0 || picture is null)
+                throw new InvalidOperationException(
+                    $"{DisplayName()}: OleLoadPicture failed " +
+                    $"(HRESULT 0x{hr:X8}); the bytes may not be " +
+                    "a supported image (bmp/gif/jpg/ico/wmf).");
+            try
+            {
+                SetOcxPropertyRef(propertyName, ids[0], picture, 9);
+            }
+            finally { Marshal.ReleaseComObject(picture); }
+            return true;
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(streamObject);
+        }
+    }
+
+    [DllImport("oleaut32.dll")]
+    private static extern int OleLoadPicture(
+        [MarshalAs(UnmanagedType.Interface)] IStream stream,
+        int size, [MarshalAs(UnmanagedType.Bool)] bool keepOriginal,
+        ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out object? picture);
+
+    /// <summary>Read back the OCX Font property as StdFont values;
+    /// null when the control has no Font property.</summary>
+    public VbAxFontInfo? GetOcxFont()
+    {
+        var font = TryGetOcxProperty("Font");
+        if (font is null) return null;
+        var dispatch = (IDispatch)font;
+        object? Get(string name)
+        {
+            var ids = new int[1];
+            if (dispatch.GetIDsOfNames(Guid.Empty, new[] { name },
+                    1, 0, ids) < 0)
+                return null;
+            return InvokeDispatchCore(dispatch, "StdFont", name,
+                ids[0], DispatchFlags.PropertyGet,
+                Array.Empty<object?>(), null);
+        }
+        return new VbAxFontInfo(
+            VbAxConvert.ToStringValue(Get("Name")),
+            VbAxConvert.ToDouble(Get("Size")),
+            VbAxConvert.ToBoolean(Get("Bold")),
+            VbAxConvert.ToBoolean(Get("Italic")),
+            VbAxConvert.ToBoolean(Get("Underline")),
+            VbAxConvert.ToBoolean(Get("Strikethrough")),
+            VbAxConvert.ToInt32(Get("Weight")),
+            VbAxConvert.ToInt32(Get("Charset")));
     }
 
     /// <summary>Apply a VB6 BeginProperty Font block: create a
@@ -809,60 +1354,68 @@ public class VbAxHost : AxHost, IVbControl
         try { ocx = GetOcx(); }
         catch { return; } // creation failure surfaces via EnsureOcx
         if (ocx is not IConnectionPointContainer container) return;
-        IConnectionPoint? point = null;
-        if (_eventInterfaceId is not null &&
-            Guid.TryParse(_eventInterfaceId, out var eventIid))
+        // Advise EVERY connection point, not just the default
+        // source interface: controls with secondary source
+        // interfaces (data-binding notifications etc.) fire those
+        // events too, and VB6 sinks the default one — advising all
+        // exposes strictly more, dispatched by dispid.
+        var points = new List<IConnectionPoint>();
+        if (container.EnumConnectionPoints(out var enumerator) >= 0 &&
+            enumerator is not null)
         {
-            container.FindConnectionPoint(ref eventIid, out point);
-        }
-        if (point is null)
-        {
-            // No known event IID (designer direct host): advise the
-            // first connection point the control offers.
-            if (container.EnumConnectionPoints(out var enumerator) >= 0 &&
-                enumerator is not null)
+            try
             {
-                var points = new IConnectionPoint?[1];
-                if (enumerator.Next(1, points, out var fetched) >= 0 &&
-                    fetched == 1)
-                    point = points[0];
-                Marshal.ReleaseComObject(enumerator);
+                while (true)
+                {
+                    var batch = new IConnectionPoint?[4];
+                    var hr = enumerator.Next(batch.Length, batch,
+                        out var fetched);
+                    for (var i = 0; i < fetched; i++)
+                        if (batch[i] is not null)
+                            points.Add(batch[i]!);
+                    if (hr != 0 || fetched == 0) break;
+                }
             }
+            finally { Marshal.ReleaseComObject(enumerator); }
         }
-        if (point is null) return;
-        _sink = new AxEventSink(this);
+        if (points.Count == 0 && _eventInterfaceId is not null &&
+            Guid.TryParse(_eventInterfaceId, out var eventIid) &&
+            container.FindConnectionPoint(ref eventIid,
+                out var found) >= 0 && found is not null)
+            points.Add(found);
+        if (points.Count == 0) return;
+        _sink = new AxEventSink(RaiseOcxEvent, DisplayName);
         var sinkPtr = Marshal.GetComInterfaceForObject(_sink,
             typeof(IDispatch));
         try
         {
-            var hr = point.Advise(sinkPtr, out _connectionCookie);
-            if (hr < 0)
+            foreach (var point in points)
             {
-                Marshal.ReleaseComObject(point);
-                _sink = null;
-                return;
+                if (point.Advise(sinkPtr, out var cookie) >= 0)
+                    _connections.Add((point, cookie));
+                else
+                    Marshal.ReleaseComObject(point);
             }
         }
         finally
         {
             Marshal.Release(sinkPtr);
         }
-        _connectionPoint = point;
-        _sinkAttached = true;
+        _sinkAttached = _connections.Count > 0;
+        if (!_sinkAttached) _sink = null;
     }
 
     private void DetachEventSink()
     {
         if (!_sinkAttached) return;
         _sinkAttached = false;
-        try
+        foreach (var (point, cookie) in _connections)
         {
-            _connectionPoint?.Unadvise(_connectionCookie);
+            try { point.Unadvise(cookie); }
+            catch (COMException) { /* control already gone */ }
+            Marshal.ReleaseComObject(point);
         }
-        catch (COMException) { /* control already gone */ }
-        if (_connectionPoint is not null)
-            Marshal.ReleaseComObject(_connectionPoint);
-        _connectionPoint = null;
+        _connections.Clear();
         _sink = null;
     }
 
@@ -875,7 +1428,7 @@ public class VbAxHost : AxHost, IVbControl
     // ---- COM interop ---------------------------------------------------------
 
     [Flags]
-    private enum DispatchFlags : ushort
+    internal enum DispatchFlags : ushort
     {
         Method = 1,
         PropertyGet = 2,
@@ -911,6 +1464,32 @@ public class VbAxHost : AxHost, IVbControl
     internal struct Variant
     {
         public const int ByRefFlag = 0x4000;
+        public const int ArrayFlag = 0x2000;
+
+        /// <summary>A generated non-control wrapper (VbComObject)
+        /// or host passed where the OCX expects the object itself:
+        /// hand over the underlying COM object.</summary>
+        internal static object UnwrapDispatch(object value) =>
+            value is VbComObject com ? com.DispatchObject : value;
+
+        private static Variant DecimalVariant(decimal number) =>
+            NativeVariant(number);
+
+        /// <summary>CLR object -> native VARIANT via the runtime
+        /// marshaler (SAFEARRAYs, VT_DECIMAL). Payload ownership
+        /// moves to the returned variant (VariantClear frees).</summary>
+        internal static Variant NativeVariant(object value)
+        {
+            var ptr = Marshal.AllocHGlobal(Marshal.SizeOf<Variant>());
+            try
+            {
+                Marshal.StructureToPtr(new Variant(), ptr,
+                    fDeleteOld: false);
+                Marshal.GetNativeVariantForObject(value, ptr);
+                return Marshal.PtrToStructure<Variant>(ptr);
+            }
+            finally { Marshal.FreeHGlobal(ptr); }
+        }
 
         [FieldOffset(0)] public ushort VarType;
         [FieldOffset(8)] public short ShortValue;
@@ -938,6 +1517,28 @@ public class VbAxHost : AxHost, IVbControl
 
         private static Variant FromObjectCore(object? value, int vtHint)
         {
+            // Omitted optional argument: VT_ERROR with
+            // DISP_E_PARAMNOTFOUND, exactly Type.Missing.
+            if (VbAxMissing.IsMissing(value))
+                return new Variant
+                {
+                    VarType = 10, // VT_ERROR
+                    LongValue = unchecked((int)0x80020004),
+                };
+            // SAFEARRAY slot (hint carries VT_ARRAY) or any CLR
+            // array value: Marshal builds the SAFEARRAY with the
+            // element VARTYPE from the array type; VariantClear
+            // frees it. A null array is an empty SAFEARRAY, not
+            // VT_NULL (controls index it).
+            if ((vtHint & ArrayFlag) != 0 || value is Array)
+            {
+                var array = value as Array ??
+                    Array.Empty<object>();
+                return NativeVariant(array);
+            }
+            if (value is Enum enumValue)
+                value = Convert.ToInt32(enumValue,
+                    System.Globalization.CultureInfo.InvariantCulture);
             // Coerce to the type-library VARTYPE when known: many
             // controls check the VARIANT type strictly.
             switch (vtHint)
@@ -977,12 +1578,23 @@ public class VbAxHost : AxHost, IVbControl
                         ? new Variant { VarType = (ushort)vtHint }
                         : new Variant { VarType = (ushort)vtHint,
                             Pointer = vtHint == 9
-                                ? Marshal.GetIDispatchForObject(value)
-                                : Marshal.GetIUnknownForObject(value) };
+                                ? Marshal.GetIDispatchForObject(
+                                    UnwrapDispatch(value))
+                                : Marshal.GetIUnknownForObject(
+                                    UnwrapDispatch(value)) };
+                case 10: // VT_ERROR
+                    return new Variant { VarType = 10,
+                        LongValue = VbAxConvert.ToInt32(value) };
+                case 12: // VT_VARIANT: keep the value's own type
+                    break;
+                case 14: // VT_DECIMAL (16-byte inline layout)
+                    return NativeVariant(
+                        VbAxConvert.ToDecimal(value));
             }
             return value switch
             {
                 null => new Variant { VarType = 1 }, // VT_NULL
+                DBNull => new Variant { VarType = 1 },
                 VB7.VB.VBEmpty => new Variant { VarType = 0 },
                 bool flag => new Variant { VarType = 11,
                     ShortValue = flag ? (short)-1 : (short)0 },
@@ -1004,8 +1616,17 @@ public class VbAxHost : AxHost, IVbControl
                     Pointer = Marshal.StringToBSTR(text) },
                 byte number => new Variant { VarType = 17,
                     ByteValue = number },
+                ushort number => new Variant { VarType = 18,
+                    ShortValue = unchecked((short)number) },
+                uint number => new Variant { VarType = 19,
+                    LongValue = unchecked((int)number) },
+                ulong number => new Variant { VarType = 21,
+                    Int64Value = unchecked((long)number) },
+                char ch => new Variant { VarType = 8,
+                    Pointer = Marshal.StringToBSTR(ch.ToString()) },
                 _ => new Variant { VarType = 9,
-                    Pointer = Marshal.GetIDispatchForObject(value) },
+                    Pointer = Marshal.GetIDispatchForObject(
+                        UnwrapDispatch(value)) },
             };
         }
 
@@ -1014,6 +1635,24 @@ public class VbAxHost : AxHost, IVbControl
             if ((VarType & ByRefFlag) != 0 && Pointer != IntPtr.Zero)
                 return Marshal.PtrToStructure<Variant>(Pointer)
                     .ToObject();
+            if ((VarType & ArrayFlag) != 0)
+            {
+                // SAFEARRAY -> CLR array (typed by element VARTYPE,
+                // object[] for VT_VARIANT). Copy through unmanaged
+                // memory; ownership stays with this variant
+                // (VariantClear frees the SAFEARRAY).
+                if (Pointer == IntPtr.Zero) return Array.Empty<object>();
+                var copy = this;
+                var ptr = Marshal.AllocHGlobal(
+                    Marshal.SizeOf<Variant>());
+                try
+                {
+                    Marshal.StructureToPtr(copy, ptr,
+                        fDeleteOld: false);
+                    return Marshal.GetObjectForNativeVariant(ptr);
+                }
+                finally { Marshal.FreeHGlobal(ptr); }
+            }
             return VarType switch
             {
                 0 => VB7.VB.Empty,
@@ -1038,8 +1677,22 @@ public class VbAxHost : AxHost, IVbControl
                     ? null
                     : Marshal.PtrToStructure<Variant>(Pointer)
                         .ToObject(),
+                10 => LongValue, // VT_ERROR code
+                14 => DecimalFromVariant(),
                 _ => null,
             };
+        }
+
+        private object DecimalFromVariant()
+        {
+            var copy = this;
+            var ptr = Marshal.AllocHGlobal(Marshal.SizeOf<Variant>());
+            try
+            {
+                Marshal.StructureToPtr(copy, ptr, fDeleteOld: false);
+                return Marshal.GetObjectForNativeVariant(ptr) ?? 0m;
+            }
+            finally { Marshal.FreeHGlobal(ptr); }
         }
 
         public static void Clear(ref Variant variant)
@@ -1078,7 +1731,7 @@ public class VbAxHost : AxHost, IVbControl
     [ComImport]
     [Guid("B196B284-BAB4-101A-B69C-00AA00341D07")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IConnectionPointContainer
+    internal interface IConnectionPointContainer
     {
         [PreserveSig] int EnumConnectionPoints(
             [MarshalAs(UnmanagedType.Interface)]
@@ -1091,7 +1744,7 @@ public class VbAxHost : AxHost, IVbControl
     [ComImport]
     [Guid("B196B286-BAB4-101A-B69C-00AA00341D07")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IConnectionPoint
+    internal interface IConnectionPoint
     {
         [PreserveSig] int GetConnectionInterface(out Guid iid);
         [PreserveSig] int GetConnectionPointContainer(
@@ -1105,7 +1758,7 @@ public class VbAxHost : AxHost, IVbControl
     [ComImport]
     [Guid("B196B285-BAB4-101A-B69C-00AA00341D07")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IEnumConnectionPoints
+    internal interface IEnumConnectionPoints
     {
         [PreserveSig] int Next(int count,
             [Out, MarshalAs(UnmanagedType.LPArray,
@@ -1121,7 +1774,7 @@ public class VbAxHost : AxHost, IVbControl
     [ComImport]
     [Guid("0000010A-0000-0000-C000-000000000046")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IPersist
+    internal interface IPersist
     {
         [PreserveSig] int GetClassID(out Guid clsid);
     }
@@ -1129,7 +1782,7 @@ public class VbAxHost : AxHost, IVbControl
     [ComImport]
     [Guid("00000109-0000-0000-C000-000000000046")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IPersistStream : IPersist
+    internal interface IPersistStream : IPersist
     {
         // GetClassID inherited (vtable order matters).
         [PreserveSig] int IsDirty();
@@ -1144,7 +1797,7 @@ public class VbAxHost : AxHost, IVbControl
     [ComImport]
     [Guid("7FD52380-4E07-101B-AE2D-08002B2EC713")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IPersistStreamInit : IPersist
+    internal interface IPersistStreamInit : IPersist
     {
         [PreserveSig] int IsDirty();
         [PreserveSig] int Load(
@@ -1159,15 +1812,16 @@ public class VbAxHost : AxHost, IVbControl
     [ComImport]
     [Guid("0000000C-0000-0000-C000-000000000046")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IStream
+    internal interface IStream
     {
-        [PreserveSig] int Read(IntPtr buffer, int count,
-            IntPtr read);
+        [PreserveSig] int Read(
+            [Out, MarshalAs(UnmanagedType.LPArray)] byte[] buffer,
+            int count, ref int read);
         [PreserveSig] int Write(
             [MarshalAs(UnmanagedType.LPArray)] byte[] buffer,
             int count, ref int written);
         [PreserveSig] int Seek(long offset, int origin,
-            IntPtr newPosition);
+            out long newPosition);
         [PreserveSig] int SetSize(long size);
         [PreserveSig] int CopyTo(
             [MarshalAs(UnmanagedType.Interface)] IStream destination,
@@ -1193,11 +1847,17 @@ public class VbAxHost : AxHost, IVbControl
     /// — the same shape VB6's sink has, without a generated sink
     /// class per control.</summary>
     [ComVisible(true)]
-    private sealed class AxEventSink : IDispatch, ICustomQueryInterface
+    internal sealed class AxEventSink : IDispatch, ICustomQueryInterface
     {
-        private readonly VbAxHost _host;
+        private readonly Func<int, object?[], object?[]?> _raise;
+        private readonly Func<string> _displayName;
 
-        public AxEventSink(VbAxHost host) => _host = host;
+        public AxEventSink(Func<int, object?[], object?[]?> raise,
+            Func<string> displayName)
+        {
+            _raise = raise;
+            _displayName = displayName;
+        }
 
         public CustomQueryInterfaceResult GetInterface(
             ref Guid iid, out IntPtr ppv)
@@ -1253,7 +1913,7 @@ public class VbAxHost : AxHost, IVbControl
             object?[]? modified;
             try
             {
-                modified = _host.RaiseOcxEvent(dispId, args);
+                modified = _raise(dispId, args);
             }
             catch (Exception ex)
             {
@@ -1261,7 +1921,7 @@ public class VbAxHost : AxHost, IVbControl
                 // into the OCX; report it as a dispatch exception.
                 exception.Code = 1001;
                 exception.SourcePtr = Marshal.StringToBSTR(
-                    _host.DisplayName());
+                    _displayName());
                 exception.DescriptionPtr = Marshal.StringToBSTR(
                     ex.Message);
                 return unchecked((int)0x80020009); // DISP_E_EXCEPTION
@@ -1286,5 +1946,361 @@ public class VbAxHost : AxHost, IVbControl
             result = new Variant { VarType = 0 };
             return 0;
         }
+    }
+}
+
+/// <summary>Invoke kind for VbAxHost.InvokeMember /
+/// VbComObject.InvokeMember (DISPATCH_* flags).</summary>
+public enum VbAxInvokeKind
+{
+    Method,
+    PropertyGet,
+    PropertyPut,
+    PropertyPutRef,
+}
+
+/// <summary>IEnumVARIANT adapter for VB6 For Each over an OCX
+/// collection (_NewEnum, DISPID -4).</summary>
+public static class VbAxEnumerator
+{
+    [ComImport]
+    [Guid("00020404-0000-0000-C000-000000000046")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IEnumVariant
+    {
+        [PreserveSig] int Next(uint count,
+            [Out, MarshalAs(UnmanagedType.LPArray,
+                ArraySubType = UnmanagedType.Struct)]
+            VbAxHost.Variant[] items, out uint fetched);
+        [PreserveSig] int Skip(uint count);
+        [PreserveSig] int Reset();
+        [PreserveSig] int Clone(
+            [MarshalAs(UnmanagedType.Interface)]
+            out IEnumVariant? clone);
+    }
+
+    /// <summary>Wrap a _NewEnum result (IEnumVARIANT dispatch, a
+    /// CLR enumerable, or a SAFEARRAY) as an IEnumerator.</summary>
+    public static System.Collections.IEnumerator FromObject(
+        object? value, string displayName)
+    {
+        switch (value)
+        {
+            case null:
+                throw new InvalidOperationException(
+                    $"{displayName} is not enumerable " +
+                    "(_NewEnum returned Nothing).");
+            case System.Collections.IEnumerable enumerable:
+                return enumerable.GetEnumerator();
+            case System.Collections.IEnumerator enumerator:
+                return enumerator;
+        }
+        // COM object: QueryInterface for IEnumVARIANT through the
+        // RCW (Marshal.GetTypedObjectForIUnknown does the QI).
+        var unknown = Marshal.GetIUnknownForObject(value);
+        try
+        {
+            var typed = Marshal.GetTypedObjectForIUnknown(unknown,
+                typeof(IEnumVariant));
+            if (typed is IEnumVariant enumVariant)
+                return new Enumerator(enumVariant);
+        }
+        catch (COMException) { /* fall through to clear error */ }
+        finally { Marshal.Release(unknown); }
+        throw new InvalidOperationException(
+            $"{displayName} is not enumerable (_NewEnum result " +
+            "does not implement IEnumVARIANT).");
+    }
+
+    private sealed class Enumerator : System.Collections.IEnumerator
+    {
+        private readonly IEnumVariant _enum;
+        public Enumerator(IEnumVariant enumVariant) =>
+            _enum = enumVariant;
+        public object? Current { get; private set; }
+
+        public bool MoveNext()
+        {
+            var items = new VbAxHost.Variant[1];
+            var hr = _enum.Next(1, items, out var fetched);
+            if (hr != 0 || fetched == 0)
+            {
+                Current = null;
+                return false;
+            }
+            Current = items[0].ToObject();
+            VbAxHost.Variant.Clear(ref items[0]);
+            return true;
+        }
+
+        public void Reset()
+        {
+            _enum.Reset();
+            Current = null;
+        }
+    }
+}
+
+/// <summary>Base for generated wrappers over non-control coclasses
+/// (helper objects: Dim x As New Lib.Class). Late-bound IDispatch
+/// over a COM object created by CLSID — or wrapping an existing
+/// dispatch handed back by another member — with the same member
+/// API as VbAxHost and event sinking on every connection point.
+/// Generated subclasses add the typed facade; this base is also
+/// directly usable for fully late-bound access.</summary>
+public class VbComObject : IDisposable
+{
+    private object? _dispatchObject;
+    private VbAxHost.AxEventSink? _sink;
+    private readonly List<(VbAxHost.IConnectionPoint Point,
+        int Cookie)> _connections = new();
+    private bool _disposed;
+
+    /// <summary>Create by CLSID ("{...}"). Creation is lazy:
+    /// first member access creates, so a missing/wrong-bitness
+    /// server fails with a clear message at use, like VB6.</summary>
+    public VbComObject(string clsid, string typeName = "",
+        string? eventInterfaceId = null)
+    {
+        Clsid = clsid;
+        TypeName = typeName;
+        EventInterfaceId = eventInterfaceId;
+    }
+
+    /// <summary>Wrap an existing COM dispatch object (returned by
+    /// another member). Takes ownership of the reference.</summary>
+    public VbComObject(object dispatchObject, string typeName = "",
+        string? eventInterfaceId = null)
+    {
+        _dispatchObject = dispatchObject;
+        Clsid = "";
+        TypeName = typeName;
+        EventInterfaceId = eventInterfaceId;
+        AttachEvents();
+    }
+
+    public string Clsid { get; }
+    public string TypeName { get; }
+    public string? EventInterfaceId { get; }
+
+    /// <summary>Generic event notification (dispid + boxed args);
+    /// generated wrappers override OnComEvent for typed events.</summary>
+    public event Action<int, object?[]>? ComEventReceived;
+
+    protected virtual object?[]? OnComEvent(int dispid,
+        object?[] args) => null;
+
+    internal object?[]? RaiseComEvent(int dispid, object?[] args)
+    {
+        var handled = OnComEvent(dispid, args);
+        ComEventReceived?.Invoke(dispid, args);
+        return handled;
+    }
+
+    private string DisplayName() =>
+        TypeName.Length > 0 ? TypeName : "COM object " + Clsid;
+
+    /// <summary>The underlying COM object, created on demand.
+    /// Throws InvalidOperationException naming the CLSID and the
+    /// likely cause (not registered / wrong bitness).</summary>
+    public object DispatchObject
+    {
+        get
+        {
+            if (_dispatchObject is not null) return _dispatchObject;
+            object? created = null;
+            try
+            {
+                if (Guid.TryParse(Clsid, out var clsid))
+                {
+                    var type = Type.GetTypeFromCLSID(clsid);
+                    if (type is not null)
+                        created = Activator.CreateInstance(type);
+                }
+                else if (Type.GetTypeFromProgID(Clsid) is { } progType)
+                {
+                    created = Activator.CreateInstance(progType);
+                }
+            }
+            catch (Exception ex) when (ex is COMException or
+                System.Reflection.TargetInvocationException)
+            {
+                throw CreationFailure(ex);
+            }
+            _dispatchObject = created ?? throw CreationFailure(null);
+            AttachEvents();
+            return _dispatchObject;
+        }
+    }
+
+    private InvalidOperationException CreationFailure(
+        Exception? inner)
+    {
+        var process = Environment.Is64BitProcess ? "64-bit" : "32-bit";
+        var registered = Clsid.Length > 0 &&
+                         VbAxHost.IsRegistered(Clsid);
+        var cause = registered
+            ? $"it is registered, but this process is {process} " +
+              "and an in-process COM server must match the host " +
+              "bitness (most legacy servers are 32-bit: the made " +
+              "program must target win-x86)"
+            : "it is not registered on this machine; register it " +
+              "with regsvr32 or install the product that ships it";
+        return new InvalidOperationException(
+            $"Cannot create COM object {DisplayName()} " +
+            $"(CLSID {Clsid}): {cause}.", inner);
+    }
+
+    private VbAxHost.IDispatch Dispatch =>
+        (VbAxHost.IDispatch)DispatchObject;
+
+    private int ResolveDispId(string name, int dispid)
+    {
+        if (dispid != 0) return dispid;
+        var ids = new int[1];
+        var hr = Dispatch.GetIDsOfNames(Guid.Empty,
+            new[] { name }, 1, 0, ids);
+        if (hr < 0)
+            throw new InvalidOperationException(
+                $"{DisplayName()} has no member '{name}' " +
+                $"(GetIDsOfNames HRESULT 0x{hr:X8}; VB6 error 438).");
+        return ids[0];
+    }
+
+    public int GetDispId(string name) => ResolveDispId(name, 0);
+
+    public bool HasMember(string name)
+    {
+        try { GetDispId(name); return true; }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    public object? GetMember(string name,
+        params object?[] indexArgs) =>
+        InvokeMember(name, 0, VbAxInvokeKind.PropertyGet, indexArgs);
+
+    public object? GetMemberByDispId(int dispid,
+        params object?[] indexArgs) =>
+        InvokeMember("", dispid, VbAxInvokeKind.PropertyGet,
+            indexArgs);
+
+    public void SetMember(string name, object? value,
+        int vtHint = 0) =>
+        InvokeMember(name, 0, VbAxInvokeKind.PropertyPut,
+            new object?[] { value }, new[] { vtHint });
+
+    public void SetMember(string name, object?[] indexArgs,
+        object? value, int vtHint = 0)
+    {
+        var args = new List<object?>(indexArgs) { value };
+        var hints = new int[args.Count];
+        hints[^1] = vtHint;
+        InvokeMember(name, 0, VbAxInvokeKind.PropertyPut,
+            args.ToArray(), hints);
+    }
+
+    public void SetMemberRef(string name, object? value,
+        int vtHint = 0) =>
+        InvokeMember(name, 0, VbAxInvokeKind.PropertyPutRef,
+            new object?[] { value }, new[] { vtHint });
+
+    public object? CallMember(string name, object?[] args,
+        int[]? vtHints = null) =>
+        InvokeMember(name, 0, VbAxInvokeKind.Method, args, vtHints);
+
+    public object? CallMember(string name,
+        params object?[] args) => CallMember(name, args, null);
+
+    public object? CallMemberByDispId(int dispid, object?[] args,
+        int[]? vtHints = null) =>
+        InvokeMember("", dispid, VbAxInvokeKind.Method, args,
+            vtHints);
+
+    /// <summary>Full-control invoke by name or dispid; args
+    /// mutated for ByRef hints (hint | 0x4000).</summary>
+    public object? InvokeMember(string name, int dispid,
+        VbAxInvokeKind kind, object?[] args, int[]? vtHints = null) =>
+        VbAxHost.InvokeDispatchCore(Dispatch, DisplayName(),
+            name.Length > 0 ? name : "dispid " + dispid,
+            ResolveDispId(name, dispid), kind switch
+            {
+                VbAxInvokeKind.PropertyGet =>
+                    VbAxHost.DispatchFlags.PropertyGet,
+                VbAxInvokeKind.PropertyPut =>
+                    VbAxHost.DispatchFlags.PropertyPut,
+                VbAxInvokeKind.PropertyPutRef =>
+                    VbAxHost.DispatchFlags.PropertyPutRef,
+                _ => VbAxHost.DispatchFlags.Method,
+            }, args, vtHints);
+
+    /// <summary>_NewEnum enumerator for For Each.</summary>
+    public System.Collections.IEnumerator GetComEnumerator() =>
+        VbAxEnumerator.FromObject(
+            CallMemberByDispId(-4, Array.Empty<object?>()),
+            DisplayName());
+
+    private void AttachEvents()
+    {
+        if (_dispatchObject is not
+                VbAxHost.IConnectionPointContainer container)
+            return;
+        var points = new List<VbAxHost.IConnectionPoint>();
+        if (container.EnumConnectionPoints(out var enumerator) >= 0 &&
+            enumerator is not null)
+        {
+            try
+            {
+                while (true)
+                {
+                    var batch = new VbAxHost.IConnectionPoint?[4];
+                    var hr = enumerator.Next(batch.Length, batch,
+                        out var fetched);
+                    for (var i = 0; i < fetched; i++)
+                        if (batch[i] is not null)
+                            points.Add(batch[i]!);
+                    if (hr != 0 || fetched == 0) break;
+                }
+            }
+            finally { Marshal.ReleaseComObject(enumerator); }
+        }
+        if (points.Count == 0 && EventInterfaceId is not null &&
+            Guid.TryParse(EventInterfaceId, out var iid) &&
+            container.FindConnectionPoint(ref iid, out var found) >= 0 &&
+            found is not null)
+            points.Add(found);
+        if (points.Count == 0) return;
+        _sink = new VbAxHost.AxEventSink(RaiseComEvent, DisplayName);
+        var sinkPtr = Marshal.GetComInterfaceForObject(_sink,
+            typeof(VbAxHost.IDispatch));
+        try
+        {
+            foreach (var point in points)
+            {
+                if (point.Advise(sinkPtr, out var cookie) >= 0)
+                    _connections.Add((point, cookie));
+                else
+                    Marshal.ReleaseComObject(point);
+            }
+        }
+        finally { Marshal.Release(sinkPtr); }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (var (point, cookie) in _connections)
+        {
+            try { point.Unadvise(cookie); }
+            catch (COMException) { /* server already gone */ }
+            Marshal.ReleaseComObject(point);
+        }
+        _connections.Clear();
+        _sink = null;
+        if (_dispatchObject is not null &&
+            Marshal.IsComObject(_dispatchObject))
+            Marshal.ReleaseComObject(_dispatchObject);
+        _dispatchObject = null;
+        GC.SuppressFinalize(this);
     }
 }

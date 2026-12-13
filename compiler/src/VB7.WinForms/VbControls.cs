@@ -73,6 +73,41 @@ public static class VbConvert
     public static int ToOle(Color color) =>
         color.R | (color.G << 8) | (color.B << 16);
 
+    /// <summary>Late-bound property set by name (design-time value
+    /// for a member the reference metadata did not list — e.g. the
+    /// assembly was updated after the .frm was saved). Converts the
+    /// .frm scalar to the property type; throws with the member
+    /// name when it truly does not exist.</summary>
+    public static void SetPropertyByName(
+        object target, string name, object? value)
+    {
+        var property = target.GetType().GetProperty(name,
+            System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.IgnoreCase)
+            ?? throw new MissingMemberException(
+                $"{target.GetType().FullName} has no public " +
+                $"property '{name}'");
+        if (!property.CanWrite)
+            throw new MissingMemberException(
+                $"{target.GetType().FullName}.{name} is read-only");
+        object? converted = value;
+        if (value is not null &&
+            !property.PropertyType.IsInstanceOfType(value))
+        {
+            var type = Nullable.GetUnderlyingType(
+                property.PropertyType) ?? property.PropertyType;
+            converted = type.IsEnum
+                ? Enum.ToObject(type, value)
+                : type == typeof(Color) && value is IConvertible
+                    ? FromOle(Convert.ToInt32(value))
+                    : Convert.ChangeType(value, type,
+                        System.Globalization.CultureInfo
+                            .InvariantCulture);
+        }
+        property.SetValue(target, converted);
+    }
+
     /// <summary>VB6 MousePointer enum -> Cursor (common values).</summary>
     public static Cursor MousePointerToCursor(int value) => value switch
     {

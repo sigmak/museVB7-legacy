@@ -399,6 +399,11 @@ public sealed class DesignerSession
                                  is { CanWrite: true })
                         control.SetProperty("Text",
                             new FrmValue.String(control.Name));
+                    else if (item.IsCustom &&
+                             CustomInfoFor(control)?.FindProperty("Caption")
+                                 is { CanWrite: true })
+                        control.SetProperty("Caption",
+                            new FrmValue.String(control.Name));
                     break;
                 case "TextBox" or "ComboBox" or "RichTextBox":
                     control.SetProperty("Text", new FrmValue.String(""));
@@ -913,36 +918,45 @@ public sealed class DesignerSession
         {
             var info = CustomInfoFor(control);
             var list = new List<PropertyDescriptor>();
-            if (info is not { IsVisual: false })
+            if (info is { IsVisual: false })
             {
-                list.Add(new PropertyDescriptor("Left", PropertyKind.Integer));
-                list.Add(new PropertyDescriptor("Top", PropertyKind.Integer));
-                list.Add(new PropertyDescriptor("Width", PropertyKind.Integer));
-                list.Add(new PropertyDescriptor("Height", PropertyKind.Integer));
+                // Component tray coordinates.
+                list.Add(new PropertyDescriptor("Left",
+                    PropertyKind.Integer, Category: "Layout"));
+                list.Add(new PropertyDescriptor("Top",
+                    PropertyKind.Integer, Category: "Layout"));
+            }
+            else
+            {
+                list.Add(new PropertyDescriptor("Left",
+                    PropertyKind.Integer, Category: "Layout"));
+                list.Add(new PropertyDescriptor("Top",
+                    PropertyKind.Integer, Category: "Layout"));
+                list.Add(new PropertyDescriptor("Width",
+                    PropertyKind.Integer, Category: "Layout"));
+                list.Add(new PropertyDescriptor("Height",
+                    PropertyKind.Integer, Category: "Layout"));
                 // Dock/Anchors like every visual control; the
-                // metadata Dock/Anchor members are skipped below
-                // so there is exactly one row each.
+                // metadata Dock/Anchor members are represented by
+                // these rows so there is exactly one row each.
                 list.Add(ControlCatalog.DockDescriptor(control.ShortType));
                 list.Add(ControlCatalog.AnchorsDescriptor);
             }
+            // EVERY catalogued property gets a row: inherited,
+            // read-only, indexed, static, Browsable(false), complex
+            // and collection types included (ControlCatalog.
+            // CustomPropertiesFor). Missing assembly: geometry rows
+            // plus whatever is stored in the file (extra rows).
             if (info is not null)
-                foreach (var property in info.Properties)
-                {
-                    if (property.Name is "Left" or "Top" or "Width" or
-                        "Height" or "Name" or "Index" or "Dock" or
-                        "Anchor")
-                        continue;
-                    if (CustomPropertyKind(property) is { } kind)
-                        list.Add(new PropertyDescriptor(property.Name, kind,
-                            property.EnumChoices));
-                }
+                list.AddRange(ControlCatalog.CustomPropertiesFor(info));
             return list;
         }
         if (CustomControlType.IsExternalOcxType(control.TypeName))
         {
             // Real hosting: inspector rows from the type library.
             if (ActiveXInfoFor(control) is { } model)
-                return ControlCatalog.OcxPropertiesFor(model.CoClass);
+                return ControlCatalog.OcxPropertiesFor(
+                    model.Library, model.CoClass);
             return new[]
             {
                 new PropertyDescriptor("Caption", PropertyKind.Text),
@@ -964,26 +978,6 @@ public sealed class DesignerSession
             };
         }
         return ControlCatalog.PropertiesFor(control.ShortType);
-    }
-
-    private static PropertyKind? CustomPropertyKind(
-        CustomPropertyInfo property)
-    {
-        if (!property.CanWrite) return null;
-        if (property.IsEnum) return PropertyKind.Enum;
-        return property.TypeName switch
-        {
-            "System.String" or "System.Char" => PropertyKind.Text,
-            "System.Boolean" => PropertyKind.Boolean,
-            "System.Drawing.Color" => PropertyKind.Color,
-            "System.Byte" or "System.SByte" or "System.Int16" or
-            "System.UInt16" or "System.Int32" or "System.UInt32" or
-            "System.Int64" or "System.UInt64" => PropertyKind.Integer,
-            "System.Single" or "System.Double" or "System.Decimal" =>
-                PropertyKind.Number,
-            "System.Drawing.Font" => PropertyKind.Font,
-            _ => null, // complex type: not inspector-editable
-        };
     }
 
     /// <summary>Inspector rows: catalog properties first (with current
@@ -1051,6 +1045,24 @@ public sealed class DesignerSession
         return fileName;
     }
 
+    /// <summary>Display text for an unset custom property: its
+    /// DefaultValue attribute, formatted like a set value.</summary>
+    private static string DefaultDisplayText(
+        PropertyDescriptor descriptor)
+    {
+        if (descriptor.DefaultValueText is not { } text) return "";
+        if (descriptor.CustomProperty is { IsEnum: true } custom)
+        {
+            if (long.TryParse(text, out var value))
+                return descriptor.ChoiceText(value);
+            var match = custom.EffectiveEnumValues.FirstOrDefault(v =>
+                v.Name.Equals(text, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+                return descriptor.ChoiceText(match.Value);
+        }
+        return text;
+    }
+
     public IReadOnlyList<PropertyRow> GetPropertyRows(FrmControl control)
     {
         var rows = new List<PropertyRow>();
@@ -1082,7 +1094,22 @@ public sealed class DesignerSession
                 enabled = DockOf(control) == VbDock.None;
             }
             else if (descriptor.Kind == PropertyKind.Font)
-                text = FormatFont(property);
+                // BeginProperty block (any property name), or a
+                // string-form font stored by hand.
+                text = property is { IsBlock: true }
+                    ? FormatFont(property)
+                    : property?.Value is FrmValue.String fontText
+                        ? fontText.Value : "";
+            else if (descriptor.CustomProperty is { } custom)
+                // Codec formatting: enum actual value + name,
+                // alpha/named colors, collections one item per
+                // line, Nothing as (none), exact numeric digits.
+                // Unset rows show the DefaultValue attribute (VS
+                // style, not bold) when the control declares one.
+                text = property is not null
+                    ? CustomValueCodec.FormatInspectorText(
+                        custom, property.Value)
+                    : DefaultDisplayText(descriptor);
             else if (descriptor.Kind == PropertyKind.Icon)
             {
                 // Placeholder text for missing/invalid files and
@@ -1104,17 +1131,37 @@ public sealed class DesignerSession
             else
                 text = property is null ? "" :
                     ControlCatalog.FormatValue(descriptor, property.Value);
+            if (descriptor.ReadOnly) enabled = false;
             rows.Add(new PropertyRow(descriptor, text,
                 property is not null, enabled));
         }
         foreach (var property in control.Properties)
         {
-            if (known.Contains(property.Name) || property.IsBlock) continue;
-            var kind = property.Value is FrmValue.String
-                ? PropertyKind.Text : PropertyKind.Number;
-            var descriptor = new PropertyDescriptor(property.Name, kind);
-            rows.Add(new PropertyRow(descriptor,
-                ControlCatalog.FormatValue(descriptor, property.Value), true));
+            if (known.Contains(property.Name)) continue;
+            // Stored properties the catalog does not know (missing
+            // assembly, hand edits, BeginProperty blocks) are
+            // shown too — never silently hidden or dropped.
+            var kind = property.IsBlock
+                ? PropertyKind.Complex
+                : property.Value is FrmValue.String
+                    ? PropertyKind.Text : PropertyKind.Number;
+            var descriptor = new PropertyDescriptor(property.Name, kind,
+                Description: property.IsBlock
+                    ? "BeginProperty block stored in the .frm " +
+                      "(sub-properties preserved verbatim)."
+                    : null,
+                ReadOnly: property.IsBlock);
+            var text = property.IsBlock
+                ? property.Name.Equals("Font",
+                      StringComparison.OrdinalIgnoreCase)
+                    ? FormatFont(property)
+                    : "(" + string.Join(", ",
+                        (property.SubProperties ?? new())
+                        .Select(sub => sub.Name)) + ")"
+                : ControlCatalog.FormatValue(descriptor,
+                      property.Value);
+            rows.Add(new PropertyRow(descriptor, text, true,
+                Enabled: !property.IsBlock));
         }
         return rows;
     }
@@ -1134,12 +1181,16 @@ public sealed class DesignerSession
             ?? new PropertyDescriptor(name,
                 control.GetProperty(name)?.Value is FrmValue.String
                     ? PropertyKind.Text : PropertyKind.Number);
+        if (descriptor.ReadOnly)
+            throw new FormatException(
+                $"{descriptor.Name} is read-only at design time " +
+                "(read-only / indexed / Shared member — set it in code).");
         if (descriptor.Kind == PropertyKind.Font)
         {
             if (text.Trim().Length == 0)
             {
                 BeforeEdit();
-                control.RemoveProperty("Font");
+                control.RemoveProperty(StorageName(descriptor));
                 RaiseChanged();
                 return;
             }
@@ -1154,8 +1205,9 @@ public sealed class DesignerSession
                 size = parsed;
             bool Has(string flag) => parts.Any(p =>
                 p.Equals(flag, StringComparison.OrdinalIgnoreCase));
-            SetFont(control, parts[0], size, Has("Bold"), Has("Italic"),
-                Has("Underline"), Has("Strikethrough"));
+            SetFont(control, StorageName(descriptor), parts[0], size,
+                Has("Bold"), Has("Italic"), Has("Underline"),
+                Has("Strikethrough") || Has("Strikeout"));
             return;
         }
         if (descriptor.Kind == PropertyKind.Icon)
@@ -1231,6 +1283,34 @@ public sealed class DesignerSession
             RaiseChanged();
             return;
         }
+        if (descriptor.CustomProperty is { } custom)
+        {
+            // Custom .NET property: empty text resets to the
+            // control's default (line removed); `""` sets an empty
+            // string, `[]` an empty collection, `(none)` Nothing.
+            // Everything else goes through the codec — enum actual
+            // values, alpha/named colors, DateTime/Point/Guid,
+            // collections, nullable, and complex types as their
+            // invariant TypeConverter string. No silent drops.
+            if (text.Trim().Length == 0)
+            {
+                BeforeEdit();
+                control.RemoveProperty(StorageName(descriptor));
+                RaiseChanged();
+                return;
+            }
+            var customValue = CustomValueCodec.ParseInspectorText(
+                custom, text, out var comment);
+            BeforeEdit();
+            control.SetProperty(StorageName(descriptor), customValue);
+            control.GetProperty(StorageName(descriptor))!.Comment =
+                comment ?? (descriptor.Kind == PropertyKind.Boolean
+                    ? customValue is FrmValue.Number { Value: not 0 }
+                        ? "True" : "False"
+                    : null);
+            RaiseChanged();
+            return;
+        }
         if (text.Trim().Length == 0 && descriptor.Kind != PropertyKind.Text)
         {
             BeforeEdit();
@@ -1299,11 +1379,20 @@ public sealed class DesignerSession
     /// GUID comment preserved when replacing). Used by the
     /// inspector font picker and by typed "Name, Size, Bold" text.</summary>
     public void SetFont(FrmControl control, string name, double size,
-        bool bold, bool italic, bool underline, bool strikethrough)
+        bool bold, bool italic, bool underline, bool strikethrough) =>
+        SetFont(control, "Font", name, size, bold, italic, underline,
+            strikethrough);
+
+    /// <summary>SetFont for any Font-typed property (HeaderFont,
+    /// TitleFont, …): the BeginProperty block carries that
+    /// property's name.</summary>
+    public void SetFont(FrmControl control, string propertyName,
+        string name, double size, bool bold, bool italic,
+        bool underline, bool strikethrough)
     {
         BeforeEdit();
-        var existing = control.GetProperty("Font");
-        var font = new FrmProperty("Font")
+        var existing = control.GetProperty(propertyName);
+        var font = new FrmProperty(propertyName)
         {
             SubProperties = new List<FrmProperty>(),
             Comment = existing?.Comment ??
@@ -1359,18 +1448,9 @@ public sealed class DesignerSession
     {
         if (CustomControlType.IsCustom(control.TypeName) &&
             CustomInfoFor(control) is { } info)
-        {
-            var defaultEvent = new[]
-                { "Click", "ValueChanged", "SelectedIndexChanged" }
-                .FirstOrDefault(d => info.Events.Any(e =>
-                    e.Equals(d, StringComparison.OrdinalIgnoreCase)))
-                ?? info.Events.FirstOrDefault();
-            return info.Events
-                .Select(e => new EventDescriptor(e, "",
-                    e.Equals(defaultEvent,
-                        StringComparison.OrdinalIgnoreCase)))
-                .ToList();
-        }
+            // Every event, with its real delegate signature as the
+            // stub parameters (custom EventArgs included).
+            return ControlCatalog.CustomEventsFor(info);
         if (CustomControlType.IsExternalOcxType(control.TypeName))
         {
             // Real hosting: events + VB6 signatures from the type

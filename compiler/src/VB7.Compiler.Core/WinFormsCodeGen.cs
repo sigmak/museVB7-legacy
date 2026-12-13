@@ -76,6 +76,131 @@ public sealed partial class CodeGen
         string controlType) =>
         AxModelLookup.Find(_activeXLibraries, controlType);
 
+    /// <summary>True when any module declares/creates this coclass
+    /// by qualified or bare name (Dim x As Lib.Class / New Lib.Class).</summary>
+    private bool CodeReferencesCoClass(
+        AxTypeLibrary library, AxCoClass coclass)
+    {
+        bool Matches(string? typeName) => typeName is not null &&
+            (typeName.Equals(library.Name + "." + coclass.Name,
+                 StringComparison.OrdinalIgnoreCase) ||
+             typeName.Equals(coclass.Name,
+                 StringComparison.OrdinalIgnoreCase));
+        bool BodyHas(IEnumerable<Stmt> body)
+        {
+            foreach (var stmt in body)
+            {
+                var hit = stmt switch
+                {
+                    DimStmt dim => dim.Decls.Any(
+                        d => Matches(d.Type.Name)),
+                    IfStmt i => i.Branches.Any(
+                        b => BodyHas(b.Body)) ||
+                        (i.Else is not null && BodyHas(i.Else)),
+                    ForStmt f => BodyHas(f.Body),
+                    DoStmt d => BodyHas(d.Body),
+                    WhileStmt w => BodyHas(w.Body),
+                    WithStmt w => BodyHas(w.Body),
+                    SelectStmt sel => sel.Cases.Any(
+                        c => BodyHas(c.Body)),
+                    _ => false,
+                };
+                if (hit) return true;
+            }
+            return false;
+        }
+        foreach (var module in _modules)
+        {
+            if (module.Fields.Any(v => Matches(v.Type.Name)) ||
+                module.Consts.Any(c => Matches(c.Type?.Name)))
+                return true;
+            foreach (var proc in module.Procs)
+                if (Matches(proc.ReturnType.Name) ||
+                    proc.Params.Any(pa => Matches(pa.Type.Name)) ||
+                    BodyHas(proc.Body))
+                    return true;
+        }
+        return false;
+    }
+
+    /// <summary>Custom-control descriptor by .frm type name, for
+    /// CodeGen member-type inference.</summary>
+    internal CustomControlInfo? CustomInfoForType(string controlType)
+    {
+        if (!CustomControlType.TryParse(controlType,
+                out var assembly, out var fullType))
+            return null;
+        var infos = _options.CustomControls ??
+                    Array.Empty<CustomControlInfo>();
+        return infos.FirstOrDefault(i =>
+                   i.AssemblyName.Equals(assembly,
+                       StringComparison.OrdinalIgnoreCase) &&
+                   i.FullTypeName.Equals(fullType,
+                       StringComparison.OrdinalIgnoreCase))
+               ?? infos.FirstOrDefault(i =>
+                   i.FullTypeName.Equals(fullType,
+                       StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>OCX constant (module/interface/enum member) by bare
+    /// name: generated C# reference, or null. VB6 exposes typelib
+    /// constants unqualified.</summary>
+    internal string? OcxConstantCode(string name)
+    {
+        foreach (var library in _activeXLibraries)
+            if (library.AllConstants.Any(c => c.Name.Equals(name,
+                    StringComparison.OrdinalIgnoreCase)))
+                return AxWrapperGenerator.ConstantClassNameFor(library) +
+                       "." + AxWrapperGenerator.SanitizeIdentifier(
+                           library.AllConstants.First(c =>
+                               c.Name.Equals(name,
+                                   StringComparison.OrdinalIgnoreCase))
+                               .Name);
+        return null;
+    }
+
+    /// <summary>Qualified OCX name Lib.Constant / Lib.Enum.Member /
+    /// Enum.Member as generated C#, or null.</summary>
+    internal string? OcxQualifiedCode(string qualifier, string member)
+    {
+        foreach (var library in _activeXLibraries)
+        {
+            if (library.Name.Equals(qualifier,
+                    StringComparison.OrdinalIgnoreCase) &&
+                library.AllConstants.Any(c => c.Name.Equals(member,
+                    StringComparison.OrdinalIgnoreCase)))
+                return OcxConstantCode(member);
+            if (library.FindEnum(qualifier) is { } enumDef &&
+                enumDef.MemberList.Any(m => m.Name.Equals(member,
+                    StringComparison.OrdinalIgnoreCase)))
+                return AxWrapperGenerator.EnumTypeNameFor(
+                           library, enumDef.Name) + "." +
+                       AxWrapperGenerator.SanitizeIdentifier(
+                           enumDef.MemberList.First(m =>
+                               m.Name.Equals(member,
+                                   StringComparison.OrdinalIgnoreCase))
+                               .Name);
+        }
+        return null;
+    }
+
+    /// <summary>Generated wrapper type for a VB type name denoting
+    /// an OCX coclass (Lib.Class or bare Class), or null.</summary>
+    internal string? OcxWrapperTypeFor(string? typeName)
+    {
+        if (typeName is null || _activeXLibraries.Count == 0)
+            return null;
+        foreach (var library in _activeXLibraries)
+            foreach (var coclass in library.Classes)
+                if (typeName.Equals(
+                        library.Name + "." + coclass.Name,
+                        StringComparison.OrdinalIgnoreCase) ||
+                    typeName.Equals(coclass.Name,
+                        StringComparison.OrdinalIgnoreCase))
+                    return AxWrapperGenerator.FullTypeNameFor(coclass);
+        return null;
+    }
+
     /// <summary>VB type of an OCX member from the model, for
     /// CodeGen inference (assignments/conversions). Null when the
     /// control/member is not in a supplied type library.</summary>
@@ -150,6 +275,20 @@ public sealed partial class CodeGen
                 .GroupBy(m => m.Library.Name + "|" + m.Library.Path)
                 .Select(g => (g.First().Library.Name,
                               g.First().Library.Bitness)));
+        // Coclasses referenced from code (Dim x As New Lib.Class)
+        // get wrappers too, control or not.
+        foreach (var library in _activeXLibraries)
+            foreach (var coclass in library.Classes)
+                if (CodeReferencesCoClass(library, coclass))
+                    used[library.Name + "." + coclass.Name] =
+                        (library, coclass);
+        // Enum/constant/record types once per supplied library:
+        // code may use constants even with no control on a form.
+        foreach (var library in _activeXLibraries)
+        {
+            sb.AppendLine();
+            sb.Append(AxWrapperGenerator.GenerateTypes(library));
+        }
         foreach (var (library, coclass) in used.Values
                      .OrderBy(m => m.Library.Name)
                      .ThenBy(m => m.CoClass.Name))
@@ -238,7 +377,7 @@ public sealed partial class CodeGen
         if (WrapperType(control) is { } wrapper) return wrapper;
         if (CustomControlType.TryParse(control.TypeName,
                 out _, out var fullType))
-            return fullType;
+            return CustomValueCodec.CSharpTypeName(fullType);
         if (IsOcx(control))
             return OcxModelFor(control) is { } model
                 ? AxWrapperGenerator.FullTypeNameFor(model.CoClass)
@@ -580,7 +719,10 @@ public sealed partial class CodeGen
         var style = styles.Count == 0
             ? "System.Drawing.FontStyle.Regular"
             : string.Join(" | ", styles.Select(s => "System.Drawing.FontStyle." + s));
-        sb.AppendLine(pad + $"{target}.Font = new System.Drawing.Font(" +
+        var fontTarget = target.Contains('.') &&
+                         !target.Contains('[')
+            ? target : target + ".Font";
+        sb.AppendLine(pad + $"{fontTarget} = new System.Drawing.Font(" +
                       $"{StrLit(name)}, {size.ToString("R", CultureInfo.InvariantCulture)}F, {style});");
     }
 
@@ -1142,6 +1284,20 @@ public sealed partial class CodeGen
     }
 
 
+    /// <summary>C# literal for a raw .frm value (late-bound set).</summary>
+    private static string FrmValueLiteral(FrmProperty property) =>
+        property.Value switch
+        {
+            FrmValue.String text => StrLit(text.Value),
+            FrmValue.Number number => number.Value ==
+                Math.Truncate(number.Value)
+                ? ((long)number.Value).ToString(
+                    CultureInfo.InvariantCulture)
+                : number.Value.ToString("R",
+                    CultureInfo.InvariantCulture),
+            _ => "null",
+        };
+
     /// <summary>Custom .NET control properties: geometry is stored
     /// in twips like every .frm control but the real control takes
     /// pixels; Caption maps to Text; other properties are assigned
@@ -1157,8 +1313,17 @@ public sealed partial class CodeGen
             var name = property.Name;
             if (property.IsBlock)
             {
-                if (name.Equals("Font", StringComparison.OrdinalIgnoreCase) &&
-                    info is { IsVisual: true })
+                // Font-typed property under any name (Font,
+                // HeaderFont, ...): BeginProperty block.
+                var fontDescriptor = info?.FindProperty(name);
+                if (fontDescriptor is { CanWrite: true } &&
+                    fontDescriptor.TypeName ==
+                        "System.Drawing.Font")
+                    ApplyFont(sb, pad,
+                        target + "." + fontDescriptor.Name, property);
+                else if (name.Equals("Font",
+                             StringComparison.OrdinalIgnoreCase) &&
+                         info is { IsVisual: true })
                     ApplyFont(sb, pad, target, property);
                 else
                     Unmapped(sb, pad, control, property);
@@ -1173,6 +1338,18 @@ public sealed partial class CodeGen
                     break;
                 case "index":
                     break; // array slot; custom controls have no Index
+                case "vb7index":
+                    // The control's own Index property, stored
+                    // under VB7Index to avoid the array slot.
+                    if (info?.FindProperty("Index") is
+                        { CanWrite: true } indexDescriptor &&
+                        CustomValueCodec.CSharpLiteral(
+                            indexDescriptor, property) is { } indexLit)
+                        sb.AppendLine(pad +
+                            $"{target}.Index = {indexLit};");
+                    else
+                        Unmapped(sb, pad, control, property);
+                    break;
                 case "vb7dock": case "vb7anchors": case "dock":
                     break; // emitted after the loop (below)
                 case "caption":
@@ -1195,8 +1372,35 @@ public sealed partial class CodeGen
                 default:
                 {
                     var descriptor = info?.FindProperty(name);
-                    if (descriptor is null || !descriptor.CanWrite ||
-                        CustomLiteral(descriptor, property) is not { } literal)
+                    if (descriptor is null)
+                    {
+                        // Not in metadata (newer assembly?): set by
+                        // name at run time instead of dropping it.
+                        sb.AppendLine(pad +
+                            $"VB7.WinForms.VbConvert.SetPropertyByName(" +
+                            $"{target}, {StrLit(name)}, " +
+                            $"{FrmValueLiteral(property)}); " +
+                            "// not in reference metadata");
+                        break;
+                    }
+                    if (!descriptor.CanWrite &&
+                        descriptor.SerializationVisibility == "Content" &&
+                        CustomValueCodec.DecodeCollectionItems(
+                            property.Value) is { } items)
+                    {
+                        // Read-only collection (Items/Nodes/...):
+                        // Clear + Add, like the VS designer.
+                        sb.AppendLine(pad +
+                            $"{target}.{descriptor.Name}.Clear();");
+                        foreach (var item in items)
+                            sb.AppendLine(pad +
+                                $"{target}.{descriptor.Name}.Add(" +
+                                $"{StrLit(item)});");
+                        break;
+                    }
+                    if (!descriptor.CanWrite ||
+                        CustomValueCodec.CSharpLiteral(
+                            descriptor, property) is not { } literal)
                     {
                         Unmapped(sb, pad, control, property);
                         break;
@@ -1334,7 +1538,10 @@ public sealed partial class CodeGen
                         sb.AppendLine(pad + $"{target}.Caption = " +
                             $"{StrLit(control.GetString(name) ?? "")};");
                     else
-                        Unmapped(sb, pad, control, property);
+                        sb.AppendLine(pad +
+                            $"{target}.SetMember(\"Text\", " +
+                            $"{StrLit(control.GetString(name) ?? "")}); " +
+                            "// late-bound (not in type library)");
                     break;
                 case "enabled": case "visible": case "tabstop":
                     sb.AppendLine(pad + $"{target}.{Canonical(name)} = {BoolLit(control.GetBool(name))};");
@@ -1354,10 +1561,21 @@ public sealed partial class CodeGen
                     if (descriptor is { CanPut: true } or
                         { CanPutRef: true } &&
                         !descriptor.IsIndexed &&
-                        OcxLiteral(descriptor, property) is { } literal)
+                        OcxLiteral(model!.Value.Library, descriptor,
+                            property) is { } literal)
                     {
                         sb.AppendLine(pad +
                             $"{target}.{AxWrapperGenerator.SanitizeIdentifier(descriptor.Name)} = {literal};");
+                    }
+                    else if (model is not null)
+                    {
+                        // Member exists on the control but not in
+                        // the model (or value kind untyped): set it
+                        // late-bound by name — never dropped.
+                        sb.AppendLine(pad +
+                            $"{target}.SetMember({StrLit(name)}, " +
+                            $"{FrmValueLiteral(property)}); " +
+                            "// late-bound");
                     }
                     else
                         Unmapped(sb, pad, control, property);
@@ -1397,13 +1615,17 @@ public sealed partial class CodeGen
                     if (descriptor is null || descriptor.IsIndexed ||
                         !(descriptor.CanPut || descriptor.CanPutRef))
                     {
-                        sb.AppendLine(pad + $"// .frx property {control.Name}.{entryName} " +
-                            "not in the type library (not applied)");
+                        if (BagRawLiteral(entryValue) is { } raw)
+                            sb.AppendLine(pad +
+                                $"{target}.SetMember({StrLit(entryName)}, {raw}); // .frx property bag, late-bound");
                         continue;
                     }
                     if (BagLiteral(descriptor, entryValue) is { } literal)
                         sb.AppendLine(pad +
                             $"{target}.{AxWrapperGenerator.SanitizeIdentifier(descriptor.Name)} = {literal}; // .frx property bag");
+                    else if (BagRawLiteral(entryValue) is { } raw2)
+                        sb.AppendLine(pad +
+                            $"{target}.SetMember({StrLit(entryName)}, {raw2}); // .frx property bag, late-bound");
                 }
             }
             else if (property.Name.Equals("OleObjectBlob",
@@ -1442,22 +1664,43 @@ public sealed partial class CodeGen
     /// <summary>C# literal for a .frm value assigned to a typed OCX
     /// facade property; null when the value kind cannot be assigned
     /// (caller emits the not-mapped comment).</summary>
-    private string? OcxLiteral(AxProperty descriptor, FrmProperty property)
+    private string? OcxLiteral(AxTypeLibrary library,
+        AxProperty descriptor, FrmProperty property)
     {
         switch (property.Value)
         {
             case FrmValue.String text:
-                return descriptor.Type.CSharpType == "string"
+                return AxWrapperGenerator.CSharpTypeFor(
+                           library, descriptor.Type) is
+                       "string" or "object"
                     ? StrLit(text.Value)
-                    : descriptor.Type.CSharpType == "object"
-                        ? StrLit(text.Value)
-                        : null;
+                    : null;
             case FrmValue.Number number:
+                // Enum-typed: named member literal when it matches.
+                if (descriptor.Type.EnumName is not null &&
+                    library.FindEnum(descriptor.Type.EnumName)
+                        is not null)
+                    return AxWrapperGenerator.Literal(library,
+                        descriptor.Type, (int)number.Value);
                 return NumberLiteral(descriptor.Type, number.Value);
             default:
                 return null;
         }
     }
+
+    private static string? BagRawLiteral(FrxValue value) =>
+        value.Value switch
+        {
+            string text => StrLit(text),
+            bool flag => flag ? "true" : "false",
+            DateTime date =>
+                $"new System.DateTime({date.Year}, {date.Month}, {date.Day}, {date.Hour}, {date.Minute}, {date.Second})",
+            byte[] => null,
+            IConvertible convertible => Convert.ToDouble(convertible,
+                    CultureInfo.InvariantCulture)
+                .ToString("R", CultureInfo.InvariantCulture),
+            _ => null,
+        };
 
     private string? BagLiteral(AxProperty descriptor, FrxValue value) =>
         value.Value switch
@@ -1741,6 +1984,37 @@ public sealed partial class CodeGen
         {
             string? winEvent;
             if (control is not null &&
+                CustomControlType.IsCustom(control.TypeName) &&
+                CustomInfoFor(control)?.FindEvent(vbEvent) is
+                    { } customEvent &&
+                customEvent.Parameters.Count > 0)
+            {
+                // Full delegate signature: pass the real sender /
+                // EventArgs (and any other parameters) through.
+                var customArraySize = ControlArraySize(module,
+                    controlName);
+                if (customArraySize > 0)
+                {
+                    var elements = designer.AllControls()
+                        .Where(c => string.Equals(c.Name,
+                                    controlName,
+                                    StringComparison
+                                        .OrdinalIgnoreCase) &&
+                                    c.Index is not null)
+                        .OrderBy(c => c.Index);
+                    foreach (var element in elements)
+                        WireCustomEvent(sb, pad, module, proc,
+                            $"{controlName}[{element.Index}]",
+                            customEvent, element.Index);
+                }
+                else
+                {
+                    WireCustomEvent(sb, pad, module, proc,
+                        controlName, customEvent, null);
+                }
+                continue;
+            }
+            if (control is not null &&
                 CustomControlType.IsCustom(control.TypeName))
             {
                 // Real .NET event names pass through; VB6 spellings
@@ -1783,12 +2057,14 @@ public sealed partial class CodeGen
                         foreach (var element in elements)
                             WireOcxEvent(sb, pad, module, proc,
                                 $"{controlName}[{element.Index}]",
-                                model.CoClass, axEvent, element.Index);
+                                model.Library, model.CoClass,
+                                axEvent, element.Index);
                     }
                     else
                     {
                         WireOcxEvent(sb, pad, module, proc, controlName,
-                            model.CoClass, axEvent, null);
+                            model.Library, model.CoClass,
+                            axEvent, null);
                     }
                     continue;
                 }
@@ -1835,14 +2111,16 @@ public sealed partial class CodeGen
     /// (e.g. Cancel As Integer in a BeforeUpdate-style event).</summary>
     private void WireOcxEvent(StringBuilder sb, string pad,
         ModuleAst module, ProcDecl proc, string target,
-        AxCoClass coclass, AxEvent axEvent, int? arrayIndex)
+        AxTypeLibrary library, AxCoClass coclass, AxEvent axEvent,
+        int? arrayIndex)
     {
         var member = AxWrapperGenerator.SanitizeIdentifier(
             AxWrapperGenerator.EventMemberName(coclass, axEvent));
         var lambdaParams = string.Join(", ",
             axEvent.Params.Select((param, i) =>
                 (param.Type.ByRef ? "ref " : "") +
-                param.Type.CSharpType + $" __e{i}"));
+                AxWrapperGenerator.CSharpTypeFor(library, param.Type) +
+                $" __e{i}"));
         var parms = proc.Params.ToList();
         var args = new List<string>();
         if (arrayIndex is { } index)
@@ -1897,11 +2175,71 @@ public sealed partial class CodeGen
         };
 
     private static string ConvertEventArgBack(string code, AxType target) =>
-        target.CSharpType switch
+        target.ScalarCSharpType switch
         {
             "double" => $"(double)({code})",
             _ => code,
         };
+
+    /// <summary>Wire a handler to a custom .NET control event with
+    /// its real delegate parameters (sender, custom EventArgs, …).
+    /// Handler parameters beyond the delegate's get defaults;
+    /// ByRef handler parameters write back.</summary>
+    private void WireCustomEvent(StringBuilder sb, string pad,
+        ModuleAst module, ProcDecl proc, string target,
+        CustomEventInfo customEvent, int? arrayIndex)
+    {
+        var parms = proc.Params.ToList();
+        var args = new List<string>();
+        if (arrayIndex is { } index)
+        {
+            if (parms.Count == 0 ||
+                parms[0].Type.Kind is not (VbTypeKind.Integer or
+                                           VbTypeKind.Long))
+                throw new CompileException(
+                    $"Control-array handler {proc.Name} must take " +
+                    "Index As Integer first");
+            args.Add(index.ToString(CultureInfo.InvariantCulture));
+            parms = parms.Skip(1).ToList();
+        }
+        var lambdaParams = string.Join(", ",
+            customEvent.Parameters.Select((param, i) =>
+                (param.IsByRef || param.IsOut ? "ref " : "") +
+                CustomValueCodec.CSharpTypeName(param.TypeName) +
+                $" __e{i}"));
+        sb.AppendLine(pad +
+            $"{target}.{customEvent.Name} += ({lambdaParams}) => {{");
+        var writeBacks = new List<string>();
+        for (var i = 0; i < parms.Count; i++)
+        {
+            var param = parms[i];
+            if (i >= customEvent.Parameters.Count)
+            {
+                args.Add(DefaultValue(param.Type));
+                continue;
+            }
+            var converted = ConvertEventArg($"__e{i}", param.Type);
+            if (ParamNeedsRef(proc, module, param) &&
+                (customEvent.Parameters[i].IsByRef ||
+                 customEvent.Parameters[i].IsOut))
+            {
+                sb.AppendLine(pad +
+                    $"    {CsType(param.Type)} __h{i} = {converted};");
+                args.Add($"ref __h{i}");
+                writeBacks.Add(pad +
+                    $"    __e{i} = ({CustomValueCodec.CSharpTypeName(customEvent.Parameters[i].TypeName)})__h{i};");
+            }
+            else
+            {
+                args.Add(converted);
+            }
+        }
+        sb.AppendLine(pad +
+            $"    {proc.Name}({string.Join(", ", args)});");
+        foreach (var writeBack in writeBacks)
+            sb.AppendLine(writeBack);
+        sb.AppendLine(pad + "};");
+    }
 
     private void WireOne(StringBuilder sb, string pad, ModuleAst module,
         ProcDecl proc, string target, string winEvent, string vbEvent,

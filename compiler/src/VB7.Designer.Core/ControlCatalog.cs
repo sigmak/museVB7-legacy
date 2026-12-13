@@ -25,6 +25,9 @@ public enum PropertyKind
     Font,      // BeginProperty Font block; edited via font picker
     Icon,      // .ico file path (form VB7Icon); edited via file picker
     Anchors,   // Top/Bottom/Left/Right flags; expandable +/- row
+    Complex,   // invariant TypeConverter string (DateTime, Point,
+               // Guid, custom types…); edited as text / UITypeEditor
+    Collection, // item list, one per line; stored as JSON array
 }
 
 /// <summary>One editable property of a control type.</summary>
@@ -35,7 +38,21 @@ public sealed record PropertyDescriptor(
     string? Category = null,
     // .frm storage name when it differs from the inspector name
     // (Dock -> VB7Dock, Anchors -> VB7Anchors, Icon -> VB7Icon).
-    string? StorageName = null)
+    string? StorageName = null,
+    // Custom-control metadata (from assembly attributes): shown in
+    // the inspector tooltip / used by editors, never as a filter.
+    string? Description = null,
+    string? DefaultValueText = null,
+    string? TypeName = null,
+    string? EditorTypeName = null,
+    bool ReadOnly = false,
+    bool Browsable = true,
+    // Actual enum values parallel to Choices (custom enums are not
+    // necessarily 0,1,2,…); null = sequential from 0.
+    long[]? ChoiceValues = null,
+    // The catalog property this row came from (custom controls);
+    // drives codec formatting/parsing in DesignerSession.
+    CustomPropertyInfo? CustomProperty = null)
 {
     /// <summary>Name as written in the .frm file.</summary>
     public string EffectiveStorageName => StorageName ?? Name;
@@ -45,11 +62,24 @@ public sealed record PropertyDescriptor(
     public string EffectiveCategory =>
         Category ?? ControlCatalog.CategoryFor(Name);
 
-    /// <summary>Display text for an enum choice, e.g. "2 - Dropdown List".</summary>
-    public string ChoiceText(int value) =>
-        Choices is not null && value >= 0 && value < Choices.Length
-            ? $"{value} - {Choices[value]}"
-            : value.ToString();
+    /// <summary>Display text for an enum choice by stored value,
+    /// e.g. "2 - Dropdown List".</summary>
+    public string ChoiceText(int value) => ChoiceText((long)value);
+
+    public string ChoiceText(long value)
+    {
+        if (Choices is null) return value.ToString();
+        for (var i = 0; i < Choices.Length; i++)
+            if ((ChoiceValues?[i] ?? i) == value)
+                return $"{value} - {Choices[i]}";
+        return value.ToString();
+    }
+
+    /// <summary>Combo item text for choice index i.</summary>
+    public string ChoiceItemText(int index) =>
+        Choices is not null && index >= 0 && index < Choices.Length
+            ? $"{ChoiceValues?[index] ?? index} - {Choices[index]}"
+            : index.ToString();
 }
 
 /// <summary>One palette entry (Delphi-style grouped component palette).</summary>
@@ -64,7 +94,8 @@ public sealed record PaletteItem(
     // descriptor lookup; TypeName is VB7Ext.<Assembly>.<FullType>.
     string? AssemblyName = null,
     string? FullTypeName = null,
-    string? AssemblyPath = null)
+    string? AssemblyPath = null,
+    string? Description = null)
 {
     public string ShortType => TypeName[(TypeName.LastIndexOf('.') + 1)..];
 
@@ -75,7 +106,9 @@ public sealed record PaletteItem(
     public static PaletteItem ForCustom(CustomControlInfo info) => new(
         info.FrmTypeName, info.ShortTypeName, ControlCatalog.CustomGroup,
         info.ShortTypeName, 2415, 1215,
-        info.AssemblyName, info.FullTypeName, info.AssemblyPath);
+        info.AssemblyName, info.FullTypeName, info.AssemblyPath,
+        Description: info.Description ??
+            $"{info.FullTypeName} ({info.AssemblyName})");
 
     /// <summary>Palette entry for an OCX control. When the type
     /// library is known there is one entry per coclass (real
@@ -93,7 +126,11 @@ public sealed record PaletteItem(
 public sealed record EventDescriptor(
     string Name,
     string Parameters,        // e.g. "KeyAscii As Integer"; "" when none
-    bool IsDefault = false);
+    bool IsDefault = false,
+    string? Description = null,
+    string? Category = null,
+    bool Browsable = true,
+    string? DelegateTypeName = null);
 
 public static class ControlCatalog
 {
@@ -677,6 +714,142 @@ public static class ControlCatalog
         PropertiesFor(shortType).FirstOrDefault(p =>
             p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
 
+    // ---- custom .NET control rows from assembly metadata -------------
+    //
+    // Every catalogued property gets a row (user directive: no
+    // limiting). Geometry/Name/Dock/Anchor are represented by the
+    // session's twips/Name/Dock/Anchors rows, so they are not
+    // duplicated here; everything else appears, grouped by its
+    // Category attribute, searchable, with read-only / indexed /
+    // static / Browsable(false) rows shown disabled (set in code),
+    // never hidden.
+
+    /// <summary>Inspector kind for a custom property type. Complex
+    /// types edit as their invariant TypeConverter string (or via
+    /// their UITypeEditor on Windows); collections as item lists.</summary>
+    public static PropertyKind CustomPropertyKind(
+        CustomPropertyInfo property)
+    {
+        if (CustomValueCodec.IsCollectionProperty(property, out _))
+            return PropertyKind.Collection;
+        if (property.IsEnum) return PropertyKind.Enum;
+        return CustomValueCodec.UnwrapNullable(property.TypeName) switch
+        {
+            "System.String" or "System.Char" => PropertyKind.Text,
+            "System.Boolean" => PropertyKind.Boolean,
+            "System.Drawing.Color" => PropertyKind.Color,
+            "System.Byte" or "System.SByte" or "System.Int16" or
+            "System.UInt16" or "System.Int32" or "System.UInt32" or
+            "System.Int64" or "System.UInt64" => PropertyKind.Integer,
+            "System.Single" or "System.Double" or "System.Decimal" =>
+                PropertyKind.Number,
+            "System.Drawing.Font" => PropertyKind.Font,
+            _ => PropertyKind.Complex,
+        };
+    }
+
+    /// <summary>Rows for a custom control's own catalog properties
+    /// (session adds geometry/Dock/Anchors around these).</summary>
+    public static IReadOnlyList<PropertyDescriptor> CustomPropertiesFor(
+        CustomControlInfo info)
+    {
+        var list = new List<PropertyDescriptor>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in info.Properties)
+        {
+            // Represented by dedicated rows (twips geometry, Name
+            // rename, Dock/Anchors): same property, one row.
+            if (property.Name is "Left" or "Top" or "Width" or
+                "Height" or "Name" or "Dock" or "Anchor")
+                continue;
+            var key = property.IsIndexer
+                ? property.Name + "(" + string.Join(",",
+                    (property.IndexParameters ??
+                     Array.Empty<CustomParameterInfo>())
+                    .Select(p => p.TypeName)) + ")"
+                : property.Name;
+            if (!seen.Add(key)) continue;
+            var values = property.EffectiveEnumValues;
+            list.Add(new PropertyDescriptor(
+                property.Name,
+                CustomPropertyKind(property),
+                property.IsEnum
+                    ? values.Select(v => v.Name).ToArray() : null,
+                Category: property.Category,
+                // "Index" in a .frm means control-array slot; a
+                // custom control's own Index property is stored
+                // under VB7Index so both keep working.
+                StorageName: property.Name.Equals("Index",
+                    StringComparison.OrdinalIgnoreCase)
+                    ? "VB7Index" : null,
+                Description: CustomDescription(property),
+                DefaultValueText: property.DefaultValueText,
+                TypeName: property.TypeName,
+                EditorTypeName: property.EditorTypeName,
+                ReadOnly: !property.IsDesignTimeEditable,
+                Browsable: property.Browsable,
+                ChoiceValues: property.IsEnum
+                    ? values.Select(v => v.Value).ToArray() : null,
+                CustomProperty: property));
+        }
+        return list;
+    }
+
+    private static string CustomDescription(CustomPropertyInfo property)
+    {
+        var parts = new List<string>();
+        if (property.Description is { Length: > 0 } description)
+            parts.Add(description);
+        parts.Add("Type: " +
+                  CustomValueCodec.CSharpTypeName(property.TypeName));
+        if (property.DeclaringTypeName is { } declaring)
+            parts.Add("Declared in: " + declaring);
+        if (property.DefaultValueText is { } defaultValue)
+            parts.Add("Default: " + defaultValue);
+        if (!property.Browsable)
+            parts.Add("(Browsable = False in the original control; " +
+                      "shown because VB7 does not hide members.)");
+        if (property.IsStatic)
+            parts.Add("(Shared/static: set in code, not per instance.)");
+        else if (property.IsIndexer)
+            parts.Add("(Indexed property: use in code, e.g. " +
+                      property.Name + "(index).)");
+        else if (!property.CanWrite)
+            parts.Add("(Read-only: set in code / by the control.)");
+        else if (property.ReadOnlyAttribute)
+            parts.Add("(ReadOnly attribute: VS shows it read-only.)");
+        if (property.SerializationVisibility is { } visibility &&
+            visibility != "Visible")
+            parts.Add($"(DesignerSerializationVisibility.{visibility} " +
+                      "in the original; VB7 still persists edits.)");
+        if (property.EditorTypeName is { } editor)
+            parts.Add("Editor: " + editor);
+        if (property.TypeConverterTypeName is { } converter)
+            parts.Add("TypeConverter: " + converter);
+        return string.Join("\n", parts);
+    }
+
+    /// <summary>Events-tab rows for a custom control: every event
+    /// with its real delegate signature as the VB stub parameters;
+    /// the DefaultEvent attribute (else Click/ValueChanged/…)
+    /// marks the double-click default.</summary>
+    public static IReadOnlyList<EventDescriptor> CustomEventsFor(
+        CustomControlInfo info)
+    {
+        var events = info.EffectiveEventInfos;
+        var defaultEvent = info.DefaultEvent
+            ?? new[] { "Click", "ValueChanged", "SelectedIndexChanged" }
+                .FirstOrDefault(d => events.Any(e =>
+                    e.Name.Equals(d, StringComparison.OrdinalIgnoreCase)))
+            ?? events.FirstOrDefault()?.Name;
+        return events.Select(e => new EventDescriptor(
+            e.Name, e.VbParameters,
+            e.Name.Equals(defaultEvent,
+                StringComparison.OrdinalIgnoreCase),
+            e.Description, e.Category, e.Browsable,
+            e.DelegateTypeName)).ToList();
+    }
+
     // ---- OCX inspector rows from the type-library model ---------------
 
     /// <summary>Object Inspector rows for an OCX control whose type
@@ -685,7 +858,15 @@ public static class ControlCatalog
     /// by VARTYPE (OLE_COLOR -> color row, IFontDisp -> font row).
     /// Indexed properties (TextMatrix) are code-only, as in VB6.</summary>
     public static IReadOnlyList<PropertyDescriptor> OcxPropertiesFor(
-        AxCoClass coclass)
+        AxCoClass coclass) => OcxPropertiesFor(null, coclass);
+
+    /// <summary>Every property in the type library: hidden ones
+    /// shown non-browsable, indexed/read-only shown read-only with
+    /// the reason, enum-typed with named choices + actual values,
+    /// Variant/object/array as editable text. Nothing the OCX
+    /// declares is hidden from the inspector.</summary>
+    public static IReadOnlyList<PropertyDescriptor> OcxPropertiesFor(
+        AxTypeLibrary? library, AxCoClass coclass)
     {
         var list = new List<PropertyDescriptor>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -700,12 +881,34 @@ public static class ControlCatalog
         Add(AnchorsDescriptor);
         foreach (var property in coclass.Props)
         {
-            if (property.Hidden || property.IsIndexed ||
-                !(property.CanPut || property.CanPutRef))
+            var readOnly = property.IsIndexed ||
+                !(property.CanPut || property.CanPutRef);
+            var enumDef = library?.FindEnum(property.Type.EnumName);
+            if (enumDef is not null && !readOnly)
+            {
+                Add(new PropertyDescriptor(property.Name,
+                    PropertyKind.Enum,
+                    Choices: enumDef.MemberList
+                        .Select(m => m.Name).ToArray(),
+                    Category: "OCX",
+                    Description: enumDef.Name,
+                    Browsable: !property.Hidden,
+                    ChoiceValues: enumDef.MemberList
+                        .Select(m => (long)m.Value).ToArray()));
                 continue;
-            if (OcxPropertyKind(property) is { } kind)
-                Add(new PropertyDescriptor(property.Name, kind,
-                    Category: "OCX"));
+            }
+            var kind = OcxPropertyKind(property) ??
+                       PropertyKind.Complex;
+            Add(new PropertyDescriptor(property.Name, kind,
+                Category: "OCX",
+                Description: property.IsIndexed
+                    ? "Indexed property: set from code, " +
+                      $"e.g. {property.Name}(...)"
+                    : readOnly ? "Read-only property"
+                    : property.Type.TypeName,
+                TypeName: property.Type.TypeName,
+                ReadOnly: readOnly,
+                Browsable: !property.Hidden));
         }
         // Common extender surface, when the OCX does not declare it.
         foreach (var common in new[]
@@ -972,6 +1175,8 @@ public static class ControlCatalog
         {
             case PropertyKind.Text:
             case PropertyKind.Icon:
+            case PropertyKind.Complex:
+            case PropertyKind.Collection:
                 // Accept an optionally quoted string.
                 if (text.Length >= 2 && text[0] == '"' && text[^1] == '"')
                     text = text[1..^1].Replace("\"\"", "\"");
@@ -990,15 +1195,46 @@ public static class ControlCatalog
                     FormatColor(ParseColor(text, descriptor.Name)));
             case PropertyKind.Enum:
             {
-                // "2", "2 - Dropdown List", or "Dropdown List".
-                var head = text.Split('-')[0].Trim();
-                if (int.TryParse(head, out var byNumber))
+                // "2", "2 - Dropdown List", "Dropdown List", or a
+                // flags combination "A, B". Numbers are actual enum
+                // values (ChoiceValues), not choice indexes.
+                if (descriptor.CustomProperty is { } custom)
+                {
+                    var value = CustomValueCodec.ParseEnumValue(
+                        custom, text);
+                    return new FrmValue.Number(value,
+                        value.ToString(
+                            System.Globalization.CultureInfo
+                                .InvariantCulture));
+                }
+                var dash = text.IndexOf(" - ",
+                    StringComparison.Ordinal);
+                var head = dash > 0 ? text[..dash].Trim() : text;
+                if (long.TryParse(head, out var byNumber))
                     return FrmValue.Number.Of(byNumber);
                 if (descriptor.Choices is not null)
-                    for (var i = 0; i < descriptor.Choices.Length; i++)
-                        if (descriptor.Choices[i].Equals(text,
-                                StringComparison.OrdinalIgnoreCase))
-                            return FrmValue.Number.Of(i);
+                {
+                    long combined = 0;
+                    var parts = text.Split(new[] { ',', '|' },
+                        StringSplitOptions.RemoveEmptyEntries |
+                        StringSplitOptions.TrimEntries);
+                    foreach (var part in parts)
+                    {
+                        var found = false;
+                        for (var i = 0; i < descriptor.Choices.Length; i++)
+                            if (descriptor.Choices[i].Equals(part,
+                                    StringComparison.OrdinalIgnoreCase))
+                            {
+                                combined |= descriptor.ChoiceValues?[i]
+                                            ?? i;
+                                found = true;
+                            }
+                        if (!found)
+                            throw new FormatException(
+                                $"{descriptor.Name}: '{text}' is not a valid choice");
+                    }
+                    return FrmValue.Number.Of(combined);
+                }
                 throw new FormatException(
                     $"{descriptor.Name}: '{text}' is not a valid choice");
             }

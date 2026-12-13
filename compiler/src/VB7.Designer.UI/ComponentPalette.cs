@@ -18,6 +18,7 @@ public sealed class ComponentPalette : Panel
 
     private IReadOnlyList<PaletteItem> _customItems =
         Array.Empty<PaletteItem>();
+    private readonly ToolTip _toolTip = new();
     private int _customHeaderY;
 
     public ComponentPalette()
@@ -108,6 +109,8 @@ public sealed class ComponentPalette : Panel
                     Tag = item,
                     Cursor = Cursors.Hand,
                 };
+                if (item.Description is { Length: > 0 } description)
+                    _toolTip.SetToolTip(button, description);
                 button.FlatAppearance.BorderSize = 0;
                 button.FlatAppearance.MouseOverBackColor = Theme.AccentSoft;
                 var dragStart = Point.Empty;

@@ -169,40 +169,206 @@ internal static class AxTypeLibReaderInProcess
         }
 
         var coclasses = new List<AxCoClass>();
+        var enums = new List<AxEnum>();
+        var modules = new List<AxModule>();
+        var records = new List<AxRecord>();
+        var diagnostics = new List<string>();
         var count = typeLib.GetTypeInfoCount();
         for (var i = 0; i < count; i++)
         {
-            if (typeLib.GetTypeInfoType(i, out var kind) < 0 ||
-                kind != TypeKind.CoClass)
+            if (typeLib.GetTypeInfoType(i, out var kind) < 0)
                 continue;
             if (typeLib.GetTypeInfo(i, out var info) < 0 || info is null)
                 continue;
             try
             {
-                if (BuildCoClass(typeLib, info) is { } coclass)
-                    coclasses.Add(coclass);
+                switch (kind)
+                {
+                    case TypeKind.CoClass:
+                        if (BuildCoClass(info, diagnostics)
+                                is { } coclass)
+                            coclasses.Add(coclass);
+                        break;
+                    case TypeKind.Enum:
+                        if (ReadEnum(info) is { } enumDef)
+                            enums.Add(enumDef);
+                        break;
+                    case TypeKind.Module:
+                        if (ReadModule(info, diagnostics)
+                                is { } module)
+                            modules.Add(module);
+                        break;
+                    case TypeKind.Record:
+                        if (ReadRecord(info) is { } record)
+                        {
+                            records.Add(record);
+                            diagnostics.Add(
+                                $"record (UDT) {record.Name}: " +
+                                "modeled and generated as a C# " +
+                                "struct; passing it to the OCX " +
+                                "needs VT_RECORD/IRecordInfo " +
+                                "marshaling the late-bound host " +
+                                "does not do");
+                        }
+                        break;
+                    case TypeKind.Union:
+                        diagnostics.Add(
+                            $"union {Documentation(info)}: not " +
+                            "modeled (no VB6 equivalent); members " +
+                            "typed by it degrade to Variant");
+                        break;
+                    // Interface/Dispatch/Alias: reached through
+                    // coclasses and member types, not standalone.
+                }
             }
             finally { Marshal.ReleaseComObject(info); }
         }
         return new AxTypeLibrary(libName, libId, version, path,
-            bitness, coclasses);
+            bitness, coclasses, enums, modules, records,
+            diagnostics);
     }
 
-    private static AxCoClass? BuildCoClass(ITypeLib typeLib, ITypeInfo info)
+    private static TypeAttr? ReadTypeAttr(ITypeInfo info)
     {
         if (info.GetTypeAttr(out var attrPtr) < 0 ||
             attrPtr == IntPtr.Zero)
             return null;
-        TypeAttr attr;
-        try { attr = Marshal.PtrToStructure<TypeAttr>(attrPtr); }
+        try { return Marshal.PtrToStructure<TypeAttr>(attrPtr); }
         finally { info.ReleaseTypeAttr(attrPtr); }
+    }
+
+    /// <summary>TKIND_ENUM: every member name + value (VAR_CONST
+    /// vars whose lpvarValue holds the integer).</summary>
+    private static AxEnum? ReadEnum(ITypeInfo info)
+    {
+        if (ReadTypeAttr(info) is not { } attr) return null;
+        var members = new List<AxEnumMember>();
+        for (var i = 0; i < attr.Vars; i++)
+        {
+            if (info.GetVarDesc(i, out var varPtr) < 0 ||
+                varPtr == IntPtr.Zero)
+                continue;
+            try
+            {
+                var varDesc = Marshal.PtrToStructure<VarDesc>(varPtr);
+                var names = Names(info, varDesc.MemId, 1);
+                if (names.Count == 0) continue;
+                var value = 0;
+                if (varDesc.Union != IntPtr.Zero)
+                {
+                    var variant = Marshal
+                        .PtrToStructure<VariantStruct>(varDesc.Union);
+                    value = VariantToObject(variant) is { } boxed
+                        ? Convert.ToInt32(boxed,
+                            System.Globalization
+                                .CultureInfo.InvariantCulture)
+                        : 0;
+                }
+                members.Add(new AxEnumMember(names[0], value));
+            }
+            finally { info.ReleaseVarDesc(varPtr); }
+        }
+        return new AxEnum(Documentation(info) ?? "", members,
+            Hidden: (attr.TypeFlags & TypeFlags.Hidden) != 0,
+            Restricted: (attr.TypeFlags & TypeFlags.Restricted) != 0);
+    }
+
+    /// <summary>TKIND_MODULE: constants modeled; DLL entry-point
+    /// functions named in diagnostics (VB6 Declare territory, not
+    /// OCX surface).</summary>
+    private static AxModule? ReadModule(ITypeInfo info,
+        List<string> diagnostics)
+    {
+        if (ReadTypeAttr(info) is not { } attr) return null;
+        var name = Documentation(info) ?? "";
+        var constants = ReadConstants(info, attr, name);
+        for (var i = 0; i < attr.Funcs; i++)
+        {
+            if (info.GetFuncDesc(i, out var funcPtr) < 0 ||
+                funcPtr == IntPtr.Zero)
+                continue;
+            try
+            {
+                var func = Marshal.PtrToStructure<FuncDesc>(funcPtr);
+                var names = Names(info, func.MemId, 1);
+                if (names.Count > 0)
+                    diagnostics.Add(
+                        $"module {name} function {names[0]}: DLL " +
+                        "entry point, not modeled as an OCX member " +
+                        "(use a VB6 Declare)");
+            }
+            finally { info.ReleaseFuncDesc(funcPtr); }
+        }
+        return new AxModule(name, constants);
+    }
+
+    /// <summary>VAR_CONST vars of a type info as constants.</summary>
+    private static List<AxConstant> ReadConstants(ITypeInfo info,
+        TypeAttr attr, string ownerName)
+    {
+        var constants = new List<AxConstant>();
+        for (var i = 0; i < attr.Vars; i++)
+        {
+            if (info.GetVarDesc(i, out var varPtr) < 0 ||
+                varPtr == IntPtr.Zero)
+                continue;
+            try
+            {
+                var varDesc = Marshal.PtrToStructure<VarDesc>(varPtr);
+                if (varDesc.VarKind != VarKindConst) continue;
+                var names = Names(info, varDesc.MemId, 1);
+                if (names.Count == 0) continue;
+                object? value = null;
+                if (varDesc.Union != IntPtr.Zero)
+                    value = VariantToObject(Marshal
+                        .PtrToStructure<VariantStruct>(varDesc.Union));
+                constants.Add(new AxConstant(names[0], value,
+                    ResolveType(info,
+                        varDesc.ElemDescVar.TypeDesc), ownerName));
+            }
+            finally { info.ReleaseVarDesc(varPtr); }
+        }
+        return constants;
+    }
+
+    private const int VarKindConst = 2;
+
+    /// <summary>TKIND_RECORD: field names + types.</summary>
+    private static AxRecord? ReadRecord(ITypeInfo info)
+    {
+        if (ReadTypeAttr(info) is not { } attr) return null;
+        var fields = new List<AxRecordField>();
+        for (var i = 0; i < attr.Vars; i++)
+        {
+            if (info.GetVarDesc(i, out var varPtr) < 0 ||
+                varPtr == IntPtr.Zero)
+                continue;
+            try
+            {
+                var varDesc = Marshal.PtrToStructure<VarDesc>(varPtr);
+                var names = Names(info, varDesc.MemId, 1);
+                if (names.Count == 0) continue;
+                fields.Add(new AxRecordField(names[0],
+                    ResolveType(info,
+                        varDesc.ElemDescVar.TypeDesc)));
+            }
+            finally { info.ReleaseVarDesc(varPtr); }
+        }
+        return new AxRecord(Documentation(info) ?? "", fields);
+    }
+
+    private static AxCoClass? BuildCoClass(ITypeInfo info,
+        List<string> diagnostics)
+    {
+        if (ReadTypeAttr(info) is not { } attr) return null;
         var name = Documentation(info) ?? attr.Guid.ToString("B");
 
-        ITypeInfo? defaultInterface = null;
-        ITypeInfo? eventInterface = null;
-        string? defaultName = null;
-        string? eventName = null;
-        var eventId = Guid.Empty;
+        // ALL implemented interfaces, default first: VB6 exposes
+        // the default interface, but secondary interfaces carry
+        // real callable members too (full-feature rule) — merge
+        // them, default-interface members winning name clashes.
+        // Same for source (event) interfaces.
+        var impls = new List<(ITypeInfo Info, ImplTypeFlags Flags)>();
         for (var i = 0; i < attr.ImplTypes; i++)
         {
             if (info.GetImplTypeFlags(i, out var flags) < 0) continue;
@@ -210,39 +376,75 @@ internal static class AxTypeLibReaderInProcess
             if (info.GetRefTypeInfo(href, out var impl) < 0 ||
                 impl is null)
                 continue;
-            var isSource = (flags & ImplTypeFlags.Source) != 0;
-            var isDefault = (flags & ImplTypeFlags.Default) != 0;
-            if (isSource && (isDefault || eventInterface is null))
-            {
-                if (eventInterface is not null)
-                    Marshal.ReleaseComObject(eventInterface);
-                eventInterface = impl;
-                eventName = Documentation(impl);
-                eventId = TypeGuid(impl);
-            }
-            else if (!isSource && (isDefault || defaultInterface is null))
-            {
-                if (defaultInterface is not null)
-                    Marshal.ReleaseComObject(defaultInterface);
-                defaultInterface = impl;
-                defaultName = Documentation(impl);
-            }
-            else
+            var guid = TypeGuid(impl);
+            if (guid == IdispatchGuid || guid == IunknownGuid)
             {
                 Marshal.ReleaseComObject(impl);
+                continue;
             }
+            impls.Add((impl, flags));
         }
-
         try
         {
-            var members = defaultInterface is null
-                ? new Members(new(), new(), new())
-                : ReadMembers(defaultInterface, isEventInterface: false);
-            var properties = members.Properties;
-            var methods = members.Methods;
-            var events = eventInterface is null
-                ? new List<AxEvent>()
-                : ReadMembers(eventInterface, isEventInterface: true).Events;
+            var ordered = impls
+                .OrderByDescending(x =>
+                    (x.Flags & ImplTypeFlags.Default) != 0)
+                .ToList();
+            var properties = new List<AxProperty>();
+            var methods = new List<AxMethod>();
+            var events = new List<AxEvent>();
+            var constants = new List<AxConstant>();
+            string? defaultName = null;
+            string? eventName = null;
+            var eventId = Guid.Empty;
+            var hasSource = false;
+            var skippedVtable = 0;
+            foreach (var (impl, flags) in ordered)
+            {
+                var isSource = (flags & ImplTypeFlags.Source) != 0;
+                var members = ReadMembers(impl, isSource);
+                skippedVtable += members.SkippedVtable;
+                if (isSource)
+                {
+                    hasSource = true;
+                    if (eventName is null)
+                    {
+                        eventName = Documentation(impl);
+                        eventId = TypeGuid(impl);
+                    }
+                    foreach (var ev in members.Events)
+                        if (!events.Any(e => e.Name.Equals(ev.Name,
+                                StringComparison.OrdinalIgnoreCase)))
+                            events.Add(ev);
+                }
+                else
+                {
+                    defaultName ??= Documentation(impl);
+                    foreach (var property in members.Properties)
+                        if (!properties.Any(p => p.Name.Equals(
+                                property.Name,
+                                StringComparison.OrdinalIgnoreCase)))
+                            properties.Add(property);
+                    foreach (var method in members.Methods)
+                        if (!methods.Any(m => m.Name.Equals(
+                                    method.Name,
+                                    StringComparison
+                                        .OrdinalIgnoreCase) &&
+                                m.Params.Count ==
+                                    method.Params.Count))
+                            methods.Add(method);
+                }
+                foreach (var constant in members.Consts)
+                    if (!constants.Any(c => c.Name.Equals(
+                            constant.Name,
+                            StringComparison.OrdinalIgnoreCase)))
+                        constants.Add(constant);
+            }
+            if (skippedVtable > 0)
+                diagnostics.Add(
+                    $"{name}: {skippedVtable} vtable-only " +
+                    "IUnknown/IDispatch entries are not " +
+                    "dispatch-callable and have no facade member");
             return new AxCoClass(
                 name, attr.Guid,
                 ProgId: RegisteredProgId(attr.Guid),
@@ -253,21 +455,32 @@ internal static class AxTypeLibReaderInProcess
                 Methods: methods,
                 Events: events,
                 IsControl: (attr.TypeFlags & TypeFlags.Control) != 0 ||
-                           eventInterface is not null);
+                           hasSource,
+                Constants: constants,
+                Hidden: (attr.TypeFlags & TypeFlags.Hidden) != 0,
+                Restricted:
+                    (attr.TypeFlags & TypeFlags.Restricted) != 0,
+                PredeclaredId:
+                    (attr.TypeFlags & TypeFlags.PreDeclId) != 0,
+                Licensed:
+                    (attr.TypeFlags & TypeFlags.Licensed) != 0);
         }
         finally
         {
-            if (defaultInterface is not null)
-                Marshal.ReleaseComObject(defaultInterface);
-            if (eventInterface is not null)
-                Marshal.ReleaseComObject(eventInterface);
+            foreach (var (impl, _) in impls)
+                Marshal.ReleaseComObject(impl);
         }
     }
 
     private sealed record Members(
         List<AxProperty> Properties,
         List<AxMethod> Methods,
-        List<AxEvent> Events);
+        List<AxEvent> Events,
+        List<AxConstant>? Constants = null,
+        int SkippedVtable = 0)
+    {
+        public List<AxConstant> Consts => Constants ?? new();
+    }
 
     /// <summary>Members of a dispatch interface, including inherited
     /// ones (dual interfaces derive from a custom base; IDispatch /
@@ -283,12 +496,18 @@ internal static class AxTypeLibReaderInProcess
         HashSet<Guid>? visitedInterfaces = null)
     {
         visitedInterfaces ??= new HashSet<Guid>();
-        if (!visitedInterfaces.Add(TypeGuid(info)))
+        // Empty-GUID interfaces (some dispinterfaces) must not
+        // alias each other in the visited set; the depth cap
+        // still bounds cycles through them.
+        var guid = TypeGuid(info);
+        if (guid != Guid.Empty && !visitedInterfaces.Add(guid))
             return new Members(new(), new(), new());
         var properties = new Dictionary<string, AxProperty>(
             StringComparer.OrdinalIgnoreCase);
         var methods = new List<AxMethod>();
         var events = new List<AxEvent>();
+        var constants = new List<AxConstant>();
+        var skippedVtable = 0;
 
         if (info.GetTypeAttr(out var attrPtr) < 0 ||
             attrPtr == IntPtr.Zero)
@@ -320,6 +539,8 @@ internal static class AxTypeLibReaderInProcess
                         properties[property.Name] = property;
                     methods.AddRange(inherited.Methods);
                     events.AddRange(inherited.Events);
+                    constants.AddRange(inherited.Consts);
+                    skippedVtable += inherited.SkippedVtable;
                 }
                 finally { Marshal.ReleaseComObject(baseInfo); }
             }
@@ -333,12 +554,25 @@ internal static class AxTypeLibReaderInProcess
             try
             {
                 var func = Marshal.PtrToStructure<FuncDesc>(funcPtr);
+                // Vtable-only entries (IUnknown/IDispatch slots of
+                // a dual interface, memid >= 0x60000000) are not
+                // dispatch-callable; count them for diagnostics
+                // instead of silently dropping. Negative standard
+                // dispids (Caption -518, _NewEnum -4) are real.
+                if (func.MemId >= 0x60000000)
+                {
+                    skippedVtable++;
+                    continue;
+                }
                 var names = Names(info, func.MemId, func.Params + 1);
                 if (names.Count == 0) continue;
                 var memberName = names[0];
-                var hidden = (func.FuncFlags &
-                    (FuncFlags.Hidden | FuncFlags.Restricted)) != 0;
-                var parameters = ReadParameters(info, func, names);
+                var hidden = (func.FuncFlags & FuncFlags.Hidden) != 0 ||
+                    (func.FuncFlags & FuncFlags.NonBrowsable) != 0;
+                var restricted =
+                    (func.FuncFlags & FuncFlags.Restricted) != 0;
+                var (parameters, retvalType) =
+                    ReadParameters(info, func, names);
                 if (isEventInterface)
                 {
                     events.RemoveAll(e => e.Name.Equals(memberName,
@@ -346,7 +580,9 @@ internal static class AxTypeLibReaderInProcess
                     events.Add(new AxEvent(memberName, func.MemId,
                         parameters,
                         IsDefault: (func.FuncFlags &
-                            FuncFlags.UiDefault) != 0));
+                            FuncFlags.UiDefault) != 0,
+                        Hidden: hidden,
+                        Restricted: restricted));
                     continue;
                 }
                 switch (func.InvokeKind)
@@ -380,21 +616,60 @@ internal static class AxTypeLibReaderInProcess
                             IndexParameters: existing is { IsIndexed: true }
                                 ? existing.Index : index,
                             IsDefault: func.MemId == 0,
-                            Hidden: hidden && (existing?.Hidden ?? true));
+                            Hidden: hidden &&
+                                (existing?.Hidden ?? true),
+                            Restricted: restricted &&
+                                (existing?.Restricted ?? true),
+                            Bindable: (existing?.Bindable ?? false) ||
+                                (func.FuncFlags &
+                                    FuncFlags.Bindable) != 0,
+                            RequestEdit:
+                                (existing?.RequestEdit ?? false) ||
+                                (func.FuncFlags &
+                                    FuncFlags.RequestEdit) != 0,
+                            DefaultBind:
+                                (existing?.DefaultBind ?? false) ||
+                                (func.FuncFlags &
+                                    FuncFlags.DefaultBind) != 0,
+                            DisplayBind:
+                                (existing?.DisplayBind ?? false) ||
+                                (func.FuncFlags &
+                                    FuncFlags.DisplayBind) != 0,
+                            NonBrowsable:
+                                (existing?.NonBrowsable ?? false) ||
+                                (func.FuncFlags &
+                                    FuncFlags.NonBrowsable) != 0);
                         break;
                     }
                     case InvokeKind.Func:
                     {
-                        // Skip IUnknown/IDispatch plumbing and the
-                        // enumerator; keep negative standard dispids
-                        // (Caption -518 etc. are real members).
-                        if (func.MemId == -4) break; // DISPID_NEWENUM
+                        // _NewEnum (-4) is kept (hidden): the
+                        // facade turns it into GetEnumerator.
+                        // Overloads dedupe by full signature, not
+                        // just arity.
+                        var signature = string.Join(",", parameters
+                            .Select(p => p.Type.Kind + "/" +
+                                (p.Type.EnumName ??
+                                 p.Type.TypeName ?? "") +
+                                (p.Type.IsArray ? "[]" : "") +
+                                (p.Type.ByRef ? "&" : "")));
                         methods.RemoveAll(m => m.Name.Equals(memberName,
-                            StringComparison.OrdinalIgnoreCase) &&
-                            m.Params.Count == parameters.Count);
+                                StringComparison.OrdinalIgnoreCase) &&
+                            string.Join(",", m.Params.Select(p =>
+                                p.Type.Kind + "/" +
+                                (p.Type.EnumName ??
+                                 p.Type.TypeName ?? "") +
+                                (p.Type.IsArray ? "[]" : "") +
+                                (p.Type.ByRef ? "&" : ""))) ==
+                                signature);
+                        var returnType = ResolveType(info,
+                            func.ElemDescFunc.TypeDesc);
+                        if (returnType.Kind == AxVarType.Empty &&
+                            retvalType is not null)
+                            returnType = retvalType;
                         methods.Add(new AxMethod(memberName, func.MemId,
-                            ResolveType(info, func.ElemDescFunc.TypeDesc),
-                            parameters, hidden));
+                            returnType, parameters, hidden,
+                            restricted));
                         break;
                     }
                 }
@@ -412,27 +687,60 @@ internal static class AxTypeLibReaderInProcess
             {
                 var varDesc = Marshal.PtrToStructure<VarDesc>(varPtr);
                 var names = Names(info, varDesc.MemId, 1);
-                if (names.Count == 0 ||
-                    properties.ContainsKey(names[0]))
+                if (names.Count == 0) continue;
+                if (varDesc.VarKind == VarKindConst)
+                {
+                    object? value = null;
+                    if (varDesc.Union != IntPtr.Zero)
+                        value = VariantToObject(Marshal
+                            .PtrToStructure<VariantStruct>(
+                                varDesc.Union));
+                    constants.Add(new AxConstant(names[0], value,
+                        ResolveType(info,
+                            varDesc.ElemDescVar.TypeDesc),
+                        Documentation(info)));
                     continue;
+                }
+                if (properties.ContainsKey(names[0])) continue;
                 properties[names[0]] = new AxProperty(
                     names[0], varDesc.MemId,
                     ResolveType(info, varDesc.ElemDescVar.TypeDesc),
                     CanGet: true,
                     CanPut: (varDesc.VarFlags & VarFlags.ReadOnly) == 0,
                     IsDefault: varDesc.MemId == 0,
-                    Hidden: (varDesc.VarFlags & VarFlags.Hidden) != 0);
+                    Hidden: (varDesc.VarFlags &
+                        (VarFlags.Hidden |
+                         VarFlags.NonBrowsable)) != 0,
+                    Restricted: (varDesc.VarFlags &
+                        VarFlags.Restricted) != 0,
+                    Bindable: (varDesc.VarFlags &
+                        VarFlags.Bindable) != 0,
+                    RequestEdit: (varDesc.VarFlags &
+                        VarFlags.RequestEdit) != 0,
+                    DefaultBind: (varDesc.VarFlags &
+                        VarFlags.DefaultBind) != 0,
+                    DisplayBind: (varDesc.VarFlags &
+                        VarFlags.DisplayBind) != 0,
+                    NonBrowsable: (varDesc.VarFlags &
+                        VarFlags.NonBrowsable) != 0);
             }
             finally { info.ReleaseVarDesc(varPtr); }
         }
 
-        return new Members(properties.Values.ToList(), methods, events);
+        return new Members(properties.Values.ToList(), methods,
+            events, constants, skippedVtable);
     }
 
-    private static List<AxParameter> ReadParameters(
+    /// <summary>Parameters plus the [out, retval] type when the
+    /// dual-interface form carries the return as a last parameter.
+    /// LCID parameters are dropped (the host supplies locale);
+    /// cParamsOpt == -1 marks the last parameter ParamArray.</summary>
+    private static (List<AxParameter> Parameters,
+        AxType? RetvalType) ReadParameters(
         ITypeInfo info, FuncDesc func, List<string> names)
     {
         var parameters = new List<AxParameter>();
+        AxType? retvalType = null;
         var elemSize = Marshal.SizeOf<ElemDesc>();
         for (var i = 0; i < func.Params; i++)
         {
@@ -459,12 +767,28 @@ internal static class AxTypeLibReaderInProcess
                 defaultValue = VariantToObject(variant);
                 hasDefault = true;
             }
+            if ((flags & ParamFlags.Lcid) != 0)
+                continue; // host-supplied locale, not a VB6 argument
+            if ((flags & ParamFlags.RetVal) != 0)
+            {
+                retvalType = type with { ByRef = false };
+                continue;
+            }
             var paramName = i + 1 < names.Count && names[i + 1].Length > 0
                 ? names[i + 1] : "arg" + (i + 1);
+            var isParamArray = func.ParamsOpt == -1 &&
+                               i == func.Params - 1;
+            if (isParamArray && !type.IsArray)
+                type = type with
+                {
+                    IsArray = true,
+                    ElementType = type.Kind == AxVarType.Variant
+                        ? AxType.Variant : type,
+                };
             parameters.Add(new AxParameter(paramName, type, optional,
-                defaultValue, hasDefault));
+                defaultValue, hasDefault, isParamArray));
         }
-        return parameters;
+        return (parameters, retvalType);
     }
 
     /// <summary>TYPEDESC -> AxType, resolving pointers (ByRef),
@@ -479,6 +803,24 @@ internal static class AxTypeLibReaderInProcess
         ResolveType(info, desc, new BoundedChain());
 
     private static AxType ResolveType(
+        ITypeInfo info, TypeDesc desc, BoundedChain chain)
+    {
+        var resolved = ResolveTypeCore(info, desc, chain);
+        // VT_ARRAY|VT_x form: element is the scalar itself.
+        if (resolved.IsArray && resolved.ElementType is null)
+            resolved = resolved with
+            {
+                ElementType = resolved with
+                {
+                    IsArray = false,
+                    ByRef = false,
+                    ElementType = null,
+                },
+            };
+        return resolved;
+    }
+
+    private static AxType ResolveTypeCore(
         ITypeInfo info, TypeDesc desc, BoundedChain chain)
     {
         var vt = desc.VarType;
@@ -501,11 +843,17 @@ internal static class AxTypeLibReaderInProcess
                 var inner = Marshal.PtrToStructure<TypeDesc>(desc.Union);
                 var innerType = ResolveType(info, inner, chain);
                 // Pointer to interface/object is the object itself;
-                // pointer to a scalar is a ByRef parameter.
+                // pointer to a scalar/array is a ByRef parameter.
+                var resultArray = isArray || innerType.IsArray;
                 return innerType.Kind is AxVarType.Dispatch or
-                           AxVarType.Unknown or AxVarType.Variant
-                    ? innerType with { IsArray = isArray }
-                    : innerType with { ByRef = true, IsArray = isArray };
+                           AxVarType.Unknown or AxVarType.Variant &&
+                       !innerType.IsArray
+                    ? innerType with { IsArray = resultArray }
+                    : innerType with
+                    {
+                        ByRef = true,
+                        IsArray = resultArray,
+                    };
                 }
                 finally { chain.Exit(); }
             }
@@ -545,35 +893,106 @@ internal static class AxTypeLibReaderInProcess
                                 };
                             try
                             {
-                                return ResolveType(refInfo,
-                                    attr.AliasTypeDesc, chain) with
+                                var inner = ResolveType(refInfo,
+                                    attr.AliasTypeDesc, chain);
+                                // Alias name wins for display;
+                                // EnumName/ElementType survive.
+                                return inner with
                                 {
                                     TypeName = typeName,
-                                    ByRef = byRef,
-                                    IsArray = isArray,
+                                    ByRef = byRef || inner.ByRef,
+                                    IsArray = isArray ||
+                                              inner.IsArray,
                                 };
                             }
                             finally { chain.Exit(); }
                         }
-                        return attr.TypeKind == TypeKind.Enum
-                            ? new AxType(AxVarType.Long,
-                                typeName, byRef, isArray)
-                            : new AxType(AxVarType.Dispatch,
-                                typeName, byRef, isArray);
+                        return attr.TypeKind switch
+                        {
+                            TypeKind.Enum => new AxType(
+                                AxVarType.Long, typeName, byRef,
+                                isArray, EnumName: typeName),
+                            TypeKind.Record or TypeKind.Union =>
+                                new AxType(AxVarType.Variant,
+                                    typeName, byRef, isArray),
+                            _ => new AxType(AxVarType.Dispatch,
+                                typeName, byRef, isArray),
+                        };
                     }
                     return new AxType(AxVarType.Dispatch, typeName,
                         byRef, isArray);
                 }
                 finally { Marshal.ReleaseComObject(refInfo); }
             }
-            case 27: // VT_SAFEARRAY
-            case 28: // VT_CARRAY
-                return new AxType(AxVarType.Variant, null, byRef, true);
+            case 27: // VT_SAFEARRAY: Union -> element TYPEDESC
+            {
+                if (desc.Union == IntPtr.Zero ||
+                    !chain.TryEnter("sa:" + desc.Union.ToInt64()))
+                    return new AxType(AxVarType.Variant, null,
+                        byRef, true);
+                try
+                {
+                    var elementDesc = Marshal
+                        .PtrToStructure<TypeDesc>(desc.Union);
+                    var element = ResolveType(info, elementDesc,
+                        chain) with { ByRef = false };
+                    return element with
+                    {
+                        ByRef = byRef,
+                        IsArray = true,
+                        ElementType = element with
+                        {
+                            IsArray = false,
+                            ElementType = null,
+                        },
+                    };
+                }
+                finally { chain.Exit(); }
+            }
+            case 28: // VT_CARRAY: Union -> ARRAYDESC (element first)
+            {
+                if (desc.Union == IntPtr.Zero ||
+                    !chain.TryEnter("ca:" + desc.Union.ToInt64()))
+                    return new AxType(AxVarType.Variant, null,
+                        byRef, true);
+                try
+                {
+                    var elementDesc = Marshal
+                        .PtrToStructure<TypeDesc>(desc.Union);
+                    var element = ResolveType(info, elementDesc,
+                        chain) with { ByRef = false };
+                    return element with
+                    {
+                        ByRef = byRef,
+                        IsArray = true,
+                        ElementType = element with
+                        {
+                            IsArray = false,
+                            ElementType = null,
+                        },
+                    };
+                }
+                finally { chain.Exit(); }
+            }
             case 30: // VT_LPSTR
             case 31: // VT_LPWSTR
                 return new AxType(AxVarType.String, null, byRef, isArray);
-            case 36: // VT_RECORD
-                return new AxType(AxVarType.Variant, null, byRef, isArray);
+            case 36: // VT_RECORD: Union is the record hreftype
+            {
+                string? recordName = null;
+                if (info.GetRefTypeInfo((int)desc.Union,
+                        out var recordInfo) >= 0 &&
+                    recordInfo is not null)
+                {
+                    try { recordName = Documentation(recordInfo); }
+                    finally
+                    {
+                        Marshal.ReleaseComObject(recordInfo);
+                    }
+                }
+                return new AxType(AxVarType.Variant, recordName,
+                    byRef, isArray);
+            }
             default:
                 return Enum.IsDefined(typeof(AxVarType), (int)baseVt)
                     ? new AxType((AxVarType)baseVt, null, byRef, isArray)
@@ -584,14 +1003,21 @@ internal static class AxTypeLibReaderInProcess
     private static object? VariantToObject(VariantStruct variant) =>
         variant.VarType switch
         {
+            0 or 1 => null, // VT_EMPTY / VT_NULL default
             2 => variant.ShortValue,
-            3 or 22 => variant.LongValue,
+            3 or 22 or 10 => variant.LongValue,
             4 => variant.SingleValue,
             5 => variant.DoubleValue,
+            6 => variant.Int64Value / 10000m, // VT_CY
+            7 => DateTime.FromOADate(variant.DoubleValue),
             11 => variant.ShortValue != 0,
             8 => variant.Pointer == IntPtr.Zero
                 ? null : Marshal.PtrToStringBSTR(variant.Pointer),
             17 => variant.ByteValue,
+            18 => (ushort)variant.ShortValue,
+            19 or 23 => unchecked((uint)variant.LongValue),
+            20 => variant.Int64Value,
+            21 => unchecked((ulong)variant.Int64Value),
             _ => null,
         };
 
@@ -707,7 +1133,12 @@ internal static class AxTypeLibReaderInProcess
     [Flags]
     private enum TypeFlags
     {
-        Control = 0x20,
+        AppObject = 0x1, CanCreate = 0x2, Licensed = 0x4,
+        PreDeclId = 0x8, Hidden = 0x10, Control = 0x20,
+        Dual = 0x40, NonExtensible = 0x80, OleAutomation = 0x100,
+        Restricted = 0x200, Aggregatable = 0x400,
+        Replaceable = 0x800, Dispatchable = 0x1000,
+        ReverseBind = 0x2000, Proxy = 0x4000,
     }
 
     [Flags]
@@ -726,20 +1157,29 @@ internal static class AxTypeLibReaderInProcess
     [Flags]
     private enum FuncFlags
     {
-        Restricted = 0x1, Hidden = 0x40, UiDefault = 0x200,
+        Restricted = 0x1, Source = 0x2, Bindable = 0x4,
+        RequestEdit = 0x8, DisplayBind = 0x10, DefaultBind = 0x20,
+        Hidden = 0x40, UsesGetLastError = 0x80,
+        DefaultColElem = 0x100, UiDefault = 0x200,
+        NonBrowsable = 0x400, Replaceable = 0x800,
+        ImmediateBind = 0x1000,
     }
 
     [Flags]
     private enum ParamFlags
     {
-        In = 0x1, Out = 0x2, RetVal = 0x8, Opt = 0x10,
-        HasDefault = 0x20,
+        In = 0x1, Out = 0x2, Lcid = 0x4, RetVal = 0x8,
+        Opt = 0x10, HasDefault = 0x20,
     }
 
     [Flags]
     private enum VarFlags
     {
-        ReadOnly = 0x1, Hidden = 0x40,
+        ReadOnly = 0x1, Source = 0x2, Bindable = 0x4,
+        RequestEdit = 0x8, DisplayBind = 0x10, DefaultBind = 0x20,
+        Hidden = 0x40, Restricted = 0x80, DefaultColElem = 0x100,
+        UiDefault = 0x200, NonBrowsable = 0x400,
+        Replaceable = 0x800, ImmediateBind = 0x1000,
     }
 
     [DllImport("oleaut32.dll", CharSet = CharSet.Unicode)]
@@ -911,6 +1351,7 @@ internal static class AxTypeLibReaderInProcess
         [FieldOffset(8)] public float SingleValue;
         [FieldOffset(8)] public double DoubleValue;
         [FieldOffset(8)] public byte ByteValue;
+        [FieldOffset(8)] public long Int64Value;
         [FieldOffset(8)] public IntPtr Pointer;
     }
 }

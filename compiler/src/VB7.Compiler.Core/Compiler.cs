@@ -316,7 +316,10 @@ public static class VbCompiler
             {
                 throw new CompileException(ex.Message);
             }
-            foreach (var type in catalog.ControlTypes)
+            // Every control/component type, not only placeable
+            // ones: code may declare variables of any of them.
+            foreach (var type in catalog.Types.Where(t =>
+                         t.IsControl || t.IsComponent))
                 result.Add(catalog.ToCustomControlInfo(type.FullName)!);
         }
         return result;
