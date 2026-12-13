@@ -1,4 +1,5 @@
 using VB7.Compiler;
+using VB7.Compiler.ActiveX;
 
 // Roadmap phase 3A acceptance check (headless; WinForms cannot run
 // on Linux, so this verifies compile + generated code + .frm model):
@@ -9,6 +10,10 @@ using VB7.Compiler;
 //     generated C# contains event wiring + twips conversion.
 //  3. A synthetic form using every mapped control compiles.
 //  4. apphost patching embeds the dll name + GUI subsystem.
+//  5. Real ActiveX hosting (2026-12-13): fixture type-library model
+//     -> generated Ax<Name> wrapper compiles against VB7.WinForms,
+//     typed property/method/event wiring, .frx property bag +
+//     OleObjectBlob, PE bitness + win-x86/win-x64 decision.
 // Exit code = number of failures.
 
 var examplesDir = args.Length > 0
@@ -324,6 +329,424 @@ Check("winforms unknown VB type errors; external OCX is placeholder", () =>
     Assert(result.GeneratedCSharp.Contains(
                "OcxTypeName = \"AcmeLib.Widget\""),
         "placeholder carries the OCX type name");
+});
+
+
+// ---- 5. real ActiveX hosting -------------------------------------------
+//
+// Fixture model shaped like MSFlexGrid's type library. The Windows
+// reader fills this same model from a real .ocx; everything below
+// (wrapper generation, codegen, bitness, .frx) is headless.
+
+static AxTypeLibrary FlexGridLibrary(AxBitness bitness) => new(
+    "MSFlexGridLib",
+    Guid.Parse("{5E9E78A0-531B-11CF-91F6-C2863C385E30}"),
+    "1.0", "MSFLXGRD.OCX", bitness,
+    new[]
+    {
+        new AxCoClass(
+            "MSFlexGrid",
+            Guid.Parse("{6266D3A0-531B-11CF-91F6-C2863C385E30}"),
+            ProgId: "MSFlexGridLib.MSFlexGrid",
+            DefaultInterface: "IMSFlexGrid",
+            EventInterface: "DMSFlexGridEvents",
+            EventInterfaceId:
+                Guid.Parse("{6266D3A1-531B-11CF-91F6-C2863C385E30}"),
+            Properties: new[]
+            {
+                new AxProperty("Rows", 13, AxType.Long),
+                new AxProperty("Cols", 14, AxType.Long),
+                new AxProperty("Text", 0, AxType.String,
+                    IsDefault: true),
+                new AxProperty("TextMatrix", 31, AxType.String,
+                    IndexParameters: new[]
+                    {
+                        new AxParameter("Row", AxType.Long),
+                        new AxParameter("Col", AxType.Long),
+                    }),
+                new AxProperty("BackColor", -501,
+                    new AxType(AxVarType.UInt32, "OLE_COLOR")),
+                new AxProperty("Font", -512,
+                    new AxType(AxVarType.Dispatch, "IFontDisp")),
+                new AxProperty("Enabled", -514, AxType.Boolean),
+                new AxProperty("AllowUserResizing", 47,
+                    new AxType(AxVarType.Long,
+                        "MSFlexGridLib.AllowUserResizeSettings")),
+                new AxProperty("FixedRows", 15, AxType.Long),
+            },
+            Methods: new[]
+            {
+                new AxMethod("AddItem", 30, AxType.Void, new[]
+                {
+                    new AxParameter("Item", AxType.String),
+                    new AxParameter("Index", AxType.Variant,
+                        Optional: true),
+                }),
+                new AxMethod("RemoveItem", 32, AxType.Void, new[]
+                {
+                    new AxParameter("Index", AxType.Long),
+                }),
+                new AxMethod("Clear", 33, AxType.Void),
+            },
+            Events: new[]
+            {
+                new AxEvent("Click", -600, IsDefault: true),
+                new AxEvent("DblClick", -601),
+                new AxEvent("RowColChange", 69),
+                new AxEvent("BeforeEdit", 70, new[]
+                {
+                    new AxParameter("Row", AxType.Long),
+                    new AxParameter("Cancel",
+                        new AxType(AxVarType.Boolean, ByRef: true)),
+                }),
+            }),
+    });
+
+const string FlexGridFrm = """
+    VERSION 5.00
+    Object = "{5E9E78A0-531B-11CF-91F6-C2863C385E30}#1.0#0"; "MSFLXGRD.OCX"
+    Begin VB.Form Form1
+       Caption = "Grid"
+       ClientHeight = 4000
+       ClientWidth = 6000
+       Begin MSFlexGridLib.MSFlexGrid grid
+          Height = 2000
+          Left = 120
+          Top = 120
+          Width = 4000
+          Rows = 5
+          Cols = 3
+          FixedRows = 1
+          _ExtentX = 7056
+          _ExtentY = 3528
+       End
+    End
+    Option Explicit
+    Private Sub Form_Load()
+        grid.TextMatrix(0, 0) = "Name"
+        grid.AddItem "Alpha"
+        grid.Rows = 6
+        Debug.Print grid.TextMatrix(0, 0)
+        Debug.Print grid.Rows
+    End Sub
+    Private Sub grid_Click()
+        Debug.Print "clicked"
+    End Sub
+    Private Sub grid_BeforeEdit(Row As Long, Cancel As Boolean)
+        Cancel = True
+    End Sub
+    """;
+
+Check("activex: wrapper generation snapshot (fixture model)", () =>
+{
+    var library = FlexGridLibrary(AxBitness.X86);
+    var wrapper = AxWrapperGenerator.Generate(
+        library, library.Classes[0]);
+    foreach (var text in new[]
+    {
+        "namespace VB7.ActiveX.Generated",
+        "public sealed class AxMSFlexGrid : VB7.WinForms.VbAxHost",
+        "base(\"{6266d3a0-531b-11cf-91f6-c2863c385e30}\"",
+        "public int Rows",
+        "GetOcxProperty(\"Rows\", 13)",
+        "SetOcxProperty(\"Rows\", 13, value, 3)",
+        "public string get_TextMatrix(int row, int col)",
+        "public void set_TextMatrix(int row, int col, string value)",
+        "public void AddItem(string item, object index = null)",
+        "InvokeOcxMethod(\"AddItem\", 30",
+        "public delegate void ClickEventHandler();",
+        "public new event ClickEventHandler? Click;",
+        "public delegate void BeforeEditEventHandler(int row, ref bool cancel);",
+        "case -600: // Click",
+        "case 70: // BeforeEdit",
+        // Extender/host members are not regenerated.
+        // (BackColor/Enabled/Font: Font is an OCX property and is
+        // generated as object; BackColor/Enabled are extender.)
+    })
+        Assert(wrapper.Contains(text),
+            $"wrapper should contain: {text}");
+    Assert(!wrapper.Contains("public int BackColor"),
+        "BackColor stays the host OLE member");
+    Assert(!wrapper.Contains("public bool Enabled"),
+        "Enabled stays the WinForms extender member");
+    Assert(wrapper.Contains("public new object Font"),
+        "OCX Font property generated (hides Control.Font)");
+});
+
+Check("activex: real wrapper compiles + typed wiring + win-x86", () =>
+{
+    var result = VbCompiler.CompileProject(
+        new[] { new ModuleInput(FlexGridFrm, "Form1",
+            ModuleKind.Form) },
+        "FlexGridApp",
+        new CompileOptions(WinForms: true, StartupForm: "Form1",
+            ActiveXTypeLibraries: new[]
+            {
+                FlexGridLibrary(AxBitness.X86),
+            }));
+    var cs = result.GeneratedCSharp;
+    foreach (var text in new[]
+    {
+        "VB7.ActiveX.Generated.AxMSFlexGrid grid",
+        "grid.Rows = 5;",
+        "grid.Cols = 3;",
+        "grid.set_TextMatrix(VB7.VB.CLng(0), VB7.VB.CLng(0), \"Name\");",
+        "grid.AddItem(\"Alpha\");",
+        "grid.Click += () =>",
+        "grid.BeforeEdit += (int __e0, ref bool __e1) =>",
+        "class AxMSFlexGrid",
+    })
+        Assert(cs.Contains(text), $"generated C# should contain: {text}");
+    Assert(!cs.Contains("VbOcxPlaceholder grid"),
+        "real wrapper, not placeholder");
+    Assert(result.ActiveXDecision?.RuntimeId == "win-x86",
+        "32-bit OCX -> win-x86 made exe");
+    Assert(result.Warnings is null or { Count: 0 },
+        "no placeholder warning when model present");
+    Console.WriteLine($"     FlexGridApp.dll {result.Dll.Length:N0} bytes, " +
+                      result.ActiveXDecision!.Reason);
+});
+
+Check("activex: 64-bit OCX stays win-x64; mixed bitness errors", () =>
+{
+    var result = VbCompiler.CompileProject(
+        new[] { new ModuleInput(FlexGridFrm, "Form1",
+            ModuleKind.Form) },
+        "FlexGrid64",
+        new CompileOptions(WinForms: true, StartupForm: "Form1",
+            ActiveXTypeLibraries: new[]
+            {
+                FlexGridLibrary(AxBitness.X64),
+            }));
+    Assert(result.ActiveXDecision?.RuntimeId == "win-x64",
+        "64-bit OCX -> win-x64");
+
+    var other = new AxTypeLibrary("AcmeLib", Bitness: AxBitness.X64,
+        CoClasses: new[]
+        {
+            new AxCoClass("Widget", Guid.NewGuid()),
+        });
+    var mixedFrm = FlexGridFrm.Replace(
+        "Begin MSFlexGridLib.MSFlexGrid grid",
+        "Begin AcmeLib.Widget widget\n" +
+        "      Height = 300\n      Left = 120\n      Top = 2400\n" +
+        "      Width = 2000\n   End\n" +
+        "   Begin MSFlexGridLib.MSFlexGrid grid");
+    try
+    {
+        VbCompiler.CompileProject(
+            new[] { new ModuleInput(mixedFrm, "Form1",
+                ModuleKind.Form) },
+            "MixedApp",
+            new CompileOptions(WinForms: true, StartupForm: "Form1",
+                ActiveXTypeLibraries: new[]
+                {
+                    FlexGridLibrary(AxBitness.X86), other,
+                }));
+        throw new InvalidOperationException(
+            "expected mixed-bitness CompileException");
+    }
+    catch (CompileException ex)
+    {
+        Assert(ex.Message.Contains("Mixed OCX bitness"),
+            ex.Message);
+    }
+});
+
+Check("activex: no model -> placeholder + warning (not silent)", () =>
+{
+    var commonOnlyFrm = FlexGridFrm
+        .Replace("grid.TextMatrix(0, 0) = \"Name\"", "grid.Caption = \"x\"")
+        .Replace("grid.AddItem \"Alpha\"", "grid.Visible = True")
+        .Replace("grid.Rows = 6", "grid.Enabled = True")
+        .Replace("Debug.Print grid.TextMatrix(0, 0)",
+                 "Debug.Print grid.Caption")
+        .Replace("Debug.Print grid.Rows", "Debug.Print grid.Width")
+        .Replace("Private Sub grid_BeforeEdit(Row As Long, Cancel As Boolean)\n        Cancel = True\n    End Sub",
+                 "");
+    var result = VbCompiler.CompileProject(
+        new[] { new ModuleInput(commonOnlyFrm, "Form1",
+            ModuleKind.Form) },
+        "FlexGridPlaceholder",
+        new CompileOptions(WinForms: true, StartupForm: "Form1"));
+    Assert(result.GeneratedCSharp.Contains("VbOcxPlaceholder grid"),
+        "placeholder fallback without model");
+    Assert(result.Warnings is { Count: > 0 } &&
+           result.Warnings[0].Contains("placeholder"),
+        "placeholder fallback warns");
+    Assert(result.ActiveXDecision?.RuntimeId == "win-x64",
+        "no hosted OCX -> default win-x64");
+});
+
+Check("activex: PE bitness detection + project decision", () =>
+{
+    static byte[] Pe(ushort machine)
+    {
+        var bytes = new byte[0x100];
+        bytes[0] = (byte)'M';
+        bytes[1] = (byte)'Z';
+        BitConverter.GetBytes(0x80).CopyTo(bytes, 0x3C);
+        bytes[0x80] = (byte)'P';
+        bytes[0x81] = (byte)'E';
+        BitConverter.GetBytes(machine).CopyTo(bytes, 0x84);
+        return bytes;
+    }
+    Assert(PeBitness.Read(Pe(0x014c)) == AxBitness.X86, "i386");
+    Assert(PeBitness.Read(Pe(0x8664)) == AxBitness.X64, "amd64");
+    Assert(PeBitness.Read(Pe(0xAA64)) == AxBitness.Arm64, "arm64");
+    Assert(PeBitness.Read(new byte[] { 1, 2, 3 }) ==
+           AxBitness.Unknown, "garbage -> unknown");
+    Assert(PeBitness.Read(Array.Empty<byte>()) ==
+           AxBitness.Unknown, "empty -> unknown");
+
+    Assert(AxProjectBitness.Decide(
+               Array.Empty<(string, AxBitness)>()).RuntimeId ==
+           "win-x64", "no OCX -> win-x64");
+    Assert(AxProjectBitness.Decide(new[]
+               { ("A", AxBitness.X86) }).RuntimeId == "win-x86",
+        "32-bit -> win-x86");
+    var assumed = AxProjectBitness.Decide(new[]
+        { ("A", AxBitness.Unknown) });
+    Assert(assumed.RuntimeId == "win-x86" &&
+           assumed.AssumedLegacy32Bit,
+        "unknown -> assumed 32-bit, stated");
+    try
+    {
+        AxProjectBitness.Decide(new[]
+        {
+            ("A", AxBitness.X86), ("B", AxBitness.X64),
+        });
+        throw new InvalidOperationException("expected mix error");
+    }
+    catch (CompileException ex)
+    {
+        Assert(ex.Message.Contains("Mixed OCX bitness"), ex.Message);
+    }
+    Assert(AxProjectBitness.DesignerPlaceholderReason(
+               AxBitness.X86, AxBitness.X86) is null,
+        "matching designer bitness hosts");
+    Assert(AxProjectBitness.DesignerPlaceholderReason(
+               AxBitness.X86, AxBitness.X64) is { } reason &&
+           reason.Contains("win-x86"),
+        "mismatch reason guides to win-x86 IDE");
+    // RID plumbing: deps.json + publish arguments + temp project.
+    Assert(VbCompiler.DepsJson("App", Array.Empty<string>(),
+               "win-x86").Contains("v10.0/win-x86"),
+        "deps.json win-x86");
+    var publish = DeploymentPublish.PublishArguments(
+        DeploymentMode.SingleFile, "App.csproj", "out", "win-x86");
+    Assert(publish.Contains("win-x86") &&
+           !publish.Contains("win-x64"), "publish -r win-x86");
+    Assert(DeploymentPublish.ProjectXml("App", "r.dll", "w.dll",
+               null, "win-x86")
+           .Contains("<PlatformTarget>x86</PlatformTarget>"),
+        "temp project PlatformTarget x86");
+});
+
+Check("activex: .frx property bag round-trip + frm bridge", () =>
+{
+    var bag = new FrxPropertyBag();
+    bag.Set("Rows", FrxValue.OfLong(5));
+    bag.Set("Enabled", FrxValue.OfBool(true));
+    bag.Set("Caption", FrxValue.OfString("그리드 \"x\""));
+    bag.Set("Ratio", FrxValue.OfSingle(1.5f));
+    bag.Set("Scale", FrxValue.OfDouble(2.25));
+    bag.Set("BackColor", FrxValue.OfColor(unchecked((int)0x80000005)));
+    bag.Set("When", FrxValue.OfDate(new DateTime(2026, 12, 13)));
+    bag.Set("Price", FrxValue.OfCurrency(12.34m));
+    bag.Set("Picture", FrxValue.OfOpaque(new byte[] { 1, 2, 3 }));
+    var parsed = FrxPropertyBag.TryParse(bag.ToBytes())
+        ?? throw new InvalidOperationException("bag did not parse");
+    Assert(parsed.Find("Rows")!.Value is 5, "long round-trip");
+    Assert(parsed.Find("Enabled")!.Value is true, "bool round-trip");
+    Assert(parsed.Find("Caption")!.Value is "그리드 \"x\"",
+        "string round-trip");
+    Assert(parsed.Find("Ratio")!.Value is 1.5f, "single round-trip");
+    Assert(parsed.Find("Scale")!.Value is 2.25, "double round-trip");
+    Assert(parsed.Find("BackColor")!.Value is
+           unchecked((int)0x80000005), "color round-trip");
+    Assert(parsed.Find("Price")!.Value is 12.34m,
+        "currency round-trip");
+    Assert(parsed.Find("Picture")!.Value is byte[] { Length: 3 },
+        "opaque round-trip");
+    Assert(FrxPropertyBag.TryParse(new byte[] { 9, 9, 9 }) is null,
+        "non-bag bytes are opaque, not misparsed");
+
+    // .frm bridge: control lines -> bag -> control lines.
+    var doc = FrmParser.Parse(FlexGridFrm);
+    var grid = doc.FindControl("grid")!;
+    var fromControl = FrxPropertyBag.FromControl(grid,
+        FlexGridLibrary(AxBitness.X86).Classes[0]);
+    Assert(fromControl.Find("Rows")!.Value is 5,
+        "frm Rows into bag");
+    var target = new FrmControl("MSFlexGridLib.MSFlexGrid", "grid2");
+    fromControl.ApplyToControl(target);
+    Assert(target.GetInt("Rows") == 5 && target.GetInt("Cols") == 3,
+        "bag back onto frm control");
+
+    // .frx blob slicing by offset.
+    var (frx, firstOffset) = FrxFile.AppendBlob(
+        Array.Empty<byte>(), new byte[] { 10, 20, 30 });
+    var (frx2, secondOffset) = FrxFile.AppendBlob(
+        frx, new byte[] { 40, 50 });
+    Assert(firstOffset == 0 && secondOffset == 3, "append offsets");
+    Assert(FrxFile.ReadBlob(frx2, 0, new[] { 0, 3 })!
+               .SequenceEqual(new byte[] { 10, 20, 30 }),
+        "blob slice to next offset");
+    Assert(FrxFile.ParseOffset("08CA") == 0x08CA, "hex offset");
+    Assert(FrxFile.FormatOffset(0x08CA) == "08CA", "offset format");
+});
+
+Check("activex: .frx OleObjectBlob + bag compile into form", () =>
+{
+    var dir = Directory.CreateDirectory(Path.Combine(
+        Path.GetTempPath(), "vb7-ocx-" + Guid.NewGuid().ToString("N")));
+    try
+    {
+        var frm = FlexGridFrm.Replace("Rows = 5",
+            "OleObjectBlob = \"Form1.frx\":0000\n          Rows = 5");
+        var frmPath = Path.Combine(dir.FullName, "Form1.frm");
+        File.WriteAllText(frmPath, frm);
+        // Opaque VB6-style blob at offset 0.
+        File.WriteAllBytes(Path.Combine(dir.FullName, "Form1.frx"),
+            new byte[] { 1, 2, 3, 4, 5 });
+        var result = VbCompiler.CompileProject(
+            new[] { new ModuleInput(frm, "Form1", ModuleKind.Form,
+                frmPath) },
+            "FrxApp",
+            new CompileOptions(WinForms: true, StartupForm: "Form1",
+                ActiveXTypeLibraries: new[]
+                {
+                    FlexGridLibrary(AxBitness.X86),
+                }));
+        Assert(result.GeneratedCSharp.Contains("grid.LoadOcxBlob("),
+            "opaque OleObjectBlob loads into the control");
+        Assert(result.GeneratedCSharp.Contains(
+                   Convert.ToBase64String(new byte[] { 1, 2, 3, 4, 5 })),
+            "blob bytes embedded");
+
+        // VB7 property bag blob -> typed assignments.
+        var bag = new FrxPropertyBag();
+        bag.Set("Rows", FrxValue.OfLong(9));
+        File.WriteAllBytes(Path.Combine(dir.FullName, "Form1.frx"),
+            bag.ToBytes());
+        var bagResult = VbCompiler.CompileProject(
+            new[] { new ModuleInput(frm, "Form1", ModuleKind.Form,
+                frmPath) },
+            "FrxBagApp",
+            new CompileOptions(WinForms: true, StartupForm: "Form1",
+                ActiveXTypeLibraries: new[]
+                {
+                    FlexGridLibrary(AxBitness.X86),
+                }));
+        Assert(bagResult.GeneratedCSharp.Contains(
+                   "grid.Rows = 9; // .frx property bag"),
+            "bag entries assign through the facade");
+    }
+    finally
+    {
+        dir.Delete(recursive: true);
+    }
 });
 
 Check("headless mode still compiles the synthetic form", () =>

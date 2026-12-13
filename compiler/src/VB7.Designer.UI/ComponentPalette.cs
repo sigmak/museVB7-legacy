@@ -18,6 +18,7 @@ public sealed class ComponentPalette : Panel
 
     private IReadOnlyList<PaletteItem> _customItems =
         Array.Empty<PaletteItem>();
+    private int _customHeaderY;
 
     public ComponentPalette()
     {
@@ -34,16 +35,40 @@ public sealed class ComponentPalette : Panel
     public void SetCustomItems(IReadOnlyList<PaletteItem> items)
     {
         _customItems = items;
+        // Dispose the rebuilt buttons instead of leaking a set on
+        // every RefreshAll.
+        foreach (var control in Controls.Cast<Control>().ToList())
+            control.Dispose();
         Controls.Clear();
         Build();
     }
 
+    /// <summary>Scroll so the Custom group header is at the top
+    /// (called after Add Reference applies, so newly added
+    /// controls are visibly there).</summary>
+    public void ScrollToCustomGroup() =>
+        AutoScrollPosition =
+            new Point(0, Math.Max(0, _customHeaderY - 4));
+
     private void Build()
     {
         var y = 8;
-        foreach (var group in ControlCatalog.Palette
-                     .Concat(_customItems).GroupBy(p => p.Group))
+        // Custom group right after Standard (see
+        // ControlCatalog.PaletteGroupOrder); its header shows even
+        // while empty, with a hint, so where referenced controls
+        // land is discoverable.
+        var groups = ControlCatalog
+            .OrderedPaletteItems(_customItems)
+            .GroupBy(p => p.Group)
+            .Select(g => (Key: g.Key, Items: g.ToList()))
+            .ToList();
+        if (_customItems.Count == 0)
+            groups.Insert(1, (ControlCatalog.CustomGroup,
+                new List<PaletteItem>()));
+        foreach (var group in groups)
         {
+            if (group.Key == ControlCatalog.CustomGroup)
+                _customHeaderY = y;
             var header = new Label
             {
                 Text = group.Key.ToUpperInvariant(),
@@ -54,7 +79,21 @@ public sealed class ComponentPalette : Panel
             };
             Controls.Add(header);
             y += 22;
-            foreach (var item in group)
+            if (group.Key == ControlCatalog.CustomGroup &&
+                _customItems.Count == 0)
+            {
+                var empty = new Label
+                {
+                    Text = "  (Project ▸ Add Reference…)",
+                    Font = Theme.UiSmall,
+                    ForeColor = Theme.Muted,
+                    Location = new Point(10, y),
+                    AutoSize = true,
+                };
+                Controls.Add(empty);
+                y += 24;
+            }
+            foreach (var item in group.Items)
             {
                 var button = new Button
                 {

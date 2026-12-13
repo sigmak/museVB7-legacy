@@ -16,13 +16,13 @@ namespace VB7.Compiler;
 // like the VB7.* .NET controls):
 //   Begin VB7Ext.MyControls.Acme.Controls.Gauge Gauge1
 //         ^assembly simple name ^full type name
-// An OCX placeholder instance added from the toolbox:
+// An OCX instance added from the toolbox:
 //   Begin VB7Ocx.MSFlexGrid MSFlexGrid1
 // A real VB6 OCX control keeps its original type name
-// (Begin MSFlexGridLib.MSFlexGrid ...) and compiles to the same
-// placeholder (see WinFormsCodeGen) — real AxHost hosting of a
-// registered OCX is not implemented; that limit is documented, not
-// faked.
+// (Begin MSFlexGridLib.MSFlexGrid ...). With the type-library
+// model (read on Windows, see ActiveX/) both compile to the
+// generated Ax<Name> wrapper over VbAxHost — real hosting; without
+// a model they fall back to the labeled placeholder with a warning.
 // ---------------------------------------------------------------------
 
 public enum ReferenceKind
@@ -37,7 +37,8 @@ public enum ReferenceKind
     ComTypeLibrary,
 
     /// <summary>OCX control library (VB6 Object= line or VB7Ocx=):
-    /// toolbox entry + designer/codegen placeholder.</summary>
+    /// toolbox entries per coclass + real ActiveX hosting when the
+    /// type library is readable.</summary>
     OcxControl,
 }
 
@@ -262,7 +263,8 @@ public static class CustomControlType
     /// A control type VB7 does not map natively and that is not a
     /// VB./VB7. type: in a VB6 project this is an OCX control
     /// (MSFlexGridLib.MSFlexGrid, MSComctlLib.StatusBar, …). It
-    /// compiles/renders as a placeholder instead of an error.
+    /// compiles/renders as the real hosted control when its type
+    /// library model is known, else as a labeled placeholder.
     /// MSComctlLib.TreeView/ListView and MSDataGridLib.DataGrid are
     /// mapped natively by short name and never reach this check.
     /// </summary>

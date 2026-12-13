@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using VB7.Compiler.ActiveX;
 
 namespace VB7.Compiler;
 
@@ -23,10 +24,141 @@ namespace VB7.Compiler;
 // WinForms equivalent become a comment in the generated code (never
 // silently dropped, never a hard error for real-world .frm files);
 // unknown control TYPES are a compile error.
+//
+// OCX controls (real ActiveX hosting, 2026-12-13): when the project
+// supplies the control's type-library model (CompileOptions.
+// ActiveXTypeLibraries, read on Windows by AxTypeLibReader), the
+// field type is the generated Ax<Name> wrapper (AxWrapperGenerator,
+// appended to the generated C#) over VB7.WinForms.VbAxHost, .frm
+// properties assign through the typed facade, .frx OleObjectBlob
+// loads into the control, and OCX events wire to the typed wrapper
+// events. Without a model (missing reference/file, non-Windows
+// build) the control falls back to VbOcxPlaceholder with a compile
+// warning — never silently.
 // ---------------------------------------------------------------------
 
 public sealed partial class CodeGen
 {
+    // ActiveX models + .frx blobs, set by the compiler before
+    // Generate() (kept out of CodeGenOptions so the headless
+    // phase-2 path is untouched).
+    private IReadOnlyList<AxTypeLibrary> _activeXLibraries =
+        Array.Empty<AxTypeLibrary>();
+    private IReadOnlyDictionary<string, byte[]> _frxBlobs =
+        new Dictionary<string, byte[]>();
+    private readonly List<string> _activeXWarnings = new();
+
+    /// <summary>Made-exe architecture decision from the hosted OCX
+    /// libraries; computed by GenActiveXWrappers during Generate().
+    /// Default win-x64 when no OCX is hosted.</summary>
+    internal AxBitnessDecision ActiveXDecision { get; private set; } =
+        AxBitnessDecision.Default64;
+
+    internal IReadOnlyList<string> ActiveXWarnings => _activeXWarnings;
+
+    internal void SetActiveX(
+        IReadOnlyList<AxTypeLibrary>? libraries,
+        IReadOnlyDictionary<string, byte[]>? frxBlobs)
+    {
+        _activeXLibraries = libraries ?? Array.Empty<AxTypeLibrary>();
+        _frxBlobs = frxBlobs ?? new Dictionary<string, byte[]>();
+    }
+
+    /// <summary>Type-library model for an OCX control, or null when
+    /// the project did not supply one (placeholder fallback).</summary>
+    private (AxTypeLibrary Library, AxCoClass CoClass)? OcxModelFor(
+        FrmControl control) =>
+        IsOcx(control)
+            ? AxModelLookup.Find(_activeXLibraries, control.TypeName)
+            : null;
+
+    private (AxTypeLibrary Library, AxCoClass CoClass)? OcxModelForType(
+        string controlType) =>
+        AxModelLookup.Find(_activeXLibraries, controlType);
+
+    /// <summary>VB type of an OCX member from the model, for
+    /// CodeGen inference (assignments/conversions). Null when the
+    /// control/member is not in a supplied type library.</summary>
+    internal VbType? OcxMemberVbType(string controlType, string member)
+    {
+        if (!WinForms || OcxModelForType(controlType) is not { } model)
+            return null;
+        var coclass = model.CoClass;
+        var type = coclass.FindProperty(member)?.Type ??
+                   coclass.FindMethod(member)?.ReturnType;
+        return type is null ? null : AxToVbType(type);
+    }
+
+    private static VbType AxToVbType(AxType type) => type.Kind switch
+    {
+        AxVarType.String => VbType.String,
+        AxVarType.Boolean => VbType.Boolean,
+        AxVarType.Single or AxVarType.Double => VbType.Double,
+        AxVarType.Date => VbType.Date,
+        AxVarType.Currency or AxVarType.Decimal => new VbType(VbTypeKind.Currency),
+        AxVarType.Dispatch or AxVarType.Unknown => VbType.Object,
+        AxVarType.Variant => VbType.Variant,
+        AxVarType.Empty => VbType.Void,
+        _ => VbType.Long,
+    };
+
+    /// <summary>True when the member is an indexed OCX property
+    /// (grid.TextMatrix(r, c)), lowered to get_/set_ like List(i).</summary>
+    internal bool IsOcxIndexedProperty(string controlType, string member) =>
+        WinForms &&
+        OcxModelForType(controlType) is { } model &&
+        model.CoClass.FindProperty(member) is { IsIndexed: true };
+
+    /// <summary>Append the generated Ax<Name> wrappers for every OCX
+    /// coclass used on the project's forms, and decide the made-exe
+    /// RID from their bitness (mixed 32+64 is a compile error).
+    /// Called once at the end of Generate().</summary>
+    internal void GenActiveXWrappers(StringBuilder sb)
+    {
+        if (!WinForms) return;
+        var used = new Dictionary<string,
+            (AxTypeLibrary Library, AxCoClass CoClass)>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var module in _modules)
+        {
+            if (module.Designer is null) continue;
+            foreach (var control in module.Designer.AllControls())
+            {
+                if (!IsOcx(control)) continue;
+                if (OcxModelFor(control) is { } model)
+                {
+                    used[model.Library.Name + "." +
+                         model.CoClass.Name] = model;
+                }
+                else
+                {
+                    var warning =
+                        $"OCX control {control.Name} " +
+                        $"({control.TypeName}) has no type-library " +
+                        "model (reference/file missing, or building " +
+                        "off Windows): compiled to the labeled " +
+                        "placeholder, not the real control. Add the " +
+                        "OCX reference and build on Windows for real " +
+                        "ActiveX hosting.";
+                    if (!_activeXWarnings.Contains(warning))
+                        _activeXWarnings.Add(warning);
+                }
+            }
+        }
+        ActiveXDecision = AxProjectBitness.Decide(
+            used.Values
+                .GroupBy(m => m.Library.Name + "|" + m.Library.Path)
+                .Select(g => (g.First().Library.Name,
+                              g.First().Library.Bitness)));
+        foreach (var (library, coclass) in used.Values
+                     .OrderBy(m => m.Library.Name)
+                     .ThenBy(m => m.CoClass.Name))
+        {
+            sb.AppendLine();
+            sb.Append(AxWrapperGenerator.Generate(library, coclass));
+        }
+    }
+
     private static string? WrapperType(FrmControl control) =>
         control.ShortType.ToLowerInvariant() switch
         {
@@ -97,15 +229,20 @@ public sealed partial class CodeGen
         !CustomControlType.IsCustom(control.TypeName);
 
     /// <summary>Generated field type: VB6/.NET wrapper, the real
-    /// custom-control type from its referenced assembly, or the OCX
-    /// placeholder. Null = unsupported VB./VB7. type.</summary>
+    /// custom-control type from its referenced assembly, the
+    /// generated ActiveX wrapper when the OCX type-library model is
+    /// known, or the OCX placeholder fallback. Null = unsupported
+    /// VB./VB7. type.</summary>
     private string? FieldType(FrmControl control)
     {
         if (WrapperType(control) is { } wrapper) return wrapper;
         if (CustomControlType.TryParse(control.TypeName,
                 out _, out var fullType))
             return fullType;
-        if (IsOcx(control)) return "VB7.WinForms.VbOcxPlaceholder";
+        if (IsOcx(control))
+            return OcxModelFor(control) is { } model
+                ? AxWrapperGenerator.FullTypeNameFor(model.CoClass)
+                : "VB7.WinForms.VbOcxPlaceholder";
         return null;
     }
 
@@ -168,7 +305,8 @@ public sealed partial class CodeGen
                     "RichTextBox/ProgressBar/TrackBar/MonthCalendar/" +
                     "SplitContainer/ToolStrip/StatusStrip/NotifyIcon/dialogs; " +
                     "custom .NET controls via VB7Ext.<Assembly>.<Type>; " +
-                    "OCX controls compile to a placeholder)");
+                    "OCX controls compile to a generated ActiveX wrapper " +
+                    "when their type library is referenced, else a placeholder)");
         }
 
         // VB6 default instance: Form2.Show / Form2.Caption use it;
@@ -250,10 +388,10 @@ public sealed partial class CodeGen
             else
             {
                 sb.AppendLine(pad + $"{control.Name} = new {type}{nameInit};");
-                if (IsOcx(control))
+                if (IsOcx(control) && OcxModelFor(control) is null)
                     sb.AppendLine(pad + $"{control.Name}.OcxTypeName = " +
                                   $"{StrLit(control.TypeName)}; " +
-                                  "// OCX placeholder (no AxHost hosting yet)");
+                                  "// OCX placeholder (no type-library model)");
             }
         }
         sb.AppendLine();
@@ -1122,22 +1260,55 @@ public sealed partial class CodeGen
         }
     }
 
-    /// <summary>OCX placeholder properties: the common VB6 surface
-    /// in twips/OLE units; OCX-specific properties are not-mapped
-    /// comments (no AxHost hosting yet — documented limit).</summary>
+    /// <summary>OCX properties. With a type-library model the real
+    /// wrapper is generated: extender properties (geometry twips,
+    /// OLE colors, TabIndex, Enabled/Visible, Tag) go to the host,
+    /// OCX properties assign through the typed facade, the .frx
+    /// OleObjectBlob loads into the control first, and a Font block
+    /// becomes a StdFont. Without a model the placeholder keeps the
+    /// common surface and OCX-specific properties are not-mapped
+    /// comments (never silent drops).</summary>
     private void ApplyOcxProperties(StringBuilder sb, ModuleAst module,
         FrmControl control, string pad)
     {
         var target = TargetExpr(module, control);
+        var model = OcxModelFor(control);
+        // Design-time persisted state first; text properties below
+        // then override it, as in VB6.
+        if (model is not null)
+            EmitOcxFrxBlobs(sb, module, control, target, pad, model.Value.CoClass);
         foreach (var property in control.Properties)
         {
             var name = property.Name;
             if (property.IsBlock)
             {
                 if (name.Equals("Font", StringComparison.OrdinalIgnoreCase))
-                    ApplyFont(sb, pad, target, property);
+                {
+                    if (model is not null)
+                        EmitOcxFont(sb, target, property, pad);
+                    else
+                        ApplyFont(sb, pad, target, property);
+                }
                 else
                     Unmapped(sb, pad, control, property);
+                continue;
+            }
+            if (property.Value is FrmValue.FrxReference)
+            {
+                if (model is null)
+                    sb.AppendLine(pad + $"// VB6 {control.Name}.{name} from .frx binary " +
+                        $"({FrmSerializer.FormatValue(property.Value)}) not loaded " +
+                        "(no type-library model; placeholder)");
+                // With a model, EmitOcxFrxBlobs handled it above.
+                continue;
+            }
+            // VB6 extender persistence (_ExtentX/_ExtentY/_Version/
+            // _StockProps): geometry already comes from
+            // Left/Top/Width/Height.
+            if (name.StartsWith('_'))
+            {
+                sb.AppendLine(pad + $"// VB6 extender persistence {control.Name}.{name} = " +
+                    $"{FrmSerializer.FormatValue(property.Value)} (not mapped)");
                 continue;
             }
             switch (name.ToLowerInvariant())
@@ -1147,9 +1318,23 @@ public sealed partial class CodeGen
                 case "tabindex": case "mousepointer":
                     sb.AppendLine(pad + $"{target}.{Canonical(name)} = {control.GetInt(name)};");
                     break;
-                case "caption": case "text":
+                case "caption":
+                    // Typed facade Caption when the OCX has one,
+                    // else the host Caption (forwards if present).
                     sb.AppendLine(pad + $"{target}.Caption = " +
                         $"{StrLit(control.GetString(name) ?? "")};");
+                    break;
+                case "text":
+                    if (model?.CoClass.FindProperty("Text") is
+                        { CanPut: true } textProperty &&
+                        !textProperty.IsIndexed)
+                        sb.AppendLine(pad + $"{target}.Text = " +
+                            $"{StrLit(control.GetString(name) ?? "")};");
+                    else if (model is null)
+                        sb.AppendLine(pad + $"{target}.Caption = " +
+                            $"{StrLit(control.GetString(name) ?? "")};");
+                    else
+                        Unmapped(sb, pad, control, property);
                     break;
                 case "enabled": case "visible": case "tabstop":
                     sb.AppendLine(pad + $"{target}.{Canonical(name)} = {BoolLit(control.GetBool(name))};");
@@ -1164,12 +1349,152 @@ public sealed partial class CodeGen
                 case "vb7dock": case "vb7anchors": case "dock":
                     break; // Dock/Anchor emitted after the loop
                 default:
-                    Unmapped(sb, pad, control, property);
+                {
+                    var descriptor = model?.CoClass.FindProperty(name);
+                    if (descriptor is { CanPut: true } or
+                        { CanPutRef: true } &&
+                        !descriptor.IsIndexed &&
+                        OcxLiteral(descriptor, property) is { } literal)
+                    {
+                        sb.AppendLine(pad +
+                            $"{target}.{AxWrapperGenerator.SanitizeIdentifier(descriptor.Name)} = {literal};");
+                    }
+                    else
+                        Unmapped(sb, pad, control, property);
                     break;
+                }
             }
         }
         EmitDockAnchors(sb, pad, target, control);
     }
+
+    /// <summary>.frx blobs for one OCX control: a VB7 property bag
+    /// becomes typed property assignments; an opaque VB6
+    /// OleObjectBlob is embedded and loaded through
+    /// IPersistStreamInit at run time. Other .frx properties
+    /// (Picture etc.) stay documented-limit comments.</summary>
+    private void EmitOcxFrxBlobs(StringBuilder sb, ModuleAst module,
+        FrmControl control, string target, string pad, AxCoClass coclass)
+    {
+        foreach (var property in control.Properties)
+        {
+            if (property.Value is not FrmValue.FrxReference reference)
+                continue;
+            var key = module.Name + ":" + control.Name + ":" +
+                      property.Name;
+            if (!_frxBlobs.TryGetValue(key, out var blob))
+            {
+                sb.AppendLine(pad + $"// VB6 {control.Name}.{property.Name} = " +
+                    $"{FrmSerializer.FormatValue(property.Value)}: .frx blob " +
+                    "not found next to the .frm (not loaded)");
+                continue;
+            }
+            if (FrxPropertyBag.TryParse(blob) is { } bag)
+            {
+                foreach (var (entryName, entryValue) in bag.Entries)
+                {
+                    var descriptor = coclass.FindProperty(entryName);
+                    if (descriptor is null || descriptor.IsIndexed ||
+                        !(descriptor.CanPut || descriptor.CanPutRef))
+                    {
+                        sb.AppendLine(pad + $"// .frx property {control.Name}.{entryName} " +
+                            "not in the type library (not applied)");
+                        continue;
+                    }
+                    if (BagLiteral(descriptor, entryValue) is { } literal)
+                        sb.AppendLine(pad +
+                            $"{target}.{AxWrapperGenerator.SanitizeIdentifier(descriptor.Name)} = {literal}; // .frx property bag");
+                }
+            }
+            else if (property.Name.Equals("OleObjectBlob",
+                         StringComparison.OrdinalIgnoreCase))
+            {
+                sb.AppendLine(pad + $"{target}.LoadOcxBlob(" +
+                    "System.Convert.FromBase64String(" +
+                    $"{StrLit(Convert.ToBase64String(blob))})); " +
+                    $"// .frx OleObjectBlob ({blob.Length} bytes)");
+            }
+            else
+            {
+                sb.AppendLine(pad + $"// VB6 {control.Name}.{property.Name} from .frx binary " +
+                    $"({blob.Length} bytes) not loaded (opaque; documented limit)");
+            }
+            _ = reference;
+        }
+    }
+
+    private void EmitOcxFont(StringBuilder sb, string target,
+        FrmProperty font, string pad)
+    {
+        var name = font.GetSubString("Name") ?? "MS Sans Serif";
+        var size = font.GetSubNumber("Size") ?? 8.25;
+        var bold = (font.GetSubNumber("Bold") ??
+                    ((font.GetSubNumber("Weight") ?? 400) >= 700 ? -1 : 0)) != 0;
+        var italic = (font.GetSubNumber("Italic") ?? 0) != 0;
+        var underline = (font.GetSubNumber("Underline") ?? 0) != 0;
+        var strikethrough = (font.GetSubNumber("Strikethrough") ?? 0) != 0;
+        sb.AppendLine(pad + $"{target}.SetOcxFont({StrLit(name)}, " +
+            $"{size.ToString("R", CultureInfo.InvariantCulture)}, " +
+            $"{BoolLit(bold)}, {BoolLit(italic)}, {BoolLit(underline)}, " +
+            $"{BoolLit(strikethrough)});");
+    }
+
+    /// <summary>C# literal for a .frm value assigned to a typed OCX
+    /// facade property; null when the value kind cannot be assigned
+    /// (caller emits the not-mapped comment).</summary>
+    private string? OcxLiteral(AxProperty descriptor, FrmProperty property)
+    {
+        switch (property.Value)
+        {
+            case FrmValue.String text:
+                return descriptor.Type.CSharpType == "string"
+                    ? StrLit(text.Value)
+                    : descriptor.Type.CSharpType == "object"
+                        ? StrLit(text.Value)
+                        : null;
+            case FrmValue.Number number:
+                return NumberLiteral(descriptor.Type, number.Value);
+            default:
+                return null;
+        }
+    }
+
+    private string? BagLiteral(AxProperty descriptor, FrxValue value) =>
+        value.Value switch
+        {
+            string text => descriptor.Type.CSharpType is "string" or
+                           "object" ? StrLit(text) : null,
+            bool flag => descriptor.Type.CSharpType == "bool"
+                ? BoolLit(flag)
+                : NumberLiteral(descriptor.Type, flag ? -1 : 0),
+            DateTime date => descriptor.Type.CSharpType ==
+                             "System.DateTime"
+                ? $"new System.DateTime({date.Year}, {date.Month}, {date.Day}, {date.Hour}, {date.Minute}, {date.Second})"
+                : null,
+            byte[] => null, // opaque font/picture: documented limit
+            IConvertible convertible => NumberLiteral(descriptor.Type,
+                Convert.ToDouble(convertible,
+                    CultureInfo.InvariantCulture)),
+            _ => null,
+        };
+
+    private static string? NumberLiteral(AxType type, double value) =>
+        type.CSharpType switch
+        {
+            "int" => ((int)value).ToString(CultureInfo.InvariantCulture),
+            "long" => ((long)value).ToString(
+                CultureInfo.InvariantCulture) + "L",
+            "double" => value.ToString("R", CultureInfo.InvariantCulture),
+            "bool" => value != 0 ? "true" : "false",
+            "string" => "\"" + value.ToString(
+                CultureInfo.InvariantCulture) + "\"",
+            "decimal" => value.ToString("R",
+                CultureInfo.InvariantCulture) + "m",
+            "object" => value == Math.Truncate(value)
+                ? ((int)value).ToString(CultureInfo.InvariantCulture)
+                : value.ToString("R", CultureInfo.InvariantCulture),
+            _ => null,
+        };
 
     private void ApplyAlignment(StringBuilder sb, string pad, string target,
         FrmControl control)
@@ -1385,9 +1710,11 @@ public sealed partial class CodeGen
                     continue;
                 var vbEvent = proc.Name[(controlName.Length + 1)..];
                 // Custom .NET controls: any event the type declares
-                // (metadata) is a handler. OCX placeholders: any
-                // suffix is accepted as a handler; only common
-                // events actually wire (see below).
+                // (metadata) is a handler. OCX controls: any suffix
+                // is accepted as a handler; with a type-library
+                // model the OCX events wire to the typed wrapper
+                // events, without one only common WinForms events
+                // wire on the placeholder (see below).
                 var isCustomEvent = control is not null &&
                     CustomInfoFor(control) is { } info &&
                     info.Events.Any(e => e.Equals(vbEvent,
@@ -1433,15 +1760,46 @@ public sealed partial class CodeGen
             }
             else if (control is not null && IsOcx(control))
             {
-                // Placeholder has the common WinForms events only;
-                // OCX-specific handlers stay unwired with a comment
-                // (documented limit, never a silent drop).
+                // Real hosting: an event in the type library wires
+                // to the generated wrapper's typed event. Events
+                // the OCX does not declare fall back to the common
+                // WinForms events of the host/placeholder; anything
+                // else stays unwired with a comment (never a
+                // silent drop).
+                if (OcxModelFor(control) is { } model &&
+                    model.CoClass.FindEvent(vbEvent) is { } axEvent)
+                {
+                    var ocxArraySize = ControlArraySize(module,
+                        controlName);
+                    if (ocxArraySize > 0)
+                    {
+                        var elements = designer.AllControls()
+                            .Where(c => string.Equals(c.Name,
+                                        controlName,
+                                        StringComparison
+                                            .OrdinalIgnoreCase) &&
+                                        c.Index is not null)
+                            .OrderBy(c => c.Index);
+                        foreach (var element in elements)
+                            WireOcxEvent(sb, pad, module, proc,
+                                $"{controlName}[{element.Index}]",
+                                model.CoClass, axEvent, element.Index);
+                    }
+                    else
+                    {
+                        WireOcxEvent(sb, pad, module, proc, controlName,
+                            model.CoClass, axEvent, null);
+                    }
+                    continue;
+                }
                 winEvent = WinFormsEvent(shortType, vbEvent);
                 if (winEvent is null)
                 {
                     sb.AppendLine(pad + $"// {proc.Name}: OCX event " +
                         $"{vbEvent} on {controlName} not wired " +
-                        "(OCX placeholder; no AxHost hosting yet)");
+                        (OcxModelFor(control) is null
+                            ? "(no type-library model; placeholder)"
+                            : "(not in the type library)"));
                     continue;
                 }
             }
@@ -1471,6 +1829,79 @@ public sealed partial class CodeGen
             }
         }
     }
+
+    /// <summary>Wire a VB6 handler to a typed OCX wrapper event,
+    /// converting argument types and writing ByRef parameters back
+    /// (e.g. Cancel As Integer in a BeforeUpdate-style event).</summary>
+    private void WireOcxEvent(StringBuilder sb, string pad,
+        ModuleAst module, ProcDecl proc, string target,
+        AxCoClass coclass, AxEvent axEvent, int? arrayIndex)
+    {
+        var member = AxWrapperGenerator.SanitizeIdentifier(
+            AxWrapperGenerator.EventMemberName(coclass, axEvent));
+        var lambdaParams = string.Join(", ",
+            axEvent.Params.Select((param, i) =>
+                (param.Type.ByRef ? "ref " : "") +
+                param.Type.CSharpType + $" __e{i}"));
+        var parms = proc.Params.ToList();
+        var args = new List<string>();
+        if (arrayIndex is { } index)
+        {
+            if (parms.Count == 0 ||
+                parms[0].Type.Kind is not (VbTypeKind.Integer or
+                                           VbTypeKind.Long))
+                throw new CompileException(
+                    $"Control-array handler {proc.Name} must take " +
+                    "Index As Integer first");
+            args.Add(index.ToString(CultureInfo.InvariantCulture));
+            parms = parms.Skip(1).ToList();
+        }
+        sb.AppendLine(pad + $"{target}.{member} += ({lambdaParams}) => {{");
+        var writeBacks = new List<string>();
+        for (var i = 0; i < parms.Count; i++)
+        {
+            var param = parms[i];
+            if (i >= axEvent.Params.Count)
+            {
+                args.Add(DefaultValue(param.Type));
+                continue;
+            }
+            var converted = ConvertEventArg($"__e{i}", param.Type);
+            if (ParamNeedsRef(proc, module, param) &&
+                axEvent.Params[i].Type.ByRef)
+            {
+                sb.AppendLine(pad + $"    {CsType(param.Type)} __h{i} = {converted};");
+                args.Add($"ref __h{i}");
+                writeBacks.Add(pad + $"    __e{i} = " +
+                    ConvertEventArgBack($"__h{i}",
+                        axEvent.Params[i].Type) + ";");
+            }
+            else
+            {
+                args.Add(converted);
+            }
+        }
+        sb.AppendLine(pad + $"    {proc.Name}({string.Join(", ", args)});");
+        foreach (var writeBack in writeBacks)
+            sb.AppendLine(writeBack);
+        sb.AppendLine(pad + "};");
+    }
+
+    private static string ConvertEventArg(string code, VbType target) =>
+        target.Kind switch
+        {
+            VbTypeKind.Integer => $"(short)({code})",
+            VbTypeKind.Single => $"(float)({code})",
+            VbTypeKind.Byte => $"(byte)({code})",
+            _ => code,
+        };
+
+    private static string ConvertEventArgBack(string code, AxType target) =>
+        target.CSharpType switch
+        {
+            "double" => $"(double)({code})",
+            _ => code,
+        };
 
     private void WireOne(StringBuilder sb, string pad, ModuleAst module,
         ProcDecl proc, string target, string winEvent, string vbEvent,

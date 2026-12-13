@@ -11,6 +11,9 @@ namespace VB7.Ide;
 // headless-tested in VB7.IDE.Core.RegisteredCom; this file only
 // turns registry keys into raw rows, tolerating per-key failures
 // (broken registrations are common and must not abort the list).
+// Subkey names are sorted before reading: registry enumeration
+// order is unspecified, and the catalog must not depend on it
+// (list rows appeared to move/vanish between loads).
 // ---------------------------------------------------------------------
 
 internal sealed class WindowsRegisteredComSource : IRegisteredComSource
@@ -44,7 +47,7 @@ internal sealed class WindowsRegisteredComSource : IRegisteredComSource
     {
         using var clsidRoot = root.OpenSubKey("CLSID");
         if (clsidRoot is null) return;
-        foreach (var clsid in clsidRoot.GetSubKeyNames())
+        foreach (var clsid in SortedNames(clsidRoot))
         {
             try
             {
@@ -89,13 +92,13 @@ internal sealed class WindowsRegisteredComSource : IRegisteredComSource
     {
         using var typeLibRoot = root.OpenSubKey("TypeLib");
         if (typeLibRoot is null) return;
-        foreach (var guid in typeLibRoot.GetSubKeyNames())
+        foreach (var guid in SortedNames(typeLibRoot))
         {
             try
             {
                 using var guidKey = typeLibRoot.OpenSubKey(guid);
                 if (guidKey is null) continue;
-                foreach (var version in guidKey.GetSubKeyNames())
+                foreach (var version in SortedNames(guidKey))
                 {
                     using var versionKey = guidKey.OpenSubKey(version);
                     if (versionKey is null) continue;
@@ -118,6 +121,13 @@ internal sealed class WindowsRegisteredComSource : IRegisteredComSource
             {
             }
         }
+    }
+
+    private static string[] SortedNames(RegistryKey key)
+    {
+        var names = key.GetSubKeyNames();
+        Array.Sort(names, StringComparer.OrdinalIgnoreCase);
+        return names;
     }
 
     private static string? SubKeyDefault(RegistryKey? parent, string name)

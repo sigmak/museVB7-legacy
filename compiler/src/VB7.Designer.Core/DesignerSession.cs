@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using VB7.Compiler;
+using VB7.Compiler.ActiveX;
 
 namespace VB7.Designer;
 
@@ -120,6 +121,23 @@ public sealed class DesignerSession
 
     public bool IsCustomNonVisual(FrmControl control) =>
         CustomInfoFor(control) is { IsVisual: false };
+
+    /// <summary>OCX type-library models available to this form
+    /// (from the project's OCX references, read on Windows by
+    /// AxTypeLibReader; set by the IDE shell / ProjectSession).
+    /// Drives real-control hosting on the canvas, inspector rows and
+    /// event stubs. Empty when the form is opened standalone or off
+    /// Windows — OCX controls then render as placeholders with the
+    /// reason, and keep the common property/event rows.</summary>
+    public IReadOnlyList<AxTypeLibrary> ActiveXTypeLibraries { get; set; } =
+        Array.Empty<AxTypeLibrary>();
+
+    public (AxTypeLibrary Library, AxCoClass CoClass)? ActiveXInfoFor(
+        FrmControl control) =>
+        CustomControlType.IsExternalOcxType(control.TypeName) &&
+        !CustomControlType.IsCustom(control.TypeName)
+            ? AxModelLookup.Find(ActiveXTypeLibraries, control.TypeName)
+            : null;
 
     // ---- opening / creating -------------------------------------------
 
@@ -922,6 +940,9 @@ public sealed class DesignerSession
         }
         if (CustomControlType.IsExternalOcxType(control.TypeName))
         {
+            // Real hosting: inspector rows from the type library.
+            if (ActiveXInfoFor(control) is { } model)
+                return ControlCatalog.OcxPropertiesFor(model.CoClass);
             return new[]
             {
                 new PropertyDescriptor("Caption", PropertyKind.Text),
@@ -1352,6 +1373,10 @@ public sealed class DesignerSession
         }
         if (CustomControlType.IsExternalOcxType(control.TypeName))
         {
+            // Real hosting: events + VB6 signatures from the type
+            // library (double-click stub generation uses these).
+            if (ActiveXInfoFor(control) is { } model)
+                return ControlCatalog.OcxEventsFor(model.CoClass);
             // Common events the placeholder actually raises.
             return new[]
             {

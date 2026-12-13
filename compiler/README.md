@@ -1,4 +1,4 @@
-# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1 + .NET 도구상자/Object Inspector 현대화 + 외부 DLL/OCX 참조·커스텀 컨트롤 + 프로그램/폼 아이콘 + Dock/Anchors + 상태 표시줄 인코딩/줄바꿈 + 등록된 COM/OCX 목록)
+# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1 + .NET 도구상자/Object Inspector 현대화 + 외부 DLL/OCX 참조·커스텀 컨트롤 + 프로그램/폼 아이콘 + Dock/Anchors + 상태 표시줄 인코딩/줄바꿈 + 등록된 COM/OCX 목록 + 문서 영역 상태 표시줄/참조 대화상자 안정화 + 실제 ActiveX(OCX) 호스팅)
 
 VB6 소스를 C#으로 생성하고 Roslyn으로 컴파일해, 프레임워크 종속
 작은 exe/dll을 만드는 커맨드 라인 컴파일러다. 전체 계획은
@@ -19,6 +19,9 @@ src/VB7.Compiler.Core/  파서(기존 ANTLR 재사용) → AST → 의미 분석
                         + FrmModel.cs (.frm 디자이너 모델/파서/직렬화,
                           폼 디자이너 3단계 B와 공유)
                         + WinFormsCodeGen.cs (.frm → WinForms 폼 생성)
+                        + ActiveX/ (타입 라이브러리 모델, Windows
+                          ITypeLib 리더, Ax<이름> 래퍼 생성, .frx
+                          속성 가방, PE 비트수/실행 파일 RID 결정)
                         + Deployment.cs (배포 형태 5종, publish 배관)
                         + VersionInfo.cs / PeVersionResource.cs
                           (버전 정보 + exe VERSIONINFO/아이콘 스탬프)
@@ -119,10 +122,14 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   나머지 행 + Null 산술 전파/오류 94)). 스펙 522행 대비 커버리지는
   `CONFORMANCE-COVERAGE.md` 참조.
 - 샘플 10/10 헤드리스 동작 (폼 코드는 `VBControl` 스텁 위에서 실행).
-- WinFormsCheck 26/26: 샘플 .frm 11개 + 합성 폼의 파싱→직렬화→재파싱
+- WinFormsCheck 33/33: 샘플 .frm 11개 + 합성 폼의 파싱→직렬화→재파싱
   왕복 (디자이너 구간 바이트 수준 일치), 샘플 10/10 WinForms 컴파일,
-  전 컨트롤 합성 폼 컴파일, apphost 패치 검증.
-- DesignerCheck 42/42: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+  전 컨트롤 합성 폼 컴파일, apphost 패치 검증,
+  실제 ActiveX 호스팅(픽스처 타입 라이브러리 모델 → 생성 래퍼가
+  VB7.WinForms에 대해 컴파일, 타입 있는 속성/메서드/이벤트 연결,
+  .frx 속성 가방/OleObjectBlob, PE 비트수 + win-x86/win-x64 결정,
+  혼합 비트수 오류, 모델 없을 때 플레이스홀더+경고).
+- DesignerCheck 44/44: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
@@ -130,7 +137,10 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   폼 Icon 행/VB7Icon 왕복·가져오기·누락/깨짐 플레이스홀더·
   레거시 .frx Icon 교체·생성 코드/임베디드 리소스,
   Dock/Anchors(레이아웃 수학 z-order/Fill, 앵커 크기 수학,
-  인스펙터 행/저장/회색 처리, 세션 재배치, .frm 왕복+코드생성).
+  인스펙터 행/저장/회색 처리, 세션 재배치, .frm 왕복+코드생성),
+  도구상자 그룹 순서(Custom이 Standard 바로 아래),
+  OCX 타입 라이브러리 모델 → Object Inspector 행/이벤트 서명/
+  핸들러 스텁.
 - 크기 (프레임워크 종속): exe(apphost+버전+기본 아이콘 리소스)
   198,144 bytes, Calculator dll 8,192 bytes,
   `VB7.Runtime.dll` 58,368 bytes, `VB7.WinForms.dll`
@@ -143,7 +153,7 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다.
-- IdeCheck 54/54: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+- IdeCheck 57/57: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
@@ -165,7 +175,9 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   보존+명시적 변환, 새 파일 기본값), 캐럿 수학(탭 스톱 포함)과
   상태 표시줄 세그먼트, 등록된 COM 카탈로그(컨트롤 판정/비트수
   병합/검색 필터/건너뜀)와 등록 항목 추가(Object=/Reference=
-  줄, 중복 방지, .vbp 왕복).
+  줄, 중복 방지, .vbp 왕복), 참조 대화상자 스테이징(탭 전환/
+  필터에도 체크 유지, 재열기 미리 채움, OK 원자 적용/Cancel
+  무변경, 도구상자 반영·영속·제거 전 구간).
 - IDE 크기 (win-x64 프레임워크 종속 퍼블리시): 폴더 전체
   11,224,979 bytes/16개 파일, 대부분 Roslyn(9,727,568 bytes).
   5단계에서 Release PDB를 제거했다 (11,600,519/23개에서 감소).
@@ -266,15 +278,19 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
 - **IDE 셸** (`VB7.IDE`): 프로젝트 탐색기(Forms/Modules/Classes,
   더티 *, 시작 폼 ▶, 컨텍스트 메뉴), 문서 탭(폼은 디자인/코드 탭
   F7/Shift+F7 전환), 오른쪽 Toolbox+Object Inspector(항상 표시, View에서 토글),
-  하단 출력/오류 목록(더블클릭으로 파일/줄 점프), 상태 표시줄.
+  하단 출력/오류 목록(더블클릭으로 파일/줄 점프), 문서 탭 하단
+  문서 상태 표시줄 + IDE 상태 표시줄(메시지/Git).
 - **코드 편집기**: 자체 RichTextBox 편집기 (무거운 편집기 의존성
   없음 — AvalonEdit은 WPF 전용, ScintillaNET은 네이티브 dll).
   구문 강조(키워드/문자열/주석/숫자), 줄 번호 거터, Tab 들여쓰기·
   자동 들여쓰기, 찾기/바꾸기(Ctrl+F/H), 줄 이동(Ctrl+G),
   개체/프로시저 드롭다운(VB6/델파이식 — 이벤트 선택 시 핸들러 스텁
   생성 후 점프). 디자이너 더블클릭도 같은 경로로 코드 탭에 점프한다.
-- **상태 표시줄** (VS Code식 세그먼트): 오른쪽에 Git 브랜치/변경
-  수, `Ln x, Col y`(선택 시 `(n selected)`, 열은 탭 스톱 4 기준
+- **상태 표시줄**: 문서 정보는 IDE 전체 바가 아니라 폼/코드 탭
+  영역 하단의 문서 상태 표시줄에 있다 (왼쪽 문서 이름, 오른쪽
+  VS Code식 세그먼트). IDE 전체 바에는 메시지+Git 브랜치/변경
+  수만 남는다. 문서 바 세그먼트: `Ln x, Col y`(선택 시
+  `(n selected)`, 열은 탭 스톱 4 기준
   시각 열), Insert/Overwrite(Insert 키 토글, 실제로 덮어쓰기
   동작; 세그먼트 클릭으로도 토글), 줄바꿈 CRLF/LF, 인코딩
   (UTF-8/UTF-8 BOM/ANSI (CP949)/UTF-16), 언어 VB6가 표시되고
@@ -444,7 +460,11 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   **.NET** (dll 찾아보기 → 어셈블리 이름/버전/타입 수 표시,
   WinForms 컨트롤 체크 → 도구상자 Custom 그룹), **COM / OCX**
   (아래 등록 목록 + 파일 찾아보기), **Current** (현재 참조
-  목록/제거).
+  목록/제거). 대화상자는 스테이징 방식이다: 탭을 오가거나
+  검색/필터로 목록이 다시 그려져도 체크가 유지되고, 다시 열면
+  이미 설정된 .NET/OCX가 미리 채워져 체크된 상태로 보인다.
+  OK에서 한 번에 적용되고 Cancel은 프로젝트를 건드리지 않는다
+  (체크 해제도 OK에서 제거로 적용).
 - **등록된 COM/OCX 목록**: COM / OCX 탭이 Windows 레지스트리
   (HKCR CLSID/TypeLib)를 32비트(WOW6432Node, 대부분의 OCX가
   여기 있다)와 64비트 뷰 모두에서 읽어 VB6 Components 대화상자
@@ -491,16 +511,59 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
 
   허용 목록은 `System.*` + 명시적으로 참조한 어셈블리의 타입이다.
   Make 시 참조 dll이 `bin/`에 함께 복사된다.
-- OCX/COM: **실제 ActiveX 호스팅(AxHost)은 아직 없다.** 등록 +
-  도구상자 항목 + 이름이 적힌 플레이스홀더 렌더링/컴파일까지다.
-  공통 속성(Caption/Enabled/Visible/위치·크기 twips)과 공통
-  이벤트(Click 등)는 동작하고, OCX 전용 속성/이벤트는 생성 코드
-  주석으로 "not mapped/not wired"가 남는다 (조용히 버리지 않는다).
-  VB6 폼의 `Begin MSFlexGridLib.MSFlexGrid ...` 같은 기존 OCX
-  블록도 같은 플레이스홀더로 컴파일된다. 실제 호스팅에는 Windows에서
-  등록된 OCX + AxImp/tlbimp 상호운용 어셈블리 생성 + AxHost
-  호스팅 + 타입 라이브러리 파싱(실제 컨트롤/속성/이벤트 목록)이
-  남아 있다.
+- OCX/COM **실제 ActiveX 호스팅** (2026-12-13): 참조한 .ocx의
+  타입 라이브러리를 Windows에서 COM ITypeLib API로 직접 읽어
+  (AxImp/tlbimp 상호운용 어셈블리 없음) coclass/기본 인터페이스
+  속성·메서드/이벤트 인터페이스를 모델로 만들고, 컨트롤마다
+  `Ax<이름>` 래퍼 C#를 생성해 obj/의 생성 코드에 함께 넣는다
+  (publish 배포 형태도 같은 코드를 다시 컴파일한다). 래퍼는
+  `VB7.WinForms.VbAxHost`(AxHost + IDispatch 늦은 바인딩,
+  GetIDsOfNames/Invoke + 수동 VARIANT 마샬링, IConnectionPoint
+  이벤트 싱크) 위의 얇은 타입 있는 파사드다: 코드에서
+  `grid.Rows = 5`, `grid.TextMatrix(0, 0) = "이름"`,
+  `grid.AddItem "Alpha"`가 그대로 컴파일되고, `grid_Click`,
+  `grid_BeforeEdit(Row, Cancel)` 같은 OCX 이벤트가 타입 있는
+  래퍼 이벤트로 연결된다(ByRef Cancel 되돌림 포함). .frm의 OCX
+  속성은 파사드로 대입되고, BeginProperty Font는 StdFont로,
+  .frx OleObjectBlob은 IPersistStreamInit으로 컨트롤에 로드된다
+  (VB7 속성 가방 형식의 .frx 블롭은 타입 있는 대입으로 풀린다.
+  Picture 등 불투명 블롭은 문서화된 제한으로 주석이 남는다).
+  디자이너 캔버스도 모델이 있고 등록돼 있고 비트수가 맞으면
+  실제 컨트롤을 그린다. Object Inspector에는 타입 라이브러리의
+  속성(OLE_COLOR는 색상 행, IFontDisp는 폰트 행, 인덱스 속성은
+  코드 전용)과 이벤트 서명이 뜨고, 더블클릭 스텁이 그 서명을
+  쓴다. 도구상자 Custom 그룹에는 coclass마다 항목이 생긴다.
+- **비트수 결정 (명시적)**: 대부분의 레거시 OCX는 32비트이고
+  64비트 프로세스는 32비트 OCX를 인프로세스로 호스팅할 수 없다.
+  32비트 OCX를 쓰는 프로젝트의 만든 exe는 **win-x86**을
+  타깃한다(framework apphost 템플릿 win-x86, publish는
+  `-r win-x86`, deps.json도 win-x86; 대상 PC에는 32비트
+  .NET 10 Desktop Runtime 필요). 64비트 OCX만 쓰면 win-x64,
+  32+64 혼합은 명확한 컴파일 오류다. 비트수를 알 수 없으면
+  32비트로 가정하고 그 사실을 빌드 출력에 적는다. 디자이너는
+  IDE 프로세스 비트수가 OCX와 맞을 때만 실제 컨트롤을 그리고,
+  아니면 이유와 안내 배너가 있는 플레이스홀더를 그린다
+  (32비트 OCX 작업에는 IDE를 win-x86으로 퍼블리시/실행 권장.
+  64비트 커스텀 .NET 컨트롤은 64비트 IDE에서 그대로 동작한다.
+  VB7이 IDE 비트수를 몰래 바꾸지 않는다). framework Make에
+  win-x86 apphost 팩이 없으면 `dotnet publish -r win-x86`을 한 번
+  돌려 NuGet 캐시에 받으라는 명확한 오류가 난다
+  (`VB7_APPHOST_X86`로 템플릿 직접 지정도 가능).
+- **폴백**: 타입 라이브러리 모델이 없으면(참조/파일 없음,
+  Windows가 아닌 곳에서 빌드) OCX 컨트롤은 이름+이유가 적힌
+  플레이스홀더로 렌더링/컴파일되고 빌드 경고가 남는다(조용히
+  넘어가지 않는다). 단, OCX 전용 멤버를 쓰는 코드는 모델이
+  있어야 컴파일된다(플레이스홀더는 공통 표면만 있다). 실행
+  시점에 OCX가 등록돼 있지 않거나 비트수가 다르면 CLSID와
+  해결법(regsvr32, win-x86)을 적은 명확한 오류로 멈춘다.
+  배포 시 OCX 등록은 대상 PC에서 해야 한다(VB6과 동일;
+  regsvr32, 32비트 OCX는 SysWOW64의 regsvr32).
+- 헤드리스 증명 범위: 모델→래퍼 생성/컴파일, 코드 생성 연결,
+  .frx 가방 왕복, PE 비트수, RID 결정, 인스펙터 행은 픽스처로
+  Linux에서 테스트된다. 타입 라이브러리 리더와 실제 OCX
+  호스팅(AxHost 활성화, 이벤트 싱크, OleObjectBlob 로드)은
+  Windows + 실제 등록 OCX에서만 확인할 수 있다
+  (`WINDOWS-CHECKLIST.md`의 ActiveX 항목).
 - 어셈블리 탐색은 메타데이터만 읽는다 (로드/실행 없음). 그래서
   네이티브 dll/ocx를 .NET 탭에서 고르면 명확한 오류가 나고,
   깨진 dll을 둘러보는 것만으로 코드가 실행되지 않는다.
@@ -562,9 +625,13 @@ exe와 폼 창에 아이콘이 항상 표시되고, 설정이 없어도 빈/
 - IDE 편집기는 v1이다: 코드 접기/완성/미니맵/전체 파일 찾기 없음,
   현재 줄 표시는 거터만, 자동 들여쓰기는 기본 수준. 오류 목록에서
   `.frm` 디자이너 구간 오류와 생성 `.cs` 오류는 점프할 문서가 없다.
-- `.frx` 바이너리(디자인 타임 Picture/Icon/List 항목)는 읽지 않는다.
-  생성 코드에 주석으로 남고, 런타임 `LoadPicture`는 동작한다.
-  아이콘은 VB7Icon(.ico 파일) 방식으로 지원한다 (위 참조).
+- `.frx` 바이너리: OCX OleObjectBlob은 실제 컨트롤에 로드되고
+  VB7 속성 가방 블롭은 타입 있는 대입으로 풀리지만, Picture/Icon/
+  List 같은 불투명 블롭은 읽지 않는다(생성 코드 주석, 런타임
+  `LoadPicture`는 동작). 아이콘은 VB7Icon(.ico 파일) 방식으로
+  지원한다 (위 참조). VB6 .frx 블롭 형식은 컨트롤별 비공개
+  형식이라 VB7 가방 형식이 VB6과 바이트 호환이라고 주장하지
+  않는다.
 - DataGrid는 기본만: 배열 DataSource 복사 바인딩, Row/Col/Text,
   AddItem/RemoveItem/Clear. ADO/Recordset, Columns 컬렉션 없음.
 - Shape 둥근 모서리/해치 FillStyle, Line DrawMode, ListBox
@@ -578,5 +645,7 @@ exe와 폼 창에 아이콘이 항상 표시되고, 설정이 없어도 빈/
 - `Format` 부분집합, `Len` 저장 크기 의미, `CLng` Int32 범위,
   배열 2차원까지, UDT 필드 스칼라만, 이름 있는 인자 미지원.
 - `Class_Terminate` 자동 호출 없음. `Dim As New` 즉시 생성.
-- OCX/COM 실제 호스팅(AxHost) 없음: 플레이스홀더까지다 (위 참조).
+- OCX 실제 호스팅은 Windows 검증이 남아 있다(타입 라이브러리
+  리더, AxHost 활성화/이벤트, win-x86 exe 실행). 모델이 없는
+  빌드에서는 플레이스홀더 폴백이다 (위 참조).
 - 범위 밖 문장/컨트롤은 조용히 틀리게 생성하지 않고 컴파일 오류를 낸다.

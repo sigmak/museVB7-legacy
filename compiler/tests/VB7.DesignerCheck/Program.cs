@@ -1,4 +1,5 @@
 using VB7.Compiler;
+using VB7.Compiler.ActiveX;
 using VB7.Designer;
 
 // Roadmap phase 3B acceptance check (headless designer core; the
@@ -1648,6 +1649,140 @@ Check("dock/anchors .frm round-trip + WinForms codegen", () =>
     Assert(result.Dll.Length > 0, "dock/anchor form compiles");
 });
 
+
+
+Check("palette: Custom group right after Standard, entries kept", () =>
+{
+    var custom = new[]
+    {
+        PaletteItem.ForOcx("MSFlexGrid"),
+        new PaletteItem("VB7Ext.AcmeControls.Acme.Controls.Gauge",
+            "Gauge", ControlCatalog.CustomGroup, "Gauge", 2415, 1215,
+            "AcmeControls", "Acme.Controls.Gauge"),
+    };
+    var ordered = ControlCatalog.OrderedPaletteItems(custom);
+    var groups = ordered.Select(i => i.Group).Distinct().ToList();
+    Assert(groups.SequenceEqual(new[]
+        {
+            ControlCatalog.StandardGroup, ControlCatalog.CustomGroup,
+            ControlCatalog.AdditionalGroup, ControlCatalog.NetGroup,
+            ControlCatalog.DialogsGroup,
+        }),
+        "group order Standard, Custom, Additional, .NET, Dialogs: " +
+        string.Join(",", groups));
+    var customItems = ordered
+        .Where(i => i.Group == ControlCatalog.CustomGroup).ToList();
+    Assert(customItems.Count == 2 &&
+           customItems[0].DisplayName == "MSFlexGrid" &&
+           customItems[1].DisplayName == "Gauge",
+        "custom entries present in order");
+    Assert(ControlCatalog.OrderedPaletteItems(
+               Array.Empty<PaletteItem>()).Count ==
+           ControlCatalog.Palette.Count,
+        "no custom items: built-in palette unchanged");
+});
+
+
+
+// ---- real ActiveX hosting: inspector rows/events from the model -------
+//
+// Fixture type-library model (the Windows reader fills the same
+// model from a real .ocx). With the model, the Object Inspector
+// shows the OCX's own properties/events; without it, the common
+// placeholder rows (checked above) remain.
+
+Check("activex: inspector rows + event stubs from type library", () =>
+{
+    var library = new AxTypeLibrary("MSFlexGridLib",
+        Bitness: AxBitness.X86,
+        CoClasses: new[]
+        {
+            new AxCoClass("MSFlexGrid",
+                Guid.Parse("{6266D3A0-531B-11CF-91F6-C2863C385E30}"),
+                Properties: new[]
+                {
+                    new AxProperty("Rows", 13, AxType.Long),
+                    new AxProperty("Text", 0, AxType.String),
+                    new AxProperty("TextMatrix", 31, AxType.String,
+                        IndexParameters: new[]
+                        {
+                            new AxParameter("Row", AxType.Long),
+                            new AxParameter("Col", AxType.Long),
+                        }),
+                    new AxProperty("BackColor", -501,
+                        new AxType(AxVarType.UInt32, "OLE_COLOR")),
+                    new AxProperty("Font", -512,
+                        new AxType(AxVarType.Dispatch, "IFontDisp")),
+                },
+                Events: new[]
+                {
+                    new AxEvent("Click", -600, IsDefault: true),
+                    new AxEvent("RowColChange", 69),
+                    new AxEvent("BeforeEdit", 70, new[]
+                    {
+                        new AxParameter("Row", AxType.Long),
+                        new AxParameter("Cancel",
+                            new AxType(AxVarType.Boolean,
+                                ByRef: true)),
+                    }),
+                }),
+        });
+    var session = DesignerSession.NewForm();
+    session.ActiveXTypeLibraries = new[] { library };
+    var grid = session.AddControl(
+        PaletteItem.ForOcx(library.Classes[0]),
+        left: 240, top: 240);
+    Assert(grid.TypeName == "VB7Ocx.MSFlexGrid", "OCX frm type");
+    Assert(session.ActiveXInfoFor(grid) is not null,
+        "model matched by coclass name");
+    var rows = session.GetPropertyRows(grid);
+    Assert(rows.Any(r => r.Descriptor.Name == "Rows" &&
+           r.Descriptor.Kind == PropertyKind.Integer &&
+           r.Descriptor.Category == "OCX"),
+        "inspector shows OCX property from type library");
+    Assert(rows.Any(r => r.Descriptor.Name == "BackColor" &&
+           r.Descriptor.Kind == PropertyKind.Color),
+        "OLE_COLOR property is a color row");
+    Assert(rows.Any(r => r.Descriptor.Name == "Font" &&
+           r.Descriptor.Kind == PropertyKind.Font),
+        "IFontDisp property is a font row");
+    Assert(!rows.Any(r => r.Descriptor.Name == "TextMatrix"),
+        "indexed property is code-only, not an inspector row");
+    Assert(rows.Any(r => r.Descriptor.Name == "Dock") &&
+           rows.Any(r => r.Descriptor.Name == "Anchors"),
+        "Dock/Anchors rows still present");
+    session.SetPropertyFromText(grid, "Rows", "7");
+    Assert(grid.GetInt("Rows") == 7,
+        "OCX property edits into the .frm model");
+
+    var events = session.GetEventRows(grid);
+    Assert(events.Any(r => r.Descriptor.Name == "RowColChange"),
+        "OCX event in Events tab");
+    var beforeEdit = events.First(
+        r => r.Descriptor.Name == "BeforeEdit");
+    Assert(beforeEdit.Descriptor.Parameters ==
+           "Row As Long, ByRef Cancel As Boolean",
+        "event signature from type library: " +
+        beforeEdit.Descriptor.Parameters);
+    var handler = session.EnsureHandler(grid, "BeforeEdit");
+    Assert(handler == "MSFlexGrid1_BeforeEdit" &&
+           session.Document.Code.Contains(
+               "Private Sub MSFlexGrid1_BeforeEdit(" +
+               "Row As Long, ByRef Cancel As Boolean)"),
+        "handler stub carries the OCX signature");
+    var click = events.First(r => r.Descriptor.Name == "Click");
+    Assert(click.Descriptor.IsDefault, "default event marked");
+
+    // Model -> inspector rows directly (catalog level).
+    var catalogRows = ControlCatalog.OcxPropertiesFor(
+        library.Classes[0]);
+    Assert(catalogRows.Any(r => r.Name == "Text"),
+        "catalog OCX rows include Text");
+    var catalogEvents = ControlCatalog.OcxEventsFor(
+        library.Classes[0]);
+    Assert(catalogEvents.Any(e => e.Name == "GotFocus"),
+        "common host events appended");
+});
 
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
