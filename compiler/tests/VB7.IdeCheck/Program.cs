@@ -3268,7 +3268,9 @@ Check("ocx: x86 IDE relaunch plan matrix", () =>
             "src/VB7.IDE/VB7.IDE.csproj", StringComparison.Ordinal);
     plan = OcxIdeRelaunch.Plan(new[] { AxBitness.X86 },
         AxBitness.X64, @"C:\src\compiler\src\VB7.IDE\bin\Release",
-        SourceExists, _ => null);
+        SourceExists, _ => null,
+        dotnetHostPath: @"C:\Program Files (x86)\dotnet\dotnet.exe",
+        dotnetHostChecked: true);
     Assert(plan.Action == OcxRelaunchAction.PublishThenRelaunch &&
            plan.PublishCommand is not null &&
            plan.PublishCommand.Contains("-r win-x86"),
@@ -3287,6 +3289,132 @@ Check("ocx: x86 IDE relaunch plan matrix", () =>
     Assert(plan.Action == OcxRelaunchAction.Relaunch &&
            plan.IdeExePath == @"D:\ide86\VB7.IDE.exe",
         "VB7_IDE_X86 override");
+});
+
+Check("ocx: x86 publish needs no apphost pack, cache reused", () =>
+{
+    // 2026-12-13 user test: publish failed after a long silent
+    // wait. Root cause class: default apphost forces restore to
+    // download Microsoft.NETCore.App.Host.win-x86 from NuGet.
+    var args = OcxIdeRelaunch.PublishArguments(
+        @"D:\src\VB7.IDE.csproj", "win-x86", @"C:\cache\win-x86");
+    Assert(args.Contains("-p:UseAppHost=false") &&
+           args.Contains("-r") && args.Contains("win-x86") &&
+           args.Contains("--self-contained"),
+        "publish args: no apphost, framework-dependent win-x86");
+    var command = OcxIdeRelaunch.PublishCommand(
+        @"D:\my src\VB7.IDE.csproj", "win-x86",
+        @"C:\cache dir\win-x86");
+    Assert(command.Contains("\"D:\\my src\\VB7.IDE.csproj\"") &&
+           command.Contains("-p:UseAppHost=false"),
+        "displayed command quotes paths, matches arguments");
+
+    var host = @"C:\Program Files (x86)\dotnet\dotnet.exe";
+    bool SourceExists(string path) =>
+        path.Replace('\\', '/').EndsWith(
+            "src/VB7.IDE/VB7.IDE.csproj", StringComparison.Ordinal);
+    var cache = @"C:\Users\u\AppData\Local\VB7\ide-cache";
+    var exeDir =
+        @"D:\src\compiler\src\VB7.IDE\bin\Debug\net10.0-windows\";
+
+    // Publish output goes to the per-user cache, never inside
+    // the running IDE folder (trailing-separator parent bug).
+    var plan = OcxIdeRelaunch.Plan(new[] { AxBitness.X86 },
+        AxBitness.X64, exeDir, SourceExists, _ => null,
+        cacheDirectory: cache,
+        dotnetHostPath: host, dotnetHostChecked: true);
+    Assert(plan.Action == OcxRelaunchAction.PublishThenRelaunch &&
+           plan.PublishOutputDirectory ==
+               Path.Combine(cache, "win-x86") &&
+           plan.IdeExePath is not null &&
+           plan.IdeExePath.EndsWith("VB7.IDE.dll") &&
+           plan.LaunchViaDotnetHost &&
+           plan.DotnetHostPath == host,
+        "publish to cache, launch dll via x86 dotnet host");
+
+    // Fresh cache: relaunch directly, no republish.
+    var now = DateTime.UtcNow;
+    bool CacheExists(string path) => SourceExists(path) ||
+        path.Replace('\\', '/').EndsWith(
+            "ide-cache/win-x86/VB7.IDE.dll",
+            StringComparison.Ordinal);
+    plan = OcxIdeRelaunch.Plan(new[] { AxBitness.X86 },
+        AxBitness.X64, exeDir, CacheExists, _ => null,
+        cacheDirectory: cache,
+        fileLastWriteTimeUtc: _ => now,
+        newestSourceTimeUtc: now.AddHours(-1),
+        dotnetHostPath: host, dotnetHostChecked: true);
+    Assert(plan.Action == OcxRelaunchAction.Relaunch &&
+           plan.PublishCommand is null &&
+           plan.LaunchViaDotnetHost,
+        "fresh cache -> relaunch without publish");
+
+    // Stale cache (IDE rebuilt since): publish again.
+    plan = OcxIdeRelaunch.Plan(new[] { AxBitness.X86 },
+        AxBitness.X64, exeDir, CacheExists, _ => null,
+        cacheDirectory: cache,
+        fileLastWriteTimeUtc: _ => now.AddHours(-2),
+        newestSourceTimeUtc: now,
+        dotnetHostPath: host, dotnetHostChecked: true);
+    Assert(plan.Action == OcxRelaunchAction.PublishThenRelaunch,
+        "stale cache -> republish");
+    Assert(!OcxIdeRelaunch.IsCacheFresh(null, now) &&
+           OcxIdeRelaunch.IsCacheFresh(now, null, now.AddHours(-1)) &&
+           !OcxIdeRelaunch.IsCacheFresh(now, now.AddMinutes(1)),
+        "cache freshness matrix");
+
+    // No 32-bit runtime/host: immediate instructions naming the
+    // missing piece, no publish attempt.
+    plan = OcxIdeRelaunch.Plan(new[] { AxBitness.X86 },
+        AxBitness.X64, exeDir, SourceExists, _ => null,
+        cacheDirectory: cache,
+        dotnetHostPath: null, dotnetHostChecked: true);
+    Assert(plan.Action == OcxRelaunchAction.ShowInstructions &&
+           plan.Message.Contains("32비트 .NET 10 Desktop Runtime") &&
+           plan.Message.Contains("dotnet.microsoft.com") &&
+           plan.Message.Contains(@"Program Files (x86)"),
+        "missing x86 runtime -> install instructions");
+
+    // Host discovery: env override and ProgramFiles(x86).
+    Assert(OcxIdeRelaunch.FindDotnetHost("win-x86",
+               p => p == @"E:\dotnet86\dotnet.exe",
+               name => name == "VB7_DOTNET_X86"
+                   ? @"E:\dotnet86\dotnet.exe" : null) ==
+           @"E:\dotnet86\dotnet.exe", "VB7_DOTNET_X86 override");
+    Assert(OcxIdeRelaunch.FindDotnetHost("win-x86",
+               p => p.Replace('\\', '/').EndsWith(
+                   "dotnet/dotnet.exe", StringComparison.Ordinal),
+               name => name == "ProgramFiles(x86)"
+                   ? @"C:\Program Files (x86)" : null) is not null,
+        "ProgramFiles(x86) host found");
+});
+
+Check("ocx: publish failure shows dotnet error tail", () =>
+{
+    var output = string.Join("\n",
+        Enumerable.Range(1, 60).Select(i => $"  Restoring {i}")) +
+        "\nerror NU1301: Unable to load the service index for " +
+        "source https://api.nuget.org/v3/index.json.\n" +
+        "  Failed to restore VB7.IDE.csproj";
+    var tail = OcxIdeRelaunch.ErrorTail(output);
+    Assert(tail.Contains("NU1301") &&
+           !tail.Contains("Restoring 1\n"),
+        "error lines picked over restore noise");
+    var message = OcxIdeRelaunch.PublishFailureMessage(
+        "win-x86", "dotnet publish x -r win-x86", 1, output);
+    Assert(message.Contains("NU1301") &&
+           message.Contains("종료 코드 1") &&
+           message.Contains("dotnet publish x") &&
+           message.Contains("32비트 .NET 10 Desktop Runtime"),
+        "failure dialog: tail + command + exit + hint");
+    Assert(OcxIdeRelaunch.ErrorTail("") == "(dotnet 출력 없음)",
+        "empty output placeholder");
+    var longTail = OcxIdeRelaunch.ErrorTail(
+        string.Join("\n", Enumerable.Range(1, 500)
+            .Select(i => "line " + i + new string('x', 80))));
+    Assert(longTail.Length <= 3600 &&
+           longTail.Contains("line 500"),
+        "tail bounded, keeps the end");
 });
 
 Check("ocx: made-exe RID for 32-bit OCX project is win-x86", () =>

@@ -232,6 +232,15 @@ SysWOW64의 regsvr32). 32비트 .NET 10 Desktop Runtime을
       열지 묻고, 예를 누르면 같은 프로젝트가 x86 IDE에서 열린다
       (저장 안 한 변경이 있으면 먼저 묻는다). Project 메뉴의
       "32비트 OCX용 x86 IDE로 다시 시작…"으로도 된다
+- [ ] 소스 트리에서 재시작을 누르면 진행 대화상자가 즉시 뜨고
+      publish 로그가 실시간으로 흐른다(무반응 아님). 취소하면
+      publish가 멈추고 취소 안내가 뜬다. 성공하면
+      `%LOCALAPPDATA%\VB7\ide-cache\win-x86`에 캐시되어
+      두 번째 클릭은 publish 없이 바로 x86 IDE가 열린다
+- [ ] 32비트 .NET 10 Desktop Runtime이 없으면 publish 전에
+      설치 안내(다운로드 주소 포함)가 뜬다. publish가 실패하면
+      (예: NuGet 차단) dotnet 오류 꼬리가 대화상자에 그대로
+      보이고 전체 로그는 Output 패널에 남는다
 - [ ] OCX 등록을 해제하고 실행하면 CLSID와 regsvr32 안내가 든
       명확한 오류가 난다(조용한 빈 화면 아님). 디자이너에서는
       이유 적힌 플레이스홀더가 뜨고 죽지 않는다

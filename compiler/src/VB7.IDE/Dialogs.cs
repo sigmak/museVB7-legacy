@@ -1705,3 +1705,112 @@ internal sealed class AddReferenceDialog : Form
         RefreshComList();
     }
 }
+
+/// <summary>Modal progress for the on-demand other-bitness IDE
+/// publish (2026-12-13 user test: the menu click looked dead for
+/// minutes while dotnet publish ran invisibly, then failed with
+/// the error hidden in the Output panel). Shows immediately,
+/// streams dotnet output live, and can cancel (kills the publish
+/// process tree). The caller runs the publish as a task and
+/// closes this dialog when it finishes.</summary>
+internal sealed class PublishProgressDialog : Form
+{
+    private readonly TextBox _log = new();
+    private readonly Label _status = new();
+    private bool _finished;
+
+    public event EventHandler? CancelRequested;
+
+    public PublishProgressDialog(string runtimeId, string command)
+    {
+        Text = $"VB7 IDE — {runtimeId} IDE 빌드 중";
+        Font = Theme.Ui;
+        BackColor = Theme.Surface;
+        Size = new Size(720, 440);
+        MinimumSize = new Size(560, 340);
+        StartPosition = FormStartPosition.CenterParent;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        // Closing the window means cancel, not "keep publishing
+        // invisibly".
+        FormClosing += (_, e) =>
+        {
+            if (_finished) return;
+            e.Cancel = true;
+            CancelRequested?.Invoke(this, EventArgs.Empty);
+            _status.Text = "취소 중…";
+        };
+
+        _status.Text =
+            $"{runtimeId} IDE를 publish하는 중입니다. " +
+            "처음 한 번만 시간이 걸리고, 다음부터는 캐시를 " +
+            "재사용합니다.";
+        _status.Font = Theme.Ui;
+        _status.ForeColor = Theme.Text;
+        _status.Dock = DockStyle.Top;
+        _status.Height = 40;
+        _status.Padding = new Padding(12, 8, 12, 0);
+
+        var progress = new ProgressBar
+        {
+            Dock = DockStyle.Top,
+            Height = 14,
+            Style = ProgressBarStyle.Marquee,
+            MarqueeAnimationSpeed = 30,
+        };
+
+        var commandLabel = new Label
+        {
+            Text = command,
+            Font = Theme.Mono,
+            ForeColor = Theme.Muted,
+            Dock = DockStyle.Top,
+            Height = 34,
+            Padding = new Padding(12, 4, 12, 0),
+            AutoEllipsis = true,
+        };
+
+        _log.Multiline = true;
+        _log.ReadOnly = true;
+        _log.ScrollBars = ScrollBars.Both;
+        _log.WordWrap = false;
+        _log.Font = Theme.Mono;
+        _log.BorderStyle = BorderStyle.None;
+        _log.Dock = DockStyle.Fill;
+
+        var cancel = DialogHelpers.MakeButton("취소");
+        cancel.Click += (_, _) =>
+        {
+            CancelRequested?.Invoke(this, EventArgs.Empty);
+            _status.Text = "취소 중…";
+            cancel.Enabled = false;
+        };
+
+        Controls.Add(_log);
+        Controls.Add(DialogHelpers.ButtonBar(cancel));
+        Controls.Add(commandLabel);
+        Controls.Add(progress);
+        Controls.Add(_status);
+    }
+
+    public void AppendLog(string line)
+    {
+        if (_finished || IsDisposed) return;
+        _log.AppendText(line + "\r\n");
+        _log.SelectionStart = _log.TextLength;
+        _log.ScrollToCaret();
+    }
+
+    /// <summary>Called by the publish task (any thread) when it is
+    /// done: allow closing and close.</summary>
+    public void CloseFromWorker()
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(CloseFromWorker);
+            return;
+        }
+        _finished = true;
+        Close();
+    }
+}
