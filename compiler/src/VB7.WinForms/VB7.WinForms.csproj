@@ -15,4 +15,16 @@
   <ItemGroup>
     <ProjectReference Include="..\VB7.Runtime\VB7.Runtime.csproj" />
   </ItemGroup>
+  <!-- OCX activation diagnosis shared with Compiler.Core (single
+       source, internal here): made programs must not drag in the
+       compiler/Roslyn just to explain a failed OCX creation. -->
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);VB7_LINKED_INTERNAL</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\VB7.Compiler.Core\ActiveX\PeBitness.cs"
+             Link="ActiveX\PeBitness.cs" />
+    <Compile Include="..\VB7.Compiler.Core\ActiveX\AxActivation.cs"
+             Link="ActiveX\AxActivation.cs" />
+  </ItemGroup>
 </Project>
