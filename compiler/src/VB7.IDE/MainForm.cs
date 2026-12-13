@@ -91,6 +91,7 @@ internal sealed class MainForm : Form
     private ToolStripMenuItem? _snapMenuItem;
     private ToolStripMenuItem? _toolboxMenuItem;
     private string? _ocxRelaunchOfferedFor;
+    private bool _ocxRelaunchBusy;
 
     private readonly BuildService _buildService = new();
     private readonly RecentProjects _recent =
@@ -665,16 +666,55 @@ internal sealed class MainForm : Form
             _ = RelaunchForOcxAsync(manual: false);
     }
 
-    private OcxRelaunchPlan CurrentOcxRelaunchPlan() =>
-        _project is null
-            ? OcxRelaunchPlan.None
-            : OcxIdeRelaunch.Plan(
-                _project.OcxReferenceBitnesses(),
-                PeBitness.CurrentProcess,
-                AppContext.BaseDirectory);
+    private OcxRelaunchPlan CurrentOcxRelaunchPlan()
+    {
+        if (_project is null) return OcxRelaunchPlan.None;
+        var needed = OcxIdeRelaunch.NeededIdeBitness(
+            _project.OcxReferenceBitnesses());
+        var rid = needed == AxBitness.X86 ? "win-x86" : "win-x64";
+        // Cache freshness stamp: when this IDE build was produced.
+        // A cached other-bitness IDE older than the running build
+        // is republished instead of launched stale.
+        var ownDll = Path.Combine(AppContext.BaseDirectory,
+            "VB7.IDE.dll");
+        DateTime? ownTime = File.Exists(ownDll)
+            ? File.GetLastWriteTimeUtc(ownDll) : null;
+        return OcxIdeRelaunch.Plan(
+            _project.OcxReferenceBitnesses(),
+            PeBitness.CurrentProcess,
+            AppContext.BaseDirectory,
+            cacheDirectory: OcxIdeRelaunch.DefaultCacheDirectory(),
+            newestSourceTimeUtc: ownTime,
+            dotnetHostPath: OcxIdeRelaunch.FindDotnetHost(rid),
+            dotnetHostChecked: true);
+    }
 
+    private void LogRelaunch(string message)
+    {
+        ShowOutputPanel(true);
+        _outputTabs.SelectedIndex = 0;
+        _output.AppendText($"> {message}\r\n");
+        _output.SelectionStart = _output.TextLength;
+        _output.ScrollToCaret();
+        SetStatus(message);
+    }
+
+    // Every click must produce visible feedback (2026-12-13 user
+    // test: menu click looked dead while publish ran silently,
+    // then failed with the real error hidden in the Output
+    // panel). Log immediately, show a progress dialog while
+    // publishing, and put the dotnet error tail in the failure
+    // dialog itself.
     private async Task RelaunchForOcxAsync(bool manual)
     {
+        if (_ocxRelaunchBusy)
+        {
+            MessageBox.Show(this,
+                "x86 IDE 재시작이 이미 진행 중입니다.",
+                "VB7 IDE", MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
         if (_project is null)
         {
             if (manual)
@@ -686,45 +726,151 @@ internal sealed class MainForm : Form
                     MessageBoxIcon.Information);
             return;
         }
-        var plan = CurrentOcxRelaunchPlan();
-        if (plan.Action == OcxRelaunchAction.None)
-        {
-            if (manual)
-                MessageBox.Show(this,
-                    "이 프로젝트는 현재 IDE 비트수와 다른 OCX를 " +
-                    "참조하지 않습니다. 다시 시작할 필요가 없습니다.",
-                    "VB7 IDE", MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
-            return;
-        }
-        if (plan.Action == OcxRelaunchAction.ShowInstructions)
-        {
-            MessageBox.Show(this, plan.Message, "VB7 IDE",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-        if (!ConfirmDiscardIfDirty()) return;
-
-        if (plan.Action == OcxRelaunchAction.PublishThenRelaunch)
-        {
-            SetStatus("x86 IDE를 빌드하는 중… (처음 한 번만)");
-            var published = await PublishIdeAsync(plan);
-            if (!published) return;
-        }
+        _ocxRelaunchBusy = true;
         try
         {
-            Process.Start(new ProcessStartInfo
+            LogRelaunch("다른 비트수 IDE로 다시 시작 확인 중…");
+            var plan = CurrentOcxRelaunchPlan();
+            LogRelaunch(
+                $"재시작 계획: {plan.Action}" +
+                (plan.IdeExePath is null
+                    ? "" : $" — {plan.IdeExePath}") +
+                (plan.LaunchViaDotnetHost
+                    ? $" (호스트: {plan.DotnetHostPath})" : ""));
+            if (plan.Action == OcxRelaunchAction.None)
             {
-                FileName = plan.IdeExePath!,
-                UseShellExecute = true,
-                ArgumentList = { _project.ProjectPath },
-            });
+                if (manual)
+                    MessageBox.Show(this, NoRelaunchNeededMessage(),
+                        "VB7 IDE", MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                return;
+            }
+            if (plan.Action == OcxRelaunchAction.ShowInstructions)
+            {
+                MessageBox.Show(this, plan.Message, "VB7 IDE",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!ConfirmDiscardIfDirty())
+            {
+                LogRelaunch("재시작 취소됨(저장 확인에서 취소).");
+                return;
+            }
+
+            if (plan.Action == OcxRelaunchAction.PublishThenRelaunch)
+            {
+                var published = await PublishIdeAsync(plan);
+                if (!published) return;
+            }
+            await LaunchOtherBitnessIdeAsync(plan);
         }
         catch (Exception ex)
         {
-            ShowError("x86 IDE를 시작하지 못했습니다: " + ex.Message);
+            LogRelaunch("재시작 실패: " + ex.Message);
+            ShowError("다른 비트수 IDE로 다시 시작하지 못했습니다: " +
+                      ex.Message);
+        }
+        finally
+        {
+            _ocxRelaunchBusy = false;
+        }
+    }
+
+    private string NoRelaunchNeededMessage()
+    {
+        var references = _project!.Project.References
+            .Where(r => r.Kind is ReferenceKind.OcxControl or
+                                  ReferenceKind.ComTypeLibrary)
+            .ToList();
+        var bitnesses = _project.OcxReferenceBitnesses();
+        var lines = references.Select((r, i) =>
+            $"- {r.Name}: " +
+            (i < bitnesses.Count ? bitnesses[i].ToString() : "?") +
+            (string.IsNullOrEmpty(r.Path) ? "" : $" ({r.Path})"));
+        var detail = references.Count == 0
+            ? "OCX/COM 참조가 없습니다."
+            : "OCX/COM 참조:\n" + string.Join("\n", lines) +
+              "\n비트수가 Unknown이면 참조 파일을 찾지 못한 " +
+              "것입니다(경로 확인).";
+        return "이 프로젝트는 현재 IDE 비트수와 다른 OCX를 " +
+            "참조하지 않습니다. 다시 시작할 필요가 없습니다.\n\n" +
+            detail;
+    }
+
+    private async Task LaunchOtherBitnessIdeAsync(
+        OcxRelaunchPlan plan)
+    {
+        var rid = plan.NeededBitness == AxBitness.X86
+            ? "win-x86" : "win-x64";
+        if (plan.IdeExePath is null || !File.Exists(plan.IdeExePath))
+        {
+            ShowError($"{rid} IDE를 찾을 수 없습니다: " +
+                      $"{plan.IdeExePath}\n" +
+                      "릴리스 패키지의 " + rid +
+                      " 폴더를 쓰거나 소스 트리에서 다시 시도하세요.");
             return;
         }
+        if (plan.LaunchViaDotnetHost &&
+            (plan.DotnetHostPath is null ||
+             !File.Exists(plan.DotnetHostPath)))
+        {
+            ShowError(OcxIdeRelaunch.RuntimeMissingMessage(rid,
+                plan.NeededBitness == AxBitness.X86
+                    ? "32-bit OCX" : "64-bit OCX"));
+            return;
+        }
+        LogRelaunch($"{rid} IDE 시작: " +
+            (plan.LaunchViaDotnetHost
+                ? $"{plan.DotnetHostPath} \"{plan.IdeExePath}\""
+                : plan.IdeExePath) +
+            $" \"{_project!.ProjectPath}\"");
+        Process process;
+        try
+        {
+            var start = new ProcessStartInfo
+            {
+                FileName = plan.LaunchViaDotnetHost
+                    ? plan.DotnetHostPath!
+                    : plan.IdeExePath,
+                UseShellExecute = !plan.LaunchViaDotnetHost,
+                WorkingDirectory =
+                    Path.GetDirectoryName(plan.IdeExePath) ??
+                    AppContext.BaseDirectory,
+            };
+            if (plan.LaunchViaDotnetHost)
+                start.ArgumentList.Add(plan.IdeExePath);
+            start.ArgumentList.Add(_project.ProjectPath);
+            process = Process.Start(start)!;
+        }
+        catch (Exception ex)
+        {
+            LogRelaunch($"{rid} IDE 시작 실패: {ex.Message}");
+            ShowError($"{rid} IDE를 시작하지 못했습니다: {ex.Message}");
+            return;
+        }
+        // If the other IDE dies immediately (missing runtime,
+        // broken publish), keep this IDE open and say so instead
+        // of closing into nothing.
+        var exitTask = process.WaitForExitAsync();
+        var winner = await Task.WhenAny(exitTask,
+            Task.Delay(TimeSpan.FromMilliseconds(1500)));
+        if (winner == exitTask && process.HasExited)
+        {
+            LogRelaunch(
+                $"{rid} IDE가 바로 종료됐습니다" +
+                $"(종료 코드 {process.ExitCode}).");
+            ShowError(
+                $"{rid} IDE가 시작하자마자 종료됐습니다" +
+                $"(종료 코드 {process.ExitCode}).\n" +
+                (plan.NeededBitness == AxBitness.X86
+                    ? "32비트 .NET 10 Desktop Runtime이 설치되어 " +
+                      "있는지 확인하세요: https://dotnet." +
+                      "microsoft.com/download/dotnet/10.0"
+                    : "64비트 .NET 10 Desktop Runtime이 설치되어 " +
+                      "있는지 확인하세요."));
+            return;
+        }
+        LogRelaunch($"{rid} IDE가 열렸습니다. 이 IDE를 닫습니다.");
         // The other-bitness IDE now owns the project; close this
         // one without re-asking about saves (already confirmed).
         FormClosing -= OnFormClosing;
@@ -735,13 +881,33 @@ internal sealed class MainForm : Form
     {
         var source = OcxIdeRelaunch.FindIdeSourceProject(
             AppContext.BaseDirectory);
+        var rid = plan.NeededBitness == AxBitness.X86
+            ? "win-x86" : "win-x64";
         if (source is null || plan.PublishOutputDirectory is null)
         {
             ShowError(plan.Message);
             return false;
         }
-        var rid = plan.NeededBitness == AxBitness.X86
-            ? "win-x86" : "win-x64";
+        var command = plan.PublishCommand ??
+            OcxIdeRelaunch.PublishCommand(source, rid,
+                plan.PublishOutputDirectory);
+        LogRelaunch($"{rid} IDE publish 시작: {command}");
+        using var dialog = new PublishProgressDialog(rid, command);
+        using var cancel = new CancellationTokenSource();
+        dialog.CancelRequested += (_, _) => cancel.Cancel();
+        var task = RunPublishAsync(plan, source, rid, dialog,
+            cancel.Token);
+        dialog.ShowDialog(this);
+        return await task;
+    }
+
+    private async Task<bool> RunPublishAsync(
+        OcxRelaunchPlan plan, string source, string rid,
+        PublishProgressDialog dialog, CancellationToken cancel)
+    {
+        var command = plan.PublishCommand ??
+            OcxIdeRelaunch.PublishCommand(source, rid,
+                plan.PublishOutputDirectory!);
         var start = new ProcessStartInfo
         {
             FileName = "dotnet",
@@ -749,36 +915,79 @@ internal sealed class MainForm : Form
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
-            ArgumentList =
-            {
-                "publish", source, "-c", "Release", "-r", rid,
-                "--self-contained", "false",
-                "-o", plan.PublishOutputDirectory,
-            },
         };
+        foreach (var argument in OcxIdeRelaunch.PublishArguments(
+                     source, rid, plan.PublishOutputDirectory!))
+            start.ArgumentList.Add(argument);
+
+        var collected = new System.Text.StringBuilder();
+        var gate = new object();
+        void OnLine(string? line)
+        {
+            if (line is null) return;
+            lock (gate) collected.AppendLine(line);
+            if (IsDisposed) return;
+            BeginInvoke(() =>
+            {
+                _output.AppendText(line + "\r\n");
+                _output.SelectionStart = _output.TextLength;
+                _output.ScrollToCaret();
+                dialog.AppendLog(line);
+            });
+        }
+
         try
         {
             using var process = Process.Start(start)!;
-            var output = await process.StandardOutput
-                .ReadToEndAsync();
-            var errors = await process.StandardError
-                .ReadToEndAsync();
+            process.OutputDataReceived += (_, e) => OnLine(e.Data);
+            process.ErrorDataReceived += (_, e) => OnLine(e.Data);
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            using var registration = cancel.Register(() =>
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+            });
             await process.WaitForExitAsync();
-            _output.AppendText(output + errors);
+            // Drain async line events before reading the log, but
+            // never hang on it: MSBuild server nodes can keep the
+            // pipe open after dotnet itself exits.
+            process.WaitForExit(2000);
+            string output;
+            lock (gate) output = collected.ToString();
+            dialog.CloseFromWorker();
+            if (cancel.IsCancellationRequested)
+            {
+                LogRelaunch($"{rid} IDE publish 취소됨.");
+                MessageBox.Show(this, "publish를 취소했습니다.",
+                    "VB7 IDE", MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return false;
+            }
             if (process.ExitCode != 0 ||
                 !File.Exists(plan.IdeExePath))
             {
-                ShowError("x86 IDE publish에 실패했습니다. " +
-                          "Output 패널을 확인하세요. 명령: " +
-                          plan.PublishCommand);
+                LogRelaunch(
+                    $"{rid} IDE publish 실패(종료 코드 " +
+                    $"{process.ExitCode}).");
+                ShowError(OcxIdeRelaunch.PublishFailureMessage(
+                    rid, command, process.ExitCode, output));
                 return false;
             }
+            LogRelaunch(
+                $"{rid} IDE publish 완료: {plan.IdeExePath} " +
+                "(다음부터는 캐시를 재사용합니다)");
             return true;
         }
         catch (Exception ex)
         {
-            ShowError("x86 IDE publish를 시작하지 못했습니다: " +
-                      ex.Message);
+            dialog.CloseFromWorker();
+            string output;
+            lock (gate) output = collected.ToString();
+            LogRelaunch($"{rid} IDE publish 시작 실패: {ex.Message}");
+            ShowError(OcxIdeRelaunch.PublishFailureMessage(
+                rid, command, null,
+                output + "\n" + ex.Message));
             return false;
         }
     }

@@ -608,7 +608,15 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   OCX 프로젝트를 x64 IDE에서 열면 같은 프로젝트를 **win-x86
   IDE로 다시 열지** 한 번 물어보고(Project 메뉴에서도 수동
   실행 가능), 소스 트리에서는 x86 IDE를 먼저 publish한 뒤
-  다시 연다. 만든 exe는 win-x86이고, 대상 PC에는 32비트
+  다시 연다. publish는 진행 대화상자로 로그를 실시간 표시하고
+  (취소 가능), `-p:UseAppHost=false`라 RID별 apphost 팩을
+  NuGet에서 받지 않는다. 결과는
+  `%LOCALAPPDATA%\VB7\ide-cache\win-x86`에 캐시되어 다음부터
+  재사용되며, 32비트 dotnet 호스트
+  (`C:\Program Files (x86)\dotnet\dotnet.exe`, 즉 32비트
+  .NET 10 Desktop Runtime)로 실행된다. 런타임이 없으면 publish
+  전에 설치 안내를 띄우고, publish가 실패하면 dotnet 오류
+  꼬리를 대화상자에 그대로 보여준다. 만든 exe는 win-x86이고, 대상 PC에는 32비트
   .NET 10 Desktop Runtime + OCX 등록(regsvr32, 32비트 OCX는
   SysWOW64의 regsvr32)이 필요하다. 64비트 커스텀 .NET 컨트롤은
   64비트 IDE에서 그대로 동작한다. framework Make에
