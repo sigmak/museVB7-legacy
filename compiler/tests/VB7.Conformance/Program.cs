@@ -9,7 +9,7 @@ using VB7.Compiler;
 // Failures are listed, never hidden. Exit code = number of failures.
 
 var cases = Cases.All.Concat(Cases.Phase2).Concat(Cases.Phase3)
-    .Concat(Cases.Phase4).ToList();
+    .Concat(Cases.Phase4).Concat(Cases.Phase5).ToList();
 var passed = 0;
 var failures = new List<string>();
 
@@ -58,6 +58,8 @@ foreach (var c in cases)
             // Err between cases (a real program starts clean).
             VB7.VBFile.CloseAll();
             VB7.VB.Err.Clear();
+            VB7.Ado.AdoRuntime.ProviderOverride =
+                c.Ado ? new FakeAdoProvider() : null;
             var output = Run(result.Dll, c.Stdin);
         if (Normalize(output) == Normalize(c.Expected))
         {
@@ -163,7 +165,157 @@ static System.Net.HttpListener StartEchoServer(out int port)
 
 public sealed record Case(string Name, string Source, string Expected, string? Stdin = null,
     List<ModuleInput>? Modules = null, bool TempDir = false, bool Http = false,
-    string? ExpectCompileError = null);
+    string? ExpectCompileError = null, bool Ado = false);
+
+// In-memory ADO provider for the Phase5 cases: authors table,
+// SELECT with optional WHERE col = 'lit' / col = @pN, INSERT /
+// UPDATE / DELETE applied to the table, transactions counted.
+// "missing" table raises the ADO SQL error number.
+public sealed class FakeAdoProvider : VB7.Ado.IAdoProvider
+{
+    private readonly List<object?[]> _rows = new()
+    {
+        new object?[] { "172-32-1176", "White", "Johnson", "Menlo Park" },
+        new object?[] { "213-46-8915", "Green", "Marjorie", "Oakland" },
+        new object?[] { "238-95-7766", "Carson", "Cheryl", "Berkeley" },
+    };
+    public VB7.Ado.IAdoSession Open(string cs) => new Session(_rows);
+
+    private sealed class Session : VB7.Ado.IAdoSession
+    {
+        private readonly List<object?[]> Rows;
+        public Session(List<object?[]> rows) => Rows = rows;
+        private static readonly string[] AllColumns =
+            { "au_id", "au_lname", "au_fname", "city" };
+
+        public void Dispose() { }
+        public void BeginTransaction() { }
+        public void CommitTransaction() { }
+        public void RollbackTransaction() { }
+
+        private static void CheckTable(string sql)
+        {
+            if (sql.Contains("missing", StringComparison.OrdinalIgnoreCase))
+                throw new VB7.VBRuntimeException(-2147217900,
+                    "Invalid object name 'missing'.",
+                    "Microsoft OLE DB Provider for SQL Server");
+        }
+
+        public VB7.Ado.AdoTable Query(string sql,
+            IReadOnlyList<VB7.Ado.AdoParam> parameters)
+        {
+            CheckTable(sql);
+            var selectPart = sql[..sql.IndexOf(" FROM ",
+                StringComparison.OrdinalIgnoreCase)];
+            var cols = selectPart["SELECT".Length..].Split(',')
+                .Select(c => c.Trim()).ToList();
+            if (cols.Count == 1 && cols[0] == "*") cols = AllColumns.ToList();
+            var rows = Rows.AsEnumerable();
+            var whereAt = sql.IndexOf(" WHERE ",
+                StringComparison.OrdinalIgnoreCase);
+            if (whereAt >= 0)
+            {
+                var cond = sql[(whereAt + 7)..].Trim();
+                var eq = cond.IndexOf('=');
+                var col = cond[..eq].Trim();
+                var raw = cond[(eq + 1)..].Trim();
+                object? want = raw.StartsWith("@")
+                    ? parameters.First(p => p.Name == raw).Value
+                    : raw.Trim('\'');
+                var idx = Array.IndexOf(AllColumns, col);
+                rows = rows.Where(r => Equals(r[idx], want));
+            }
+            var table = new VB7.Ado.AdoTable();
+            foreach (var col in cols)
+            {
+                table.Columns.Add(col);
+                table.ColumnTypes.Add(typeof(string));
+            }
+            foreach (var row in rows)
+                table.Rows.Add(cols.Select(c =>
+                    row[Array.IndexOf(AllColumns, c)]).ToArray());
+            return table;
+        }
+
+        public int Execute(string sql,
+            IReadOnlyList<VB7.Ado.AdoParam> parameters)
+        {
+            CheckTable(sql);
+            var upper = sql.ToUpperInvariant();
+            if (upper.StartsWith("INSERT INTO"))
+            {
+                var colsPart = sql[(sql.IndexOf('(') + 1)..sql.IndexOf(')')];
+                var cols = colsPart.Split(',').Select(c =>
+                    c.Trim().Trim('[', ']')).ToList();
+                var row = new object?[AllColumns.Length];
+                for (var i = 0; i < cols.Count; i++)
+                    row[Array.IndexOf(AllColumns, cols[i])] =
+                        parameters[i].Value;
+                Rows.Add(row);
+                return 1;
+            }
+            if (upper.StartsWith("DELETE"))
+            {
+                var before = Rows.Count;
+                Rows.RemoveAll(r => MatchesWhere(sql, r, parameters));
+                return before - Rows.Count;
+            }
+            if (upper.StartsWith("UPDATE"))
+            {
+                var count = 0;
+                foreach (var row in Rows)
+                {
+                    if (!MatchesWhere(sql, row, parameters)) continue;
+                    // SET col = @sN / 'lit' pairs before WHERE.
+                    var setPart = sql[(upper.IndexOf(" SET ") + 5)..
+                        upper.IndexOf(" WHERE ")];
+                    foreach (var pair in setPart.Split(','))
+                    {
+                        var eq = pair.IndexOf('=');
+                        var col = pair[..eq].Trim().Trim('[', ']');
+                        var raw = pair[(eq + 1)..].Trim();
+                        row[Array.IndexOf(AllColumns, col)] =
+                            raw.StartsWith("@")
+                                ? parameters.First(p => p.Name == raw).Value
+                                : raw.Trim('\'');
+                    }
+                    count++;
+                }
+                return count;
+            }
+            return 0;
+        }
+
+        private static bool MatchesWhere(string sql, object?[] row,
+            IReadOnlyList<VB7.Ado.AdoParam> parameters)
+        {
+            var whereAt = sql.IndexOf(" WHERE ",
+                StringComparison.OrdinalIgnoreCase);
+            if (whereAt < 0) return true;
+            foreach (var cond in sql[(whereAt + 7)..].Split(
+                         new[] { " AND " }, StringSplitOptions.None))
+            {
+                var c = cond.Trim();
+                if (c.EndsWith("IS NULL", StringComparison.OrdinalIgnoreCase))
+                {
+                    var col = c[..^7].Trim().Trim('[', ']');
+                    if (row[Array.IndexOf(AllColumns, col)] is not null)
+                        return false;
+                    continue;
+                }
+                var eq = c.IndexOf('=');
+                var column = c[..eq].Trim().Trim('[', ']');
+                var raw = c[(eq + 1)..].Trim();
+                object? want = raw.StartsWith("@")
+                    ? parameters.First(p => p.Name == raw).Value
+                    : raw.Trim('\'');
+                if (!Equals(row[Array.IndexOf(AllColumns, column)], want))
+                    return false;
+            }
+            return true;
+        }
+    }
+}
 
 public static partial class Cases
 {

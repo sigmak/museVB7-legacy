@@ -97,3 +97,13 @@ IDE가 11MB인 이유의 대부분은 Roslyn이다:
   Make가 실패한다.
 
 최종 결정은 사용자가 한다. 어느 쪽이든 프로젝트마다 바꿀 수 있다.
+
+## ADODB 사용 시 크기
+
+ADODB를 쓰는 프로젝트만 Make가 생성 publish 프로젝트에
+Microsoft.Data.SqlClient 6.1.0 NuGet 패키지를 추가한다
+(프레임워크 모드도 publish 경유). 측정 (2026-12-13,
+samples/11-Database, framework, win-x64): 전체 6,242,406 bytes /
+30파일. DB를 안 쓰는 프로그램은 종전 그대로 (약 295KB/6파일)다.
+대상 PC에는 .NET 10 Desktop Runtime + 도달 가능한 MS-SQL
+Server가 필요하다 (SqlClient dll은 bin에 함께 들어간다).

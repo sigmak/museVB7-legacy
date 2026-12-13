@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Type-library helper (Farpoint Spread crash fix, 2026-12-13):
+         reads an OCX type library in a child process running at the
+         OCX's own bitness and prints the model as JSON, so a bad or
+         mismatched-bitness OCX can never take the IDE down with an
+         unrecoverable ExecutionEngineException.
+
+         Deliberately NO project reference to VB7.Compiler.Core: the
+         few source files it needs are linked in, so the helper is a
+         standalone dll with zero package dependencies that the IDE
+         can copy next to a generated win-x86/win-x64 apphost. -->
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>VB7.TypeLibHelper</AssemblyName>
+    <RootNamespace>VB7.TypeLibHelper</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\VB7.Compiler.Core\ActiveX\TypeLibModel.cs"
+             Link="TypeLibModel.cs" />
+    <Compile Include="..\VB7.Compiler.Core\ActiveX\PeBitness.cs"
+             Link="PeBitness.cs" />
+    <Compile Include="..\VB7.Compiler.Core\ActiveX\TypeLibReader.cs"
+             Link="TypeLibReader.cs" />
+    <Compile Include="..\VB7.Compiler.Core\ActiveX\TypeLibModelJson.cs"
+             Link="TypeLibModelJson.cs" />
+    <Compile Include="..\VB7.Compiler.Core\RecursionGuard.cs"
+             Link="RecursionGuard.cs" />
+  </ItemGroup>
+</Project>

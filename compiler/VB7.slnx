@@ -4,6 +4,7 @@
     <Project Path="src/VB7.Runtime/VB7.Runtime.csproj" />
     <Project Path="src/VB7.WinForms/VB7.WinForms.csproj" />
     <Project Path="src/vb7c/vb7c.csproj" />
+    <Project Path="src/VB7.TypeLibHelper/VB7.TypeLibHelper.csproj" />
     <Project Path="src/VB7.Designer.Core/VB7.Designer.Core.csproj" />
     <Project Path="src/VB7.Designer.UI/VB7.Designer.UI.csproj" />
     <Project Path="src/VB7.Designer/VB7.Designer.csproj" />

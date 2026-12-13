@@ -7,9 +7,19 @@ using System.Runtime.InteropServices;
 namespace VB7.Compiler.ActiveX;
 
 // ---------------------------------------------------------------------
-// Windows type-library reader: fills the headless AxTypeLibrary model
-// from a real .ocx/.dll/.tlb via COM ITypeLib APIs (LoadTypeLibEx +
-// ITypeLib/ITypeInfo manual interop).
+// IN-PROCESS Windows type-library reader: fills the headless
+// AxTypeLibrary model from a real .ocx/.dll/.tlb via COM ITypeLib
+// APIs (LoadTypeLibEx + ITypeLib/ITypeInfo manual interop).
+//
+// NEVER call this directly from the IDE/vb7c: selecting the 32-bit
+// Farpoint Spread 8.0 (OLEDB) OCX in the 64-bit IDE threw an
+// unrecoverable ExecutionEngineException (2026-12-13) — a bad or
+// mismatched-bitness OCX must not be able to take the host process
+// down. The public entry point is AxTypeLibReader (TypeLibHelper
+// .cs), which checks PE bitness before any COM call and always
+// reads the type library in the VB7.TypeLibHelper child process
+// running at the OCX's own bitness. This class is linked into that
+// helper, where in-process COM is exactly right.
 //
 // Why in Compiler.Core and not the IDE shell: vb7c is a separate
 // process and must read the type library at Make time to generate
@@ -22,7 +32,7 @@ namespace VB7.Compiler.ActiveX;
 // (see WINDOWS-CHECKLIST.md).
 // ---------------------------------------------------------------------
 
-public static class AxTypeLibReader
+internal static class AxTypeLibReaderInProcess
 {
     public static bool IsSupported => OperatingSystem.IsWindows();
 
@@ -51,7 +61,7 @@ public static class AxTypeLibReader
             return true;
         }
         catch (Exception ex) when (ex is COMException or
-                                       CompileException or IOException)
+                                       InvalidDataException or IOException)
         {
             error = ex.Message;
             return false;
@@ -100,7 +110,7 @@ public static class AxTypeLibReader
             }
             return true;
         }
-        catch (Exception ex) when (ex is COMException or CompileException)
+        catch (Exception ex) when (ex is COMException or InvalidDataException)
         {
             error = ex.Message;
             return false;
@@ -124,7 +134,7 @@ public static class AxTypeLibReader
     {
         var hr = LoadTypeLibEx(path, RegKind.None, out var typeLib);
         if (hr < 0 || typeLib is null)
-            throw new CompileException(
+            throw new InvalidDataException(
                 $"cannot read type library from {path} " +
                 $"(HRESULT 0x{hr:X8}); the file may not contain one " +
                 "or may be corrupt");
@@ -143,7 +153,7 @@ public static class AxTypeLibReader
     {
         var libName = Documentation(typeLib, -1) ??
                       (path is null ? "ActiveX"
-                                    : ProjectReference.FileStem(path));
+                                    : Path.GetFileNameWithoutExtension(path));
         Guid libId = Guid.Empty;
         string? version = null;
         if (typeLib.GetLibAttr(out var libAttrPtr) >= 0 &&
@@ -438,9 +448,14 @@ public static class AxTypeLibReader
             if ((flags & ParamFlags.HasDefault) != 0 &&
                 elem.ParamDesc.ParamDescEx != IntPtr.Zero)
             {
-                // PARAMDESCEX: ULONG cBytes, then VARIANT.
+                // PARAMDESCEX: ULONG cBytes, then VARIANT at the
+                // VARIANT alignment boundary (offset 4 on x86, 8 on
+                // x64). Reading at +4 on x64 misaligns every field
+                // and can hand PtrToStringBSTR a garbage pointer —
+                // a real crash vector with default-valued params
+                // (Farpoint Spread, 2026-12-13).
                 var variant = Marshal.PtrToStructure<VariantStruct>(
-                    elem.ParamDesc.ParamDescEx + sizeof(uint));
+                    elem.ParamDesc.ParamDescEx + IntPtr.Size);
                 defaultValue = VariantToObject(variant);
                 hasDefault = true;
             }

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using VB7.Compiler;
+using VB7.Compiler.ActiveX;
 using VB7.Designer;
 
 namespace VB7.Ide;
@@ -89,6 +90,7 @@ internal sealed class MainForm : Form
     private ToolStripMenuItem? _outputMenuItem;
     private ToolStripMenuItem? _snapMenuItem;
     private ToolStripMenuItem? _toolboxMenuItem;
+    private string? _ocxRelaunchOfferedFor;
 
     private readonly BuildService _buildService = new();
     private readonly RecentProjects _recent =
@@ -541,6 +543,9 @@ internal sealed class MainForm : Form
             new ToolStripSeparator(),
             Item("Add Reference…", (_, _) => AddReference()),
             Item("Project Properties…", (_, _) => ProjectProperties()),
+            new ToolStripSeparator(),
+            Item("32비트 OCX용 x86 IDE로 다시 시작…",
+                async (_, _) => await RelaunchForOcxAsync(manual: true)),
         });
 
         var build = new ToolStripMenuItem("Build");
@@ -592,6 +597,7 @@ internal sealed class MainForm : Form
             // The MRU must never block opening a project.
         }
         RefreshAll();
+        QueueOcxRelaunchOffer();
         // Open the startup form (or first form/document) for editing.
         var startup = session.Project.Startup is { } name
             ? session.FindDocument(name)
@@ -625,6 +631,155 @@ internal sealed class MainForm : Form
         catch (Exception ex)
         {
             ShowError(ex.Message);
+        }
+    }
+
+
+    // ---- 32-bit OCX: relaunch as win-x86 IDE -------------------------
+    // Most legacy OCX are 32-bit; the real control can only be
+    // designed in an IDE of matching bitness. When a project with a
+    // 32-bit OCX reference opens in the x64 IDE, offer one-click
+    // relaunch of the win-x86 IDE with the same project (release
+    // packages ship both builds; from source it publishes first).
+
+    private void QueueOcxRelaunchOffer()
+    {
+        if (IsHandleCreated)
+            BeginInvoke(OfferOcxRelaunch);
+        else
+            Shown += (_, _) => OfferOcxRelaunch();
+    }
+
+    private void OfferOcxRelaunch()
+    {
+        if (_project is null ||
+            _ocxRelaunchOfferedFor == _project.ProjectPath)
+            return;
+        var plan = CurrentOcxRelaunchPlan();
+        if (plan.Action == OcxRelaunchAction.None) return;
+        _ocxRelaunchOfferedFor = _project.ProjectPath;
+        var answer = MessageBox.Show(this, plan.Message,
+            "VB7 IDE — 32-bit OCX", MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question);
+        if (answer == DialogResult.Yes)
+            _ = RelaunchForOcxAsync(manual: false);
+    }
+
+    private OcxRelaunchPlan CurrentOcxRelaunchPlan() =>
+        _project is null
+            ? OcxRelaunchPlan.None
+            : OcxIdeRelaunch.Plan(
+                _project.OcxReferenceBitnesses(),
+                PeBitness.CurrentProcess,
+                AppContext.BaseDirectory);
+
+    private async Task RelaunchForOcxAsync(bool manual)
+    {
+        if (_project is null)
+        {
+            if (manual)
+                MessageBox.Show(this,
+                    "먼저 프로젝트를 여세요. 32비트 OCX를 참조하는 " +
+                    "프로젝트를 x64 IDE에서 열면 x86 IDE로 다시 " +
+                    "시작할지 물어봅니다.",
+                    "VB7 IDE", MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            return;
+        }
+        var plan = CurrentOcxRelaunchPlan();
+        if (plan.Action == OcxRelaunchAction.None)
+        {
+            if (manual)
+                MessageBox.Show(this,
+                    "이 프로젝트는 현재 IDE 비트수와 다른 OCX를 " +
+                    "참조하지 않습니다. 다시 시작할 필요가 없습니다.",
+                    "VB7 IDE", MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            return;
+        }
+        if (plan.Action == OcxRelaunchAction.ShowInstructions)
+        {
+            MessageBox.Show(this, plan.Message, "VB7 IDE",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (!ConfirmDiscardIfDirty()) return;
+
+        if (plan.Action == OcxRelaunchAction.PublishThenRelaunch)
+        {
+            SetStatus("x86 IDE를 빌드하는 중… (처음 한 번만)");
+            var published = await PublishIdeAsync(plan);
+            if (!published) return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = plan.IdeExePath!,
+                UseShellExecute = true,
+                ArgumentList = { _project.ProjectPath },
+            });
+        }
+        catch (Exception ex)
+        {
+            ShowError("x86 IDE를 시작하지 못했습니다: " + ex.Message);
+            return;
+        }
+        // The other-bitness IDE now owns the project; close this
+        // one without re-asking about saves (already confirmed).
+        FormClosing -= OnFormClosing;
+        Close();
+    }
+
+    private async Task<bool> PublishIdeAsync(OcxRelaunchPlan plan)
+    {
+        var source = OcxIdeRelaunch.FindIdeSourceProject(
+            AppContext.BaseDirectory);
+        if (source is null || plan.PublishOutputDirectory is null)
+        {
+            ShowError(plan.Message);
+            return false;
+        }
+        var rid = plan.NeededBitness == AxBitness.X86
+            ? "win-x86" : "win-x64";
+        var start = new ProcessStartInfo
+        {
+            FileName = "dotnet",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            ArgumentList =
+            {
+                "publish", source, "-c", "Release", "-r", rid,
+                "--self-contained", "false",
+                "-o", plan.PublishOutputDirectory,
+            },
+        };
+        try
+        {
+            using var process = Process.Start(start)!;
+            var output = await process.StandardOutput
+                .ReadToEndAsync();
+            var errors = await process.StandardError
+                .ReadToEndAsync();
+            await process.WaitForExitAsync();
+            _output.AppendText(output + errors);
+            if (process.ExitCode != 0 ||
+                !File.Exists(plan.IdeExePath))
+            {
+                ShowError("x86 IDE publish에 실패했습니다. " +
+                          "Output 패널을 확인하세요. 명령: " +
+                          plan.PublishCommand);
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ShowError("x86 IDE publish를 시작하지 못했습니다: " +
+                      ex.Message);
+            return false;
         }
     }
 

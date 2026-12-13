@@ -382,80 +382,141 @@ internal sealed class ProjectPropertiesDialog : Form
         Text = "Project Properties";
         Font = Theme.Ui;
         BackColor = Theme.Surface;
-        Size = new Size(560, 820);
-        MinimumSize = new Size(560, 560);
+        // Modern category-tab layout (2026-12-13 user test: one
+        // long fixed-width scroll column clipped at DPI scaling).
+        // Resizable; every field stretches with the window; each
+        // tab scrolls independently.
+        Size = new Size(720, 640);
+        MinimumSize = new Size(560, 480);
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MaximizeBox = true;
+        MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        var scroll = new Panel
+        static TableLayoutPanel FieldGrid()
         {
-            Dock = DockStyle.Fill,
-            AutoScroll = true,
-            BackColor = Theme.Surface,
-            Padding = new Padding(20, 14, 20, 14),
-        };
-        var y = 14;
-        void AddLabel(string text)
-        {
-            var label = DialogHelpers.MakeLabel(text);
-            label.Location = new Point(20, y);
-            scroll.Controls.Add(label);
-            y += 22;
+            var grid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                Padding = new Padding(20, 14, 20, 14),
+                BackColor = Theme.Surface,
+            };
+            grid.ColumnStyles.Add(
+                new ColumnStyle(SizeType.Absolute, 220));
+            grid.ColumnStyles.Add(
+                new ColumnStyle(SizeType.Percent, 100f));
+            return grid;
         }
-        void AddTextBox(TextBox box, string value)
+        static TabPage Page(string title, TableLayoutPanel grid)
         {
-            box.Text = value;
-            box.Font = Theme.Ui;
-            box.Location = new Point(20, y);
-            box.Width = 480;
-            scroll.Controls.Add(box);
-            y += 38;
+            var page = new TabPage(title)
+            {
+                BackColor = Theme.Surface,
+                AutoScroll = true,
+            };
+            page.Controls.Add(grid);
+            return page;
         }
-        void AddField(string label, TextBox box, string value)
+        static void AddRow(TableLayoutPanel grid, string label,
+            Control field)
         {
-            AddLabel(label);
-            AddTextBox(box, value);
+            var row = grid.RowCount++;
+            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            var caption = DialogHelpers.MakeLabel(label);
+            caption.AutoSize = false;
+            caption.Dock = DockStyle.Fill;
+            caption.TextAlign = ContentAlignment.MiddleLeft;
+            field.Dock = DockStyle.Fill;
+            field.Font = Theme.Ui;
+            field.Margin = new Padding(0, 4, 0, 4);
+            grid.Controls.Add(caption, 0, row);
+            grid.Controls.Add(field, 1, row);
+        }
+        static void AddCheckRow(TableLayoutPanel grid, CheckBox check)
+        {
+            var row = grid.RowCount++;
+            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            check.Font = Theme.Ui;
+            check.ForeColor = Theme.Text;
+            check.Dock = DockStyle.Fill;
+            check.TextAlign = ContentAlignment.MiddleLeft;
+            grid.SetColumnSpan(check, 2);
+            grid.Controls.Add(check, 0, row);
+        }
+        static void AddHintRow(TableLayoutPanel grid, string text)
+        {
+            var row = grid.RowCount++;
+            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            var hint = DialogHelpers.MakeLabel(text);
+            hint.AutoSize = false;
+            hint.Dock = DockStyle.Fill;
+            hint.ForeColor = Theme.Muted;
+            hint.Font = Theme.UiSmall;
+            grid.SetColumnSpan(hint, 2);
+            grid.Controls.Add(hint, 0, row);
         }
 
-        AddField("Project name", _name, session.Project.Name);
-        AddField("Executable name (blank = project name)", _exeName,
-            session.Project.ExeName ?? "");
+        // ---- General ------------------------------------------------
+        var general = FieldGrid();
+        _name.Text = session.Project.Name;
+        AddRow(general, "Project name", _name);
+        _exeName.Text = session.Project.ExeName ?? "";
+        AddRow(general, "Executable name", _exeName);
+        AddHintRow(general,
+            "Executable name blank = project name.");
 
         // Program icon: .ico picker + preview. Unset = startup
         // form icon, else the VB7 default (preview shows default).
-        AddLabel("Program icon (.ico; blank = startup form / VB7 default)");
-        _iconPreview.Location = new Point(20, y);
+        var iconRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 4,
+            RowCount = 1,
+            Margin = new Padding(0),
+        };
+        iconRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Absolute, 40));
+        iconRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 100f));
+        iconRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Absolute, 110));
+        iconRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Absolute, 90));
         _iconPreview.Size = new Size(32, 32);
         _iconPreview.SizeMode = PictureBoxSizeMode.StretchImage;
         _iconPreview.BorderStyle = BorderStyle.FixedSingle;
         _iconPreview.BackColor = Theme.Background;
-        scroll.Controls.Add(_iconPreview);
+        _iconPreview.Anchor = AnchorStyles.Left;
         _iconPath.Font = Theme.Ui;
         _iconPath.ForeColor = Theme.Text;
-        _iconPath.Location = new Point(62, y + 7);
-        _iconPath.AutoSize = true;
-        scroll.Controls.Add(_iconPath);
+        _iconPath.AutoSize = false;
+        _iconPath.Dock = DockStyle.Fill;
+        _iconPath.TextAlign = ContentAlignment.MiddleLeft;
+        _iconPath.AutoEllipsis = true;
         var browseIcon = DialogHelpers.MakeButton("Browse…");
-        browseIcon.Location = new Point(320, y + 1);
+        browseIcon.Dock = DockStyle.Fill;
         browseIcon.Click += (_, _) => BrowseIcon();
-        scroll.Controls.Add(browseIcon);
         var clearIcon = DialogHelpers.MakeButton("Clear");
-        clearIcon.Location = new Point(424, y + 1);
+        clearIcon.Dock = DockStyle.Fill;
         clearIcon.Click += (_, _) =>
         {
             _iconSourcePath = null;
             _iconCleared = true;
             RefreshIconPreview();
         };
-        scroll.Controls.Add(clearIcon);
-        y += 42;
+        iconRow.Controls.Add(_iconPreview, 0, 0);
+        iconRow.Controls.Add(_iconPath, 1, 0);
+        iconRow.Controls.Add(browseIcon, 2, 0);
+        iconRow.Controls.Add(clearIcon, 3, 0);
+        AddRow(general, "Program icon (.ico)", iconRow);
+        AddHintRow(general,
+            "Blank = startup form icon, else the VB7 default.");
         RefreshIconPreview();
 
-        AddLabel("Startup object");
         _startup.DropDownStyle = ComboBoxStyle.DropDownList;
-        _startup.Font = Theme.Ui;
-        _startup.Location = new Point(20, y);
-        _startup.Width = 480;
         _startup.Items.Add(FirstFormChoice);
         _startup.Items.Add(SubMainChoice);
         foreach (var doc in session.Documents.Where(
@@ -463,82 +524,70 @@ internal sealed class ProjectPropertiesDialog : Form
             _startup.Items.Add(doc.Item.Name);
         _startup.SelectedItem = session.Project.Startup ?? FirstFormChoice;
         if (_startup.SelectedIndex < 0) _startup.SelectedIndex = 0;
-        scroll.Controls.Add(_startup);
-        y += 38;
+        AddRow(general, "Startup object", _startup);
 
-        AddLabel("Deployment (Make output form)");
+        // ---- Build ----------------------------------------------------
+        var build = FieldGrid();
         _deployment.DropDownStyle = ComboBoxStyle.DropDownList;
-        _deployment.Font = Theme.Ui;
-        _deployment.Location = new Point(20, y);
-        _deployment.Width = 480;
         foreach (var mode in DeploymentModes.All)
             _deployment.Items.Add(mode.Label());
         _deployment.SelectedIndex =
             DeploymentModes.All.ToList().IndexOf(session.Project.Deployment);
-        scroll.Controls.Add(_deployment);
-        y += 38;
-
+        AddRow(build, "Deployment (Make output)", _deployment);
+        AddHintRow(build,
+            "framework (default) is smallest and needs the .NET 10 " +
+            "Desktop Runtime; single-file / self-contained forms " +
+            "are for handing the program to another PC. A 32-bit " +
+            "OCX project builds win-x86 in every form.");
         _keepGenerated.Text =
             "Keep generated C# in the output folder " +
             "(default: obj\\ next to the project)";
-        _keepGenerated.Font = Theme.Ui;
-        _keepGenerated.ForeColor = Theme.Text;
-        _keepGenerated.Location = new Point(20, y);
-        _keepGenerated.AutoSize = true;
         _keepGenerated.Checked = session.Project.KeepGenerated;
-        scroll.Controls.Add(_keepGenerated);
-        y += 34;
+        AddCheckRow(build, _keepGenerated);
 
-        // Version information (VB6 Make tab).
-        var versionHeader = new Label
-        {
-            Text = "Version Information",
-            Font = new Font("Segoe UI", 10f, FontStyle.Bold),
-            ForeColor = Theme.Text,
-            Location = new Point(20, y),
-            AutoSize = true,
-        };
-        scroll.Controls.Add(versionHeader);
-        y += 28;
+        // ---- Version Information (VB6 Make tab) ----------------------
+        var versionGrid = FieldGrid();
         var version = session.Project.Version;
-        AddField("File version (Major.Minor.Revision, e.g. 1.0.0)",
-            _fileVersion, version.FileVersionText);
-        AddField("Product version (blank = file version)",
-            _productVersion, version.ProductVersion ?? "");
-        AddField("File description", _description,
-            version.FileDescription ?? "");
-        AddField("Company name", _company, version.Company ?? "");
-        AddField("Product name", _productName, version.ProductName ?? "");
-        AddField("Legal copyright", _copyright, version.Copyright ?? "");
-        AddField("Legal trademarks", _trademark, version.Trademark ?? "");
-        AddField("Comments", _comments, version.Comments ?? "");
-
+        _fileVersion.Text = version.FileVersionText;
+        AddRow(versionGrid, "File version", _fileVersion);
+        AddHintRow(versionGrid,
+            "Major.Minor.Revision, e.g. 1.0.0.");
+        _productVersion.Text = version.ProductVersion ?? "";
+        AddRow(versionGrid, "Product version", _productVersion);
+        AddHintRow(versionGrid, "Blank = file version.");
+        _description.Text = version.FileDescription ?? "";
+        AddRow(versionGrid, "File description", _description);
+        _company.Text = version.Company ?? "";
+        AddRow(versionGrid, "Company name", _company);
+        _productName.Text = version.ProductName ?? "";
+        AddRow(versionGrid, "Product name", _productName);
+        _copyright.Text = version.Copyright ?? "";
+        AddRow(versionGrid, "Legal copyright", _copyright);
+        _trademark.Text = version.Trademark ?? "";
+        AddRow(versionGrid, "Legal trademarks", _trademark);
+        _comments.Text = version.Comments ?? "";
+        AddRow(versionGrid, "Comments", _comments);
         _autoIncrement.Text =
             "Auto-increment revision on each successful build " +
             "(1.0.0 → 1.0.1 → …)";
-        _autoIncrement.Font = Theme.Ui;
-        _autoIncrement.ForeColor = Theme.Text;
-        _autoIncrement.Location = new Point(20, y);
-        _autoIncrement.AutoSize = true;
         _autoIncrement.Checked = session.Project.AutoIncrementVersion;
-        scroll.Controls.Add(_autoIncrement);
-        y += 30;
-        var hint = new Label
-        {
-            Text = "Shown in the exe/dll Windows file properties. " +
-                   "Stored in the .vbp Version* keys (VB6-compatible).",
-            Font = Theme.UiSmall,
-            ForeColor = Theme.Muted,
-            Location = new Point(20, y),
-            AutoSize = true,
-        };
-        scroll.Controls.Add(hint);
+        AddCheckRow(versionGrid, _autoIncrement);
+        AddHintRow(versionGrid,
+            "Shown in the exe Windows file properties. Stored in " +
+            "the .vbp Version* keys (VB6-compatible).");
 
+        var tabs = new TabControl { Dock = DockStyle.Fill, Font = Theme.Ui };
+        tabs.TabPages.AddRange(new[]
+        {
+            Page("General", general),
+            Page("Build", build),
+            Page("Version Information", versionGrid),
+        });
         var ok = DialogHelpers.MakeButton("OK", primary: true);
         ok.DialogResult = DialogResult.OK;
         var cancel = DialogHelpers.MakeButton("Cancel");
         cancel.DialogResult = DialogResult.Cancel;
-        Controls.Add(scroll);
+        Controls.Add(tabs);
         Controls.Add(DialogHelpers.ButtonBar(ok, cancel));
         AcceptButton = ok;
         CancelButton = cancel;
@@ -947,6 +996,10 @@ internal sealed class AddReferenceDialog : Form
     private readonly Label _comStatus;
     private readonly ListBox _current;
     private readonly RegisteredComLoader _comLoader = new();
+    private readonly ProgressBar _comProgress;
+    private readonly TabPage _comTab;
+    private readonly ToolTip _toolTip = new()
+        { InitialDelay = 400, ReshowDelay = 100 };
     private readonly System.Windows.Forms.Timer _comSearchTimer =
         new() { Interval = 150 };
     private IReadOnlyList<RegisteredComComponent> _comShown =
@@ -969,8 +1022,14 @@ internal sealed class AddReferenceDialog : Form
         Text = "Add Reference";
         Font = Theme.Ui;
         BackColor = Theme.Surface;
-        Size = new Size(640, 680);
-        MinimumSize = new Size(640, 680);
+        // Modern, resizable dialog (2026-12-13 user test: fixed
+        // size, no scrollbars, filenames cut off). Docked layout
+        // throughout so lists grow with the window at any DPI.
+        Size = new Size(920, 740);
+        MinimumSize = new Size(720, 540);
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MaximizeBox = true;
+        MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
         AutoScaleMode = AutoScaleMode.Dpi;
 
@@ -978,12 +1037,6 @@ internal sealed class AddReferenceDialog : Form
         tabs.SelectedIndexChanged += (_, _) =>
         {
             _state.SelectedTabIndex = tabs.SelectedIndex;
-            // Re-render only the incoming tab, from staged state:
-            // nothing is rebuilt from the project and hidden lists
-            // are not churned, so in-dialog edits survive tab
-            // switches and the COM list does not flicker/reset.
-            // A pending debounced search is flushed by rendering
-            // with the already-updated search text.
             _comSearchTimer.Stop();
             switch (tabs.SelectedIndex)
             {
@@ -998,27 +1051,59 @@ internal sealed class AddReferenceDialog : Form
             RefreshComList();
         };
 
-        // ---- .NET tab -------------------------------------------------
-        var netPage = new TabPage(".NET");
-        var netBrowse = DialogHelpers.MakeButton("Browse…", primary: true);
-        netBrowse.Location = new Point(16, 14);
-        netBrowse.Width = 120;
-        netBrowse.Click += (_, _) => BrowseDotNet();
-        _netInfo = DialogHelpers.MakeLabel("");
-        _netInfo.Location = new Point(16, 56);
-        _netInfo.MaximumSize = new Size(580, 0);
-        _netInfo.AutoSize = true;
-        var netListLabel = DialogHelpers.MakeLabel(
-            "WinForms controls in this assembly (checked = in the " +
-            "toolbox Custom group after OK):");
-        netListLabel.Location = new Point(16, 108);
-        _netControls = new CheckedListBox
+        static TableLayoutPanel PageLayout(int rows)
         {
-            Location = new Point(16, 134),
-            Size = new Size(580, 220),
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = rows,
+                Padding = new Padding(16, 12, 16, 12),
+                BackColor = Theme.Surface,
+            };
+            layout.ColumnStyles.Add(
+                new ColumnStyle(SizeType.Percent, 100f));
+            return layout;
+        }
+        static Label WrapLabel(string text, bool muted = false)
+        {
+            var label = DialogHelpers.MakeLabel(text);
+            label.AutoSize = false;
+            label.Dock = DockStyle.Fill;
+            label.TextAlign = ContentAlignment.MiddleLeft;
+            if (muted) label.ForeColor = Theme.Muted;
+            return label;
+        }
+        static CheckedListBox MakeCheckedList() => new()
+        {
+            Dock = DockStyle.Fill,
             Font = Theme.Ui,
             CheckOnClick = true,
+            // Both scrollbars: long type names / file paths must
+            // be reachable, not clipped (2026-12-13 user test).
+            HorizontalScrollbar = true,
+            ScrollAlwaysVisible = true,
+            IntegralHeight = false,
+            BorderStyle = BorderStyle.FixedSingle,
         };
+
+        // ---- .NET tab -------------------------------------------------
+        var netPage = new TabPage(".NET") { BackColor = Theme.Surface };
+        var netLayout = PageLayout(5);
+        netLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        netLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+        netLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        netLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        netLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        var netBrowse = DialogHelpers.MakeButton("Browse…", primary: true);
+        netBrowse.Width = 140;
+        netBrowse.Anchor = AnchorStyles.Left | AnchorStyles.Top;
+        netBrowse.Click += (_, _) => BrowseDotNet();
+        _netInfo = WrapLabel("");
+        var netListLabel = WrapLabel(
+            "WinForms controls in this assembly (checked = in the " +
+            "toolbox Custom group after OK):");
+        _netControls = MakeCheckedList();
         _netControls.ItemCheck += (_, e) =>
         {
             if (_refreshing) return;
@@ -1030,29 +1115,46 @@ internal sealed class AddReferenceDialog : Form
                     fullType + (chosen ? "\u001f1" : "\u001f0");
             RefreshCurrent();
         };
-        var netHint = DialogHelpers.MakeLabel(
+        AddItemToolTip(_netControls);
+        var netHint = WrapLabel(
             "Browsing stages the reference and pre-checks its " +
             "controls. Nothing is applied until OK; Cancel " +
-            "discards every change in this dialog.");
-        netHint.Location = new Point(16, 366);
-        netHint.MaximumSize = new Size(580, 0);
-        netHint.AutoSize = true;
-        netPage.Controls.AddRange(new Control[]
-            { netBrowse, _netInfo, netListLabel, _netControls, netHint });
+            "discards every change in this dialog.", muted: true);
+        netLayout.Controls.Add(netBrowse, 0, 0);
+        netLayout.Controls.Add(_netInfo, 0, 1);
+        netLayout.Controls.Add(netListLabel, 0, 2);
+        netLayout.Controls.Add(_netControls, 0, 3);
+        netLayout.Controls.Add(netHint, 0, 4);
+        netPage.Controls.Add(netLayout);
 
         // ---- COM / OCX tab ---------------------------------------------
-        var comPage = new TabPage("COM / OCX");
-        var comLabel = DialogHelpers.MakeLabel(
+        _comTab = new TabPage("COM / OCX (loading…)")
+            { BackColor = Theme.Surface };
+        var comLayout = PageLayout(6);
+        comLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        comLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        comLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        comLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        comLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 118));
+        comLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
+        var comLabel = WrapLabel(
             "Registered COM/OCX components on this PC (Windows " +
             "registry, 32-bit + 64-bit). Checked = in the project " +
             "after OK; unchecking removes it on OK:");
-        comLabel.Location = new Point(16, 14);
-        comLabel.MaximumSize = new Size(580, 0);
-        comLabel.AutoSize = true;
+        var searchRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0),
+        };
+        searchRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 100f));
+        searchRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Absolute, 150));
         _comSearch = new TextBox
         {
-            Location = new Point(16, 48),
-            Width = 380,
+            Dock = DockStyle.Fill,
             Font = Theme.Ui,
             PlaceholderText = "Search name, ProgID or path…",
             Text = _state.ComSearch,
@@ -1060,40 +1162,31 @@ internal sealed class AddReferenceDialog : Form
         _comSearch.TextChanged += (_, _) =>
         {
             _state.ComSearch = _comSearch.Text;
-            // Debounce: rebuilding the list on every keystroke
-            // flickered and reset scroll/selection while typing.
             _comSearchTimer.Stop();
             _comSearchTimer.Start();
         };
         _comControlsOnly = new CheckBox
         {
             Text = "Controls only",
-            Location = new Point(408, 50),
-            AutoSize = true,
+            Dock = DockStyle.Fill,
             Font = Theme.Ui,
             Checked = _state.ComControlsOnly,
+            TextAlign = ContentAlignment.MiddleLeft,
         };
         _comControlsOnly.CheckedChanged += (_, _) =>
         {
             _state.ComControlsOnly = _comControlsOnly.Checked;
             RefreshComList();
         };
-        _comList = new CheckedListBox
-        {
-            Location = new Point(16, 80),
-            Size = new Size(580, 240),
-            Font = Theme.Ui,
-            CheckOnClick = true,
-        };
+        searchRow.Controls.Add(_comSearch, 0, 0);
+        searchRow.Controls.Add(_comControlsOnly, 1, 0);
+        _comList = MakeCheckedList();
         _comList.ItemCheck += (_, e) =>
         {
             if (_refreshing) return;
             var component = _comShown[e.Index];
             var chosen = e.NewValue == CheckState.Checked;
             _state.SetRegisteredComChecked(component, chosen);
-            // Keep the rendered/checked caches in step so the
-            // next refresh sees "unchanged" and stays a no-op
-            // instead of rebuilding the list around the click.
             if (chosen) _comCheckedKeys.Add(component.StableKey);
             else _comCheckedKeys.Remove(component.StableKey);
             _comCheckedSignature = ComCheckedSignature();
@@ -1103,38 +1196,72 @@ internal sealed class AddReferenceDialog : Form
             RefreshCurrent();
             UpdateComStatus();
         };
-        _comStatus = DialogHelpers.MakeLabel(
-            "Reading the registry…");
-        _comStatus.Location = new Point(16, 326);
-        _comStatus.MaximumSize = new Size(580, 0);
-        _comStatus.AutoSize = true;
-        var comBrowseLabel = DialogHelpers.MakeLabel(
+        AddItemToolTip(_comList);
+        var statusRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0),
+        };
+        statusRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 100f));
+        statusRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Absolute, 180));
+        _comStatus = WrapLabel("Reading the registry…", muted: true);
+        _comProgress = new ProgressBar
+        {
+            Dock = DockStyle.Fill,
+            Style = ProgressBarStyle.Marquee,
+            MarqueeAnimationSpeed = 30,
+        };
+        statusRow.Controls.Add(_comStatus, 0, 0);
+        statusRow.Controls.Add(_comProgress, 1, 0);
+
+        var browseLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 3,
+            Margin = new Padding(0),
+        };
+        browseLayout.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Absolute, 150));
+        browseLayout.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 100f));
+        browseLayout.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Absolute, 150));
+        browseLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        browseLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        browseLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        var comBrowseLabel = WrapLabel(
             "Or browse for a file that is not registered:");
-        comBrowseLabel.Location = new Point(16, 356);
+        browseLayout.SetColumnSpan(comBrowseLabel, 3);
         var comBrowse = DialogHelpers.MakeButton("Browse…");
-        comBrowse.Location = new Point(16, 380);
-        comBrowse.Width = 120;
+        comBrowse.Dock = DockStyle.Fill;
         comBrowse.Click += (_, _) => BrowseOcx();
-        _ocxPathLabel = DialogHelpers.MakeLabel("");
-        _ocxPathLabel.Location = new Point(148, 356);
-        _ocxPathLabel.MaximumSize = new Size(448, 0);
-        _ocxPathLabel.AutoSize = true;
-        var nameLabel = DialogHelpers.MakeLabel("Control / library name:");
-        nameLabel.Location = new Point(148, 380);
+        _ocxPathLabel = WrapLabel("", muted: true);
+        browseLayout.SetColumnSpan(_ocxPathLabel, 2);
+        var nameLabel = WrapLabel("Control / library name:");
         _ocxName = new TextBox
         {
-            Location = new Point(148, 404),
-            Width = 300,
+            Dock = DockStyle.Fill,
             Font = Theme.Ui,
             Text = _state.OcxName,
         };
         _ocxName.TextChanged += (_, _) =>
             _state.OcxName = _ocxName.Text;
         var comAdd = DialogHelpers.MakeButton("Add Reference");
-        comAdd.Location = new Point(460, 404);
-        comAdd.Width = 136;
+        comAdd.Dock = DockStyle.Fill;
         comAdd.Click += (_, _) => AddOcx();
-        var comInfo = DialogHelpers.MakeLabel(
+        browseLayout.Controls.Add(comBrowseLabel, 0, 0);
+        browseLayout.Controls.Add(comBrowse, 0, 1);
+        browseLayout.Controls.Add(_ocxPathLabel, 1, 1);
+        browseLayout.Controls.Add(nameLabel, 0, 2);
+        browseLayout.Controls.Add(_ocxName, 1, 2);
+        browseLayout.Controls.Add(comAdd, 2, 2);
+
+        var comInfo = WrapLabel(
             "Added OCX controls join the toolbox Custom group on OK " +
             "and are hosted for real (AxHost) with their actual " +
             "properties/events from the type library. Most OCXs " +
@@ -1142,36 +1269,56 @@ internal sealed class AddReferenceDialog : Form
             "designer shows the live control when this IDE runs " +
             "as win-x86; otherwise a labeled placeholder explains " +
             "why. The OCX must be registered (regsvr32) on the " +
-            "target PC, as with VB6.");
-        comInfo.Location = new Point(16, 446);
-        comInfo.MaximumSize = new Size(580, 0);
-        comInfo.AutoSize = true;
-        comPage.Controls.AddRange(new Control[]
-        {
-            comLabel, _comSearch, _comControlsOnly, _comList,
-            _comStatus, comBrowseLabel, comBrowse, _ocxPathLabel,
-            nameLabel, _ocxName, comAdd, comInfo,
-        });
+            "target PC, as with VB6.", muted: true);
+        comLayout.Controls.Add(comLabel, 0, 0);
+        comLayout.Controls.Add(searchRow, 0, 1);
+        comLayout.Controls.Add(_comList, 0, 2);
+        comLayout.Controls.Add(statusRow, 0, 3);
+        comLayout.Controls.Add(browseLayout, 0, 4);
+        comLayout.Controls.Add(comInfo, 0, 5);
+        _comTab.Controls.Add(comLayout);
 
         // ---- Current tab -------------------------------------------------
-        var currentPage = new TabPage("Current");
+        var currentPage = new TabPage("Current")
+            { BackColor = Theme.Surface };
+        var currentLayout = PageLayout(2);
+        currentLayout.RowStyles.Add(
+            new RowStyle(SizeType.Percent, 100f));
+        currentLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         _current = new ListBox
         {
-            Location = new Point(16, 14),
-            Size = new Size(580, 420),
+            Dock = DockStyle.Fill,
             Font = Theme.Ui,
+            HorizontalScrollbar = true,
+            ScrollAlwaysVisible = true,
+            IntegralHeight = false,
+            BorderStyle = BorderStyle.FixedSingle,
         };
+        AddItemToolTip(_current);
+        var removeRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0),
+        };
+        removeRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Absolute, 140));
+        removeRow.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 100f));
         var remove = DialogHelpers.MakeButton("Remove");
-        remove.Location = new Point(16, 446);
-        remove.Width = 120;
+        remove.Dock = DockStyle.Fill;
         remove.Click += (_, _) => RemoveSelected();
-        var currentHint = DialogHelpers.MakeLabel(
-            "Staged references. OK applies, Cancel discards.");
-        currentHint.Location = new Point(148, 452);
-        currentPage.Controls.AddRange(
-            new Control[] { _current, remove, currentHint });
+        var currentHint = WrapLabel(
+            "Staged references. OK applies, Cancel discards.",
+            muted: true);
+        removeRow.Controls.Add(remove, 0, 0);
+        removeRow.Controls.Add(currentHint, 1, 0);
+        currentLayout.Controls.Add(_current, 0, 0);
+        currentLayout.Controls.Add(removeRow, 0, 1);
+        currentPage.Controls.Add(currentLayout);
 
-        tabs.TabPages.AddRange(new[] { netPage, comPage, currentPage });
+        tabs.TabPages.AddRange(new[] { netPage, _comTab, currentPage });
         var ok = DialogHelpers.MakeButton("OK", primary: true);
         ok.Click += (_, _) => ApplyAndClose();
         var cancel = DialogHelpers.MakeButton("Cancel");
@@ -1184,11 +1331,30 @@ internal sealed class AddReferenceDialog : Form
         RefreshNetControls();
         RefreshOcxFields();
         RefreshCurrent();
-        // The registry load starts in OnLoad, not here: the
-        // window handle does not exist yet in the constructor,
-        // and a fast completion marshaling back before Show
-        // could be lost, leaving "Reading the registry…" (or an
-        // empty list) for the whole session.
+        // Start the registry enumeration NOW, in the constructor,
+        // so results are ready (or visibly loading with progress)
+        // when the dialog appears — not after tab switching
+        // (2026-12-13 user test). The loader is load-once; the
+        // OnLoad call below is then a no-op. Completion resumes
+        // on the UI thread and renders the list even while the
+        // COM tab is not selected.
+        LoadRegisteredCom();
+    }
+
+    /// <summary>Full row text as a tooltip: filenames/paths are
+    /// confirmable even when the column is narrower than the
+    /// text.</summary>
+    private void AddItemToolTip(ListBox list)
+    {
+        list.MouseMove += (_, e) =>
+        {
+            var index = list.IndexFromPoint(e.Location);
+            var text = index >= 0 && index < list.Items.Count
+                ? list.Items[index]?.ToString()
+                : null;
+            if (_toolTip.GetToolTip(list) != text)
+                _toolTip.SetToolTip(list, text);
+        };
     }
 
     protected override void OnLoad(EventArgs e)
@@ -1264,16 +1430,26 @@ internal sealed class AddReferenceDialog : Form
             // LoadAsync turns source failures into loader Error;
             // this is only a last-resort guard for async void.
             if (IsDisposed || _comLoader.IsClosed) return;
+            _comProgress.Visible = false;
+            _comTab.Text = "COM / OCX";
             _comStatus.Text = "Could not read the registry: " +
                 ex.Message + " Browse for a file instead.";
             return;
         }
         if (!applied || IsDisposed || _comLoader.IsClosed) return;
+        _comProgress.Visible = false;
         if (_comLoader.Error is { } error)
         {
+            _comTab.Text = "COM / OCX";
             _comStatus.Text = error;
             return;
         }
+        // Render immediately, whichever tab is selected, and put
+        // the count in the tab title so the installed list is
+        // visibly there without switching tabs to coax it.
+        _comTab.Text = _comLoader.Catalog is { } catalog
+            ? $"COM / OCX ({catalog.Components.Count})"
+            : "COM / OCX";
         RefreshComList();
     }
 

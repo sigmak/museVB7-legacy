@@ -16,7 +16,11 @@ public sealed record CompileResult(byte[] Dll, string GeneratedCSharp,
     AxBitnessDecision? ActiveXDecision = null,
     // Non-fatal compile warnings (e.g. OCX control compiled to the
     // placeholder because no type-library model was supplied).
-    IReadOnlyList<string>? Warnings = null);
+    IReadOnlyList<string>? Warnings = null,
+    // Project uses ADODB: vb7c adds the Microsoft.Data.SqlClient
+    // NuGet package to the generated publish project (only then,
+    // so non-database programs stay light).
+    bool UsesAdo = false);
 
 /// <summary>One source file of a project compile (.bas/.cls/.frm).
 /// SourcePath (when known) anchors relative form-icon paths.</summary>
@@ -173,7 +177,8 @@ public static class VbCompiler
         }
         return new CompileResult(stream.ToArray(), csharp, assemblyName,
             options.WinForms, options.StartupForm, iconResources,
-            codeGen.ActiveXDecision, codeGen.ActiveXWarnings);
+            codeGen.ActiveXDecision, codeGen.ActiveXWarnings,
+            codeGen.UsesAdo);
     }
 
     /// <summary>.frx blobs referenced by OCX controls on the forms,
@@ -415,7 +420,8 @@ public static class VbCompiler
     /// </summary>
     public static byte[] CreateAppHost(string dllFileName,
         VersionInfo? version = null, string? exeFileName = null,
-        byte[]? icon = null, string runtimeId = "win-x64")
+        byte[]? icon = null, string runtimeId = "win-x64",
+        bool guiSubsystem = true)
     {
         var template = FindAppHostTemplate(runtimeId)
             ?? throw new CompileException(
@@ -447,12 +453,14 @@ public static class VbCompiler
             throw new CompileException($"dll name '{dllFileName}' is too long for apphost");
         Array.Clear(bytes, index, placeholderBytes.Length);
         nameBytes.CopyTo(bytes, index);
-        // GUI subsystem (2 = Windows GUI, no console window), as SDK
-        // publish does for WinExe: PE optional header Subsystem field.
+        // Subsystem: 2 = Windows GUI (no console window), as SDK
+        // publish does for WinExe; 3 = console (the type-library
+        // helper, whose stdout is the protocol channel).
         var peOffset = BitConverter.ToInt32(bytes, 0x3C);
         var subsystemOffset = peOffset + 4 + 20 + 68;
         if (subsystemOffset + 2 <= bytes.Length)
-            BitConverter.GetBytes((ushort)2).CopyTo(bytes, subsystemOffset);
+            BitConverter.GetBytes((ushort)(guiSubsystem ? 2 : 3))
+                .CopyTo(bytes, subsystemOffset);
         if (version is not null || icon is not null)
         {
             var assemblyName = Path.GetFileNameWithoutExtension(dllFileName);

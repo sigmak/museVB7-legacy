@@ -781,8 +781,17 @@ public static class VbParser
                 case "VsNew":
                 {
                     var inner = ParseExpr(RuleKids(node).First(n => Rule(n).StartsWith("Vs")));
-                    return inner is NameExpr nn
-                        ? new NewExpr(nn.Name)
+                    // New ADODB.Connection: dotted type name.
+                    string? DottedName(Expr e) => e switch
+                    {
+                        NameExpr nn => nn.Name,
+                        MemberExpr mm when mm.Target is not null &&
+                            DottedName(mm.Target) is { } prefix =>
+                            prefix + "." + mm.Name,
+                        _ => null,
+                    };
+                    return DottedName(inner) is { } typeName
+                        ? new NewExpr(typeName)
                         : throw new CompileException($"Unsupported New expression: {node.GetText()}");
                 }
                 case "VsTypeOf":

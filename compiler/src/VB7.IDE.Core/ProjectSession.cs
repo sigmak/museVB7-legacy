@@ -703,6 +703,24 @@ public sealed class ProjectSession
         return result;
     }
 
+    /// <summary>PE bitness of every OCX/COM reference whose file
+    /// can be located (header bytes only — never loads the OCX).
+    /// Drives the x86-IDE relaunch offer for 32-bit OCX projects.</summary>
+    public IReadOnlyList<AxBitness> OcxReferenceBitnesses()
+    {
+        var result = new List<AxBitness>();
+        foreach (var reference in Project.References.Where(r =>
+                     r.Kind is ReferenceKind.OcxControl or
+                               ReferenceKind.ComTypeLibrary))
+        {
+            var path = ResolveOcxPath(reference);
+            result.Add(path is null
+                ? AxBitness.Unknown
+                : PeBitness.ReadFile(path));
+        }
+        return result;
+    }
+
     private string? ResolveOcxPath(ProjectReference reference)
     {
         var resolved = reference.ResolvePath(ProjectDirectory);

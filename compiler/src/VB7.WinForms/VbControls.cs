@@ -793,8 +793,9 @@ public class VbLine : Control, IVbControl
 /// <summary>
 /// DataGrid (VB.DataGrid / MSDataGridLib.DataGrid) over DataGridView,
 /// basic: array DataSource (1-D/2-D VB6 arrays, as the interpreter),
-/// Row/Col/Text, AddItem/RemoveItem/Clear/Refresh. No ADO/Recordset
-/// binding, no Columns collection (documented limits, as phase 3A).
+/// ADODB Recordset snapshot binding, Row/Col/Text,
+/// AddItem/RemoveItem/Clear/Refresh. No Columns collection
+/// (documented limit, as phase 3A).
 /// </summary>
 public class VbDataGrid : DataGridView, IVbControl
 {
@@ -842,6 +843,14 @@ public class VbDataGrid : DataGridView, IVbControl
         get => base.DataSource;
         set
         {
+            if (value is VB7.Ado.Recordset recordset)
+            {
+                // Set DataGrid1.DataSource = rs: snapshot binding
+                // (copy; grid edits do not write back to the
+                // recordset — documented limit).
+                base.DataSource = recordset.ToDataTable();
+                return;
+            }
             if (value is null || value is System.Collections.IList ||
                 value is System.ComponentModel.IListSource)
             {
@@ -895,7 +904,7 @@ public class VbDataGrid : DataGridView, IVbControl
             return rows;
         }
         throw new VBRuntimeException(13,
-            "DataGrid.DataSource: only VB6 arrays are supported");
+            "DataGrid.DataSource: only VB6 arrays and ADODB Recordset are supported");
     }
 
     /// <summary>VB6 AddItem: tab-separated row text.</summary>
