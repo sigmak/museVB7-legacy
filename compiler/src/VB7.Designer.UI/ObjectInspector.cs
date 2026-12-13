@@ -60,6 +60,14 @@ public sealed class ObjectInspector : Panel
     /// can leave keyboard shortcuts (Delete, arrows…) to the grid.</summary>
     public bool IsEditing => _propertyGrid.IsCurrentCellInEditMode;
 
+    /// <summary>Context-menu "Properties": show the Properties
+    /// tab and focus the grid for the current selection.</summary>
+    public void FocusProperties()
+    {
+        _tabs.SelectedIndex = 0;
+        _propertyGrid.Focus();
+    }
+
     /// <summary>The bound session, or null while no Design tab is
     /// active (grids empty, nothing editable).</summary>
     public DesignerSession? Session => _session;

@@ -27,6 +27,7 @@ internal sealed class MainForm : Form
         _session = session;
         _canvas = new DesignCanvas(session);
         _canvas.HandlerRequested += OnHandlerRequested;
+        _canvas.PropertiesRequested += _ => _inspector.FocusProperties();
         _palette.AddRequested += item => _session.AddControl(item);
         _inspector.HandlerRequested += OnHandlerRequested;
         _inspector.SetSession(session);
@@ -536,6 +537,17 @@ internal sealed class MainForm : Form
             switch (keyData)
             {
                 case Keys.Delete: _session.DeleteSelection(); return true;
+                case Keys.Control | Keys.X:
+                    if (_session.CutSelectionToText() is { } cut)
+                        Clipboard.SetText(cut);
+                    return true;
+                case Keys.Control | Keys.C:
+                    if (_session.CopySelectionToText() is { } copy)
+                        Clipboard.SetText(copy);
+                    return true;
+                case Keys.Control | Keys.V:
+                    _session.PasteFromText(Clipboard.GetText());
+                    return true;
                 case Keys.Control | Keys.D:
                     _session.DuplicateSelection(); return true;
                 case Keys.Control | Keys.A: _session.SelectAll(); return true;

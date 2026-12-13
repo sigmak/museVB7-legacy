@@ -278,6 +278,23 @@ SysWOW64의 regsvr32). 32비트 .NET 10 Desktop Runtime을
       호스트 bounds(twips)/Visible로 동작한다. 타입 라이브러리에
       없는 .frm 속성은 Output에 "has no member … skipped" 로그만
       남고 활성화는 실패하지 않는다
+- [ ] **fpSpread 드래그 이동 + 우클릭 메뉴** (2026-12-14 재확인:
+      실제 Spread가 표시되고 크기 조절은 되지만 마우스 드래그로
+      이동이 안 되던 문제 수정 — OCX 자체 창이 마우스 메시지를
+      가져가 디자이너 드래그가 시작되지 않았다. 이제 디자이너가
+      메시지 필터로 가로채 선택/이동/더블클릭/우클릭을 처리하고
+      OCX는 디자인 타임에 동작하지 않는다). x86 IDE에서
+      fpSpread를 마우스로 끌어 이동할 수 있고(그리드 스냅/가이드
+      표시), 클릭만 하면 선택만 되고 움직이지 않으며, 드래그 중
+      Esc를 누르면 원래 위치로 돌아온다. 더블클릭하면 기본
+      이벤트 핸들러로 이동한다. 우클릭하면 팝업 메뉴(Cut/Copy/
+      Paste/Delete, Bring to Front/Send to Back, Lock, OCX
+      Properties.../동사(About 등), Properties)가 뜨고,
+      Properties...는 Spread 자체 속성 페이지를, 동사는 해당
+      디자이너 창을 연다. 표준/.NET 커스텀 컨트롤과 폼 빈 곳
+      우클릭도 같은 메뉴가 뜬다. Lock한 컨트롤은 드래그/크기
+      조절이 안 되고, Ctrl+X/C/V 잘라내기/복사/붙여넣기가
+      동작한다(붙여넣기는 새 이름+한 그리드 오프셋)
 - [ ] Object Inspector에 타입 라이브러리의 속성(Rows/Cols 등)이
       OCX 카테고리로 뜨고, Rows를 바꾸면 캔버스의 실제 그리드
       행 수가 바뀐다. BackColor는 색상 선택, Font는 폰트

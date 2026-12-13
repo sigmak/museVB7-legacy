@@ -447,6 +447,19 @@ internal sealed class MainForm : Form
             Item("Replace…", (_, _) => ShowFind(replace: true), "Ctrl+H"),
             Item("Go to Line…", (_, _) => GoToLine(), "Ctrl+G"),
             new ToolStripSeparator(),
+            Item("Cut", (_, _) =>
+            {
+                if (ActiveDesigner?.CutSelectionToText() is { } cut)
+                    Clipboard.SetText(cut);
+            }, "Ctrl+X"),
+            Item("Copy", (_, _) =>
+            {
+                if (ActiveDesigner?.CopySelectionToText() is { } copy)
+                    Clipboard.SetText(copy);
+            }, "Ctrl+C"),
+            Item("Paste", (_, _) =>
+                ActiveDesigner?.PasteFromText(Clipboard.GetText()),
+                "Ctrl+V"),
             Item("Duplicate", (_, _) =>
                 ActiveDesigner?.DuplicateSelection(), "Ctrl+D"),
             Item("Delete", (_, _) =>
@@ -1085,6 +1098,8 @@ internal sealed class MainForm : Form
             view.ViewChanged += _ => UpdateRightPanel();
             view.HandlerRequested += (v, control, eventName) =>
                 v.EnsureHandlerAndJump(control, eventName);
+            view.PropertiesRequested += (_, _) =>
+                _inspector.FocusProperties();
             view.DiagnosticLog += message =>
             {
                 _output.AppendText($"> {message}\r\n");
@@ -2371,6 +2386,17 @@ internal sealed class MainForm : Form
             {
                 case Keys.Delete:
                     designer.DeleteSelection(); return true;
+                case Keys.Control | Keys.X:
+                    if (designer.CutSelectionToText() is { } cut)
+                        Clipboard.SetText(cut);
+                    return true;
+                case Keys.Control | Keys.C:
+                    if (designer.CopySelectionToText() is { } copy)
+                        Clipboard.SetText(copy);
+                    return true;
+                case Keys.Control | Keys.V:
+                    designer.PasteFromText(Clipboard.GetText());
+                    return true;
                 case Keys.Control | Keys.D:
                     designer.DuplicateSelection(); return true;
                 case Keys.Control | Keys.A:

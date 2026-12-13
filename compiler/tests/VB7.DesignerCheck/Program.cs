@@ -2621,6 +2621,340 @@ Check("toolbox icons: OCX PE icon/bitmap resources extracted", () =>
         "bitmap-only PE toolbox image is the bitmap");
 });
 
+
+// ---- OCX drag-move: foreign child window mouse routing ----------
+// 2026-12-14 Windows test: fpSpread hosted for real and resized,
+// but mouse-dragging to move it did nothing — the OCX's own child
+// window ate every mouse message, so the canvas handlers wired to
+// the VbAxHost wrapper never fired. The canvas now intercepts
+// foreign-child messages via a message filter; the routing policy
+// + gesture machine are core logic, verified here.
+Check("mouse routing: foreign child intercepted, rest passes", () =>
+{
+    // Foreign child window (real OCX window inside the host):
+    // designer owns the mouse, originals are swallowed.
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.LeftDown,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
+        DesignerMouseAction.DesignerGesture, "OCX left-down starts gesture");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.Move,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: true) ==
+        DesignerMouseAction.DesignerGesture, "OCX move tracks drag");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.Move,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
+        DesignerMouseAction.DesignerGesture, "OCX move is designer hover");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.LeftUp,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: true) ==
+        DesignerMouseAction.DesignerGesture, "OCX left-up finishes drag");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.LeftUp,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
+        DesignerMouseAction.Swallow, "paired OCX left-up swallowed");
+    Assert(CanvasMouseRouting.Decide(
+        DesignerMouseMessage.LeftDoubleClick,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
+        DesignerMouseAction.DesignerDoubleClick,
+        "OCX double-click opens handler");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.RightDown,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
+        DesignerMouseAction.DesignerContextMenu,
+        "OCX right-down is designer context menu");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.ContextMenu,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
+        DesignerMouseAction.DesignerContextMenu,
+        "OCX context-menu message intercepted");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.RightUp,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
+        DesignerMouseAction.Swallow, "OCX right-up swallowed");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.Wheel,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
+        DesignerMouseAction.Swallow, "OCX wheel inert at design time");
+    // Everything else passes through: the designed visual itself
+    // (standard controls keep their handler path, no double-fire),
+    // designer surfaces/adornments, and outside the canvas.
+    foreach (var target in new[]
+    {
+        DesignerMouseTarget.DesignedVisual,
+        DesignerMouseTarget.CanvasSurface,
+        DesignerMouseTarget.Adornment,
+        DesignerMouseTarget.OutsideCanvas,
+    })
+    foreach (var message in Enum.GetValues<DesignerMouseMessage>())
+        Assert(CanvasMouseRouting.Decide(message, target,
+            gestureActive: true) == DesignerMouseAction.PassThrough,
+            $"{message} to {target} passes through");
+});
+
+Check("OCX-hosted drag: down-move-up moves, click/Esc do not", () =>
+{
+    // Mirror DesignCanvas with every message arriving from the
+    // OCX's foreign child window (routing = DesignerGesture):
+    // down begins the move gesture BEFORE selecting, moves apply
+    // the absolute delta from gesture start, up finishes.
+    var session = DesignerSession.NewForm();
+    session.SnapEnabled = false;
+    var spread = session.AddControl(
+        ControlCatalog.FindPaletteItem("PictureBox")!,
+        left: 300, top: 240);
+    var other = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!,
+        left: 3000, top: 240);
+    session.Select(session.Document.Root);
+    var gesture = new CanvasGestureMachine();
+    var before = session.GetBounds(spread);
+
+    // Plain click on the OCX: selects, moves nothing.
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.LeftDown,
+        DesignerMouseTarget.ForeignChildWindow, gesture.IsActive) ==
+        DesignerMouseAction.DesignerGesture, "click routed to designer");
+    Assert(gesture.BeginMove(100, 80, before), "move gesture begins");
+    session.BeginTransaction();
+    session.Select(spread);
+    gesture.AnchorStartBounds(session.GetBounds(
+        session.PrimarySelection!));
+    var (zeroX, zeroY) = CanvasGeometry.DragDeltaTwips(
+        gesture.StartPx.X, gesture.StartPx.Y, 100, 80, zoom: 1.0);
+    Assert(zeroX == 0 && zeroY == 0 &&
+           session.GetBounds(spread) == before,
+        "clicking the OCX selects without moving it");
+    Assert(gesture.Finish() == CanvasGestureKind.Move &&
+           !gesture.IsActive, "click gesture finishes");
+    session.EndTransaction();
+    Assert(session.PrimarySelection == spread, "OCX selected by click");
+
+    // Drag: +40px, +20px at zoom 1 = +600, +300 twips.
+    Assert(gesture.BeginMove(100, 80, session.GetBounds(spread)),
+        "drag gesture begins");
+    session.BeginTransaction();
+    var (dx, dy) = CanvasGeometry.DragDeltaTwips(
+        gesture.StartPx.X, gesture.StartPx.Y, 140, 100, zoom: 1.0);
+    var target = CanvasGeometry.MovedBounds(gesture.StartBounds, dx, dy);
+    var current = session.GetBounds(spread);
+    session.MoveSelection(target.Left - current.Left,
+        target.Top - current.Top);
+    // A second begin (double-click race) cannot corrupt the drag.
+    Assert(!gesture.BeginMove(0, 0, before) &&
+           !gesture.BeginResize("se", 0, 0, before) &&
+           gesture.IsMoving, "second gesture begin rejected");
+    Assert(gesture.Finish() == CanvasGestureKind.Move, "drag finishes");
+    session.EndTransaction();
+    Assert(session.GetBounds(spread) == new TwipRect(
+        before.Left + 600, before.Top + 300,
+        before.Width, before.Height),
+        $"OCX dragged by exact delta (got {session.GetBounds(spread)})");
+    Assert(session.GetBounds(other).Left == 3000,
+        "unselected sibling untouched");
+
+    // Esc mid-drag restores the exact start bounds, no undo step.
+    var dragged = session.GetBounds(spread);
+    Assert(gesture.BeginMove(200, 200, dragged), "esc drag begins");
+    session.BeginTransaction();
+    session.MoveSelection(450, 450);
+    Assert(session.GetBounds(spread) != dragged, "esc drag moved first");
+    Assert(gesture.Cancel() == CanvasGestureKind.Move &&
+           !gesture.IsActive, "esc cancels gesture");
+    session.SetBounds(spread, dragged.Left, dragged.Top,
+        dragged.Width, dragged.Height, snap: false);
+    session.CancelTransaction();
+    Assert(session.GetBounds(spread) == dragged,
+        "esc restores pre-drag bounds exactly");
+
+    // Multi-select drag through the OCX moves the whole selection.
+    session.Select(spread);
+    session.Select(other, additive: true);
+    var spreadBefore = session.GetBounds(spread);
+    var otherBefore = session.GetBounds(other);
+    Assert(gesture.BeginMove(50, 50,
+        session.GetBounds(session.PrimarySelection!)),
+        "multi drag begins");
+    session.BeginTransaction();
+    var (mdx, mdy) = CanvasGeometry.DragDeltaTwips(
+        gesture.StartPx.X, gesture.StartPx.Y, 60, 44, zoom: 2.0);
+    var mTarget = CanvasGeometry.MovedBounds(
+        gesture.StartBounds, mdx, mdy);
+    var mCurrent = session.GetBounds(session.PrimarySelection!);
+    session.MoveSelection(mTarget.Left - mCurrent.Left,
+        mTarget.Top - mCurrent.Top);
+    gesture.Finish();
+    session.EndTransaction();
+    Assert(session.GetBounds(spread).Left ==
+           spreadBefore.Left + mdx &&
+           session.GetBounds(other).Left == otherBefore.Left + mdx &&
+           session.GetBounds(spread).Top == spreadBefore.Top + mdy,
+        "multi-selection follows OCX drag at 200% zoom");
+});
+
+
+Check("context menu model per control kind", () =>
+{
+    static List<DesignerMenuCommand> Commands(
+        IReadOnlyList<DesignerMenuItem> items) =>
+        items.Select(i => i.Command).ToList();
+
+    // Standard/custom: edit + z-order + lock + properties.
+    foreach (var kind in new[]
+    {
+        DesignerMenuTargetKind.Standard,
+        DesignerMenuTargetKind.Custom,
+    })
+    {
+        var menu = DesignerContextMenu.Build(kind, 1,
+            canPaste: false, locked: true, hasPropertyPages: false);
+        Assert(Commands(menu).SequenceEqual(new[]
+        {
+            DesignerMenuCommand.Cut, DesignerMenuCommand.Copy,
+            DesignerMenuCommand.Paste, DesignerMenuCommand.Delete,
+            DesignerMenuCommand.Separator,
+            DesignerMenuCommand.BringToFront,
+            DesignerMenuCommand.SendToBack,
+            DesignerMenuCommand.Separator,
+            DesignerMenuCommand.Lock,
+            DesignerMenuCommand.Separator,
+            DesignerMenuCommand.Properties,
+        }), $"{kind} menu shape");
+        Assert(!menu.First(i =>
+            i.Command == DesignerMenuCommand.Paste).Enabled,
+            "paste disabled without designer clipboard");
+        Assert(menu.First(i =>
+            i.Command == DesignerMenuCommand.Lock).Checked,
+            "lock checked when locked");
+    }
+
+    // OCX single: property pages + verbs before Properties.
+    var verbs = new[]
+    {
+        new OcxVerbInfo(1, "&About", true, false),
+        new OcxVerbInfo(2, "Spread &Designer...", true, false),
+    };
+    var ocx = DesignerContextMenu.Build(
+        DesignerMenuTargetKind.Ocx, 1, canPaste: true,
+        locked: false, hasPropertyPages: true, verbs);
+    var ocxCommands = Commands(ocx);
+    Assert(ocxCommands.Contains(
+        DesignerMenuCommand.OcxPropertyPages), "OCX Properties... entry");
+    Assert(ocx.Count(i =>
+        i.Command == DesignerMenuCommand.OcxVerb) == 2 &&
+        ocx.First(i => i.Command == DesignerMenuCommand.OcxVerb)
+            .VerbId == 1, "OCX verb entries carry verb ids");
+    Assert(ocxCommands.IndexOf(DesignerMenuCommand.OcxPropertyPages) <
+           ocxCommands.IndexOf(DesignerMenuCommand.Properties),
+        "OCX entries before inspector Properties");
+    Assert(ocx.First(i =>
+        i.Command == DesignerMenuCommand.Paste).Enabled,
+        "paste enabled with designer clipboard");
+
+    // OCX multi-select: no per-control OCX entries.
+    var multi = DesignerContextMenu.Build(
+        DesignerMenuTargetKind.Ocx, 3, canPaste: true,
+        locked: false, hasPropertyPages: true, verbs);
+    Assert(!Commands(multi).Contains(
+        DesignerMenuCommand.OcxPropertyPages) &&
+        !Commands(multi).Contains(DesignerMenuCommand.OcxVerb),
+        "multi-select hides OCX entries");
+
+    // Form: paste + properties only. Menu: no z-order/lock.
+    Assert(Commands(DesignerContextMenu.Build(
+        DesignerMenuTargetKind.Form, 1, true, false, false))
+        .SequenceEqual(new[]
+        {
+            DesignerMenuCommand.Paste, DesignerMenuCommand.Separator,
+            DesignerMenuCommand.Properties,
+        }), "form menu shape");
+    var menuKind = Commands(DesignerContextMenu.Build(
+        DesignerMenuTargetKind.Menu, 1, true, false, false));
+    Assert(!menuKind.Contains(DesignerMenuCommand.BringToFront) &&
+           !menuKind.Contains(DesignerMenuCommand.Lock) &&
+           menuKind.Contains(DesignerMenuCommand.Cut),
+        "menu control menu shape");
+});
+
+Check("OCX verb mapping: menu verbs kept, actions dropped", () =>
+{
+    var raw = new[]
+    {
+        new OcxVerbRaw(-1, "Show", 0, 0),
+        new OcxVerbRaw(-4, "UIActivate", 0, 2),
+        new OcxVerbRaw(-7, "Properties", 0, 2),
+        new OcxVerbRaw(0, "Edit", 0, 2),
+        new OcxVerbRaw(1, "&About", 0, 0), // no attrib: still shown
+        new OcxVerbRaw(2, "Spread Designer...", 0x2, 2), // disabled
+        new OcxVerbRaw(3, "Checked Verb", 0x8, 2),
+        new OcxVerbRaw(3, "Duplicate", 0, 2),
+        new OcxVerbRaw(4, "", 0, 2),
+        new OcxVerbRaw(5, null, 0, 2),
+        new OcxVerbRaw(-8, "Unknown Action", 0, 0),
+    };
+    var withPages = OcxVerbMapping.Map(raw, hasPropertyPages: true);
+    Assert(withPages.Select(v => v.VerbId)
+            .SequenceEqual(new[] { 0, 1, 2, 3 }),
+        "verbs with property pages: " +
+        string.Join(",", withPages.Select(v => v.VerbId)));
+    Assert(!withPages.First(v => v.VerbId == 2).Enabled &&
+           withPages.First(v => v.VerbId == 3).Checked,
+        "MF_DISABLED/MF_CHECKED mapped");
+    var noPages = OcxVerbMapping.Map(raw, hasPropertyPages: false);
+    Assert(noPages.Select(v => v.VerbId)
+            .SequenceEqual(new[] { -7, 0, 1, 2, 3 }),
+        "Properties verb kept when no property pages");
+});
+
+Check("clipboard cut/copy/paste + lock through session", () =>
+{
+    var session = DesignerSession.NewForm();
+    session.SnapEnabled = false;
+    var frame = session.AddControl(
+        ControlCatalog.FindPaletteItem("VB.Frame")!,
+        left: 240, top: 240);
+    var button = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!,
+        parent: frame, left: 120, top: 120);
+    session.Select(button);
+
+    var text = session.CopySelectionToText();
+    Assert(text is not null &&
+           DesignerSession.IsClipboardText(text) &&
+           !DesignerSession.IsClipboardText("hello") &&
+           !DesignerSession.IsClipboardText(null),
+        "copy produces marked clipboard text");
+    Assert(session.PasteFromText("hello") == 0,
+        "foreign clipboard text pastes nothing");
+    Assert(session.PasteFromText(text) == 1, "paste one control");
+    var pasted = session.PrimarySelection!;
+    Assert(pasted != button && pasted.Parent == frame &&
+           pasted.Name != button.Name,
+        $"pasted into same parent with fresh name ({pasted.Name})");
+    Assert(session.GetBounds(pasted).Left ==
+           session.GetBounds(button).Left + session.GridTwips,
+        "paste offset by one grid step");
+
+    // Cut removes; paste brings it back (fresh name again).
+    session.Select(button);
+    var cut = session.CutSelectionToText();
+    Assert(cut is not null &&
+           session.Document.AllControls().All(c => c != button),
+        "cut removes the control");
+    Assert(session.PasteFromText(cut) == 1 &&
+           session.PrimarySelection!.Parent == frame,
+        "cut/paste round-trips into the frame");
+
+    // Lock: selection toggles, MoveSelection skips locked.
+    var target = session.PrimarySelection!;
+    session.Select(target);
+    Assert(session.ToggleLockSelection() && session.IsLocked(target),
+        "lock toggles on");
+    var lockedBounds = session.GetBounds(target);
+    session.MoveSelection(300, 300);
+    Assert(session.GetBounds(target) == lockedBounds,
+        "locked control does not move");
+    Assert(!session.ToggleLockSelection() &&
+           !session.IsLocked(target), "lock toggles off");
+    session.MoveSelection(300, 0);
+    Assert(session.GetBounds(target).Left == lockedBounds.Left + 300,
+        "unlocked control moves again");
+    // Lock is IDE state: never in the saved .frm.
+    session.SetLocked(target, true);
+    Assert(!session.SaveToString().Contains("VB7Lock"),
+        "lock not persisted to .frm");
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

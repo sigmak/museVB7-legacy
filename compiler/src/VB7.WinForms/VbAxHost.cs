@@ -1101,6 +1101,159 @@ public class VbAxHost : AxHost, IVbControl
         }
     }
 
+
+    // ---- verbs (IOleObject::EnumVerbs / DoVerb) ------------------------
+    //
+    // The control's own designer entries (About, a custom designer
+    // verb, Properties) for the designer's right-click menu, like
+    // VB6/VS. Enumeration mapping (which verbs are menu items) is
+    // OcxVerbMapping, headless-tested; this is only the COM call.
+    // OLEVERB entries are read through a manual buffer — an array
+    // parameter would marshal as SAFEARRAY and crash the CLR (the
+    // 2026-12-13 GetIDsOfNames lesson; the IdeCheck scan forbids
+    // array parameters on every COM interface).
+
+    /// <summary>Menu-ready verbs the control offers; empty when it
+    /// has none or does not implement IOleObject verbs.</summary>
+    public IReadOnlyList<(int VerbId, string Name, bool Enabled,
+        bool Checked)> GetOcxVerbs()
+    {
+        var raw = new List<OcxVerbRaw>();
+        try
+        {
+            if (EnsureOcx() is not IOleObject oleObject)
+                return Array.Empty<(int, string, bool, bool)>();
+            var hr = oleObject.EnumVerbs(out var enumerator);
+            if (hr < 0 || enumerator is null)
+                return Array.Empty<(int, string, bool, bool)>();
+            try
+            {
+                var entrySize = Marshal.SizeOf<OleVerb>();
+                var buffer = Marshal.AllocHGlobal(entrySize);
+                try
+                {
+                    while (true)
+                    {
+                        Marshal.WriteIntPtr(buffer, IntPtr.Zero);
+                        hr = enumerator.Next(1, buffer, out var fetched);
+                        if (hr < 0 || fetched == 0) break;
+                        var entry = Marshal.PtrToStructure<OleVerb>(
+                            buffer);
+                        var name = entry.Name == IntPtr.Zero
+                            ? null
+                            : Marshal.PtrToStringUni(entry.Name);
+                        if (entry.Name != IntPtr.Zero)
+                            Marshal.FreeCoTaskMem(entry.Name);
+                        raw.Add(new OcxVerbRaw(entry.VerbId, name,
+                            entry.Flags, entry.Attribs));
+                    }
+                }
+                finally { Marshal.FreeHGlobal(buffer); }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(enumerator);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException
+                                       or COMException)
+        {
+            return Array.Empty<(int, string, bool, bool)>();
+        }
+        return OcxVerbMapping.Map(raw, HasOcxPropertyPages)
+            .Select(v => (v.VerbId, v.Name, v.Enabled, v.Checked))
+            .ToList();
+    }
+
+    /// <summary>Execute one verb (IOleObject::DoVerb) — About
+    /// boxes, custom designer windows, Properties. Throws
+    /// InvalidOperationException naming the HRESULT on failure;
+    /// the designer logs it and stays up.</summary>
+    public void ExecuteOcxVerb(int verbId, IWin32Window? owner = null)
+    {
+        if (EnsureOcx() is not IOleObject oleObject)
+            throw new InvalidOperationException(
+                $"{DisplayName()}: control does not implement " +
+                "IOleObject verbs.");
+        var rect = new OleRect
+        {
+            Left = Bounds.Left, Top = Bounds.Top,
+            Right = Bounds.Right, Bottom = Bounds.Bottom,
+        };
+        var hr = oleObject.DoVerb(verbId, IntPtr.Zero, IntPtr.Zero,
+            0, owner?.Handle ?? Handle, ref rect);
+        if (hr < 0)
+            throw new InvalidOperationException(
+                $"{DisplayName()}: DoVerb({verbId}) failed " +
+                $"(HRESULT 0x{hr:X8}).");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OleVerb
+    {
+        public int VerbId;
+        public IntPtr Name; // LPWSTR, caller frees (CoTaskMem)
+        public uint Flags;
+        public uint Attribs;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OleRect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [ComImport]
+    [Guid("00000112-0000-0000-C000-000000000046")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IOleObject
+    {
+        // Full vtable order; only DoVerb/EnumVerbs are called, the
+        // rest are IntPtr-shaped placeholders. No array parameters
+        // anywhere (SAFEARRAY marshaling crash class).
+        [PreserveSig] int SetClientSite(IntPtr clientSite);
+        [PreserveSig] int GetClientSite(out IntPtr clientSite);
+        [PreserveSig] int SetHostNames(
+            [MarshalAs(UnmanagedType.LPWStr)] string containerApp,
+            [MarshalAs(UnmanagedType.LPWStr)] string containerObj);
+        [PreserveSig] int Close(uint saveOption);
+        [PreserveSig] int SetMoniker(uint whichMoniker, IntPtr moniker);
+        [PreserveSig] int GetMoniker(uint assign, uint whichMoniker,
+            out IntPtr moniker);
+        [PreserveSig] int InitFromData(IntPtr dataObject, int fCreation,
+            uint reserved);
+        [PreserveSig] int GetClipboardData(uint reserved,
+            out IntPtr dataObject);
+        [PreserveSig] int DoVerb(int verbId, IntPtr message,
+            IntPtr clientSite, int index, IntPtr hwndParent,
+            ref OleRect posRect);
+        [PreserveSig] int EnumVerbs(out IEnumOleVerb? enumerator);
+        [PreserveSig] int Update();
+        [PreserveSig] int IsUpToDate();
+        [PreserveSig] int GetUserClassID(out Guid clsid);
+        [PreserveSig] int GetUserType(uint formOfType,
+            out IntPtr userType);
+        [PreserveSig] int SetExtent(uint drawAspect, IntPtr size);
+        [PreserveSig] int GetExtent(uint drawAspect, IntPtr size);
+        [PreserveSig] int Advise(IntPtr adviseSink, out uint connection);
+        [PreserveSig] int Unadvise(uint connection);
+        [PreserveSig] int EnumAdvise(out IntPtr enumerator);
+        [PreserveSig] int GetMiscStatus(uint aspect, out uint status);
+        [PreserveSig] int SetColorScheme(IntPtr logPalette);
+    }
+
+    [ComImport]
+    [Guid("00000104-0000-0000-C000-000000000046")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IEnumOleVerb
+    {
+        [PreserveSig] int Next(uint count, IntPtr verbs,
+            out uint fetched);
+        [PreserveSig] int Skip(uint count);
+        [PreserveSig] int Reset();
+        [PreserveSig] int Clone(out IEnumOleVerb? enumerator);
+    }
+
     [DllImport("oleaut32.dll", CharSet = CharSet.Unicode)]
     private static extern int OleCreatePropertyFrame(
         IntPtr hwndOwner, int x, int y, string caption,
