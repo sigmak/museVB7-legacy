@@ -906,6 +906,176 @@ Check("foreign child in TabControl block: routed, round-trips", () =>
         "file with stray child round-trips byte-for-byte");
 });
 
+
+// ---- 9. resize grabbing: handles, edge band, cursor, Esc -------
+// 2026-12-13 Windows test: "the resize-cursor point passes too
+// fleetingly" — grips were 8x8px exact-hit only. Now: 9px visible
+// handles (DPI-scaled, zoom-independent), 18px handle hit zones,
+// 8px band along every edge, cursor over the whole band.
+Check("resize hit test: handle zones + edge band at zoom/DPI", () =>
+{
+    // Sizes: constant physical size — DPI scales, zoom does not.
+    Assert(CanvasOverlay.HandleVisualSizePx(1.0) == 9, "handle 9px @100%");
+    Assert(CanvasOverlay.HandleVisualSizePx(1.5) == 14, "handle 14px @150%");
+    Assert(CanvasOverlay.HandleVisualSizePx(2.0) == 18, "handle 18px @200%");
+    Assert(CanvasOverlay.HandleHitSizePx(1.0) == 18, "hit zone 18px @100%");
+    Assert(CanvasOverlay.HandleHitSizePx(2.0) == 36, "hit zone 36px @200%");
+    Assert(CanvasOverlay.EdgeBandHalfPx(1.0) == 4, "band 8px total @100%");
+    Assert(CanvasOverlay.EdgeBandHalfPx(1.5) == 6, "band 12px total @150%");
+
+    foreach (var zoom in new[] { 0.5, 1.0, 2.0 })
+    foreach (var dpi in new[] { 1.0, 1.25, 1.5, 2.0 })
+    {
+        // A 3000x1500-twip control rendered at this zoom; the
+        // band is in device px, so grabbability must not shrink
+        // at 50% zoom or grow unwieldy at 200%.
+        var w = CanvasGeometry.TwipsToPx(3000, zoom);
+        var h = CanvasGeometry.TwipsToPx(1500, zoom);
+        var rect = new PxRect(100, 80, w, h);
+        var band = CanvasOverlay.EdgeBandHalfPx(dpi);
+        var midX = rect.Left + rect.Width / 2;
+        var midY = rect.Top + rect.Height / 2;
+        string? Hit(int x, int y) =>
+            CanvasOverlay.HitTestResize(rect, x, y, dpi);
+
+        // Edge band: just inside and just outside every edge.
+        Assert(Hit(rect.Right - band + 1, midY) == "e",
+            $"inside east band (zoom {zoom}, dpi {dpi})");
+        Assert(Hit(rect.Right + band, midY) == "e",
+            $"outside east band edge (zoom {zoom}, dpi {dpi})");
+        Assert(Hit(rect.Left - band, midY) == "w", "west band");
+        Assert(Hit(midX, rect.Top - band) == "n", "north band");
+        Assert(Hit(midX, rect.Bottom + band) == "s", "south band");
+        // Beyond the band: no resize (move/select territory).
+        Assert(Hit(rect.Right + band + 12, midY) is null,
+            $"past east band misses (zoom {zoom}, dpi {dpi})");
+        Assert(Hit(midX, midY) is null, "center misses");
+        Assert(Hit(rect.Left - band - 12, rect.Top - band - 12)
+               is null, "far outside corner misses");
+        // Corner zone: diagonal grab outside the rect, beyond
+        // the edge band, still gets the corner handle.
+        var zone = CanvasOverlay.HandleHitSizePx(dpi) / 2;
+        Assert(Hit(rect.Right + zone - 1, rect.Bottom + zone - 1)
+               == "se", $"se corner zone (zoom {zoom}, dpi {dpi})");
+        Assert(Hit(rect.Left - zone + 1, rect.Top - zone + 1)
+               == "nw", "nw corner zone");
+        Assert(Hit(rect.Right + zone - 1, rect.Top - zone + 1)
+               == "ne", "ne corner zone");
+        Assert(Hit(rect.Left - zone + 1, rect.Bottom + zone - 1)
+               == "sw", "sw corner zone");
+        // Midpoint handles grab from their zone too.
+        Assert(Hit(midX, rect.Top - zone + 1) == "n",
+            "north midpoint zone");
+    }
+
+    // Small control: overlapping corner zones pick the nearest.
+    var small = new PxRect(0, 0, 20, 14);
+    Assert(CanvasOverlay.HitTestResize(small, 19, 13) == "se",
+        "small control se nearest");
+    Assert(CanvasOverlay.HitTestResize(small, 1, 1) == "nw",
+        "small control nw nearest");
+
+    // Visible grip squares centered on the corners/edges.
+    var grips = CanvasOverlay.GripRects(new PxRect(100, 50, 200, 120));
+    Assert(grips.Count == 8 && grips.All(g =>
+               g.Rect.Width == 9 && g.Rect.Height == 9),
+        "eight 9px grip squares @100%");
+    Assert(grips[4].Handle == "se" &&
+           grips[4].Rect == new PxRect(296, 166, 9, 9),
+        "se grip centered on corner");
+    Assert(CanvasOverlay.GripRects(new PxRect(0, 0, 100, 60), 2.0)
+               .All(g => g.Rect.Width == 18),
+        "grip squares 18px @200% DPI");
+
+    // Cursor classification for every handle + none.
+    Assert(CanvasOverlay.CursorForHandle("nw") ==
+           ResizeCursorKind.SizeNWSE &&
+           CanvasOverlay.CursorForHandle("se") ==
+           ResizeCursorKind.SizeNWSE, "nw/se cursor");
+    Assert(CanvasOverlay.CursorForHandle("ne") ==
+           ResizeCursorKind.SizeNESW &&
+           CanvasOverlay.CursorForHandle("sw") ==
+           ResizeCursorKind.SizeNESW, "ne/sw cursor");
+    Assert(CanvasOverlay.CursorForHandle("e") ==
+           ResizeCursorKind.SizeWE &&
+           CanvasOverlay.CursorForHandle("w") ==
+           ResizeCursorKind.SizeWE, "e/w cursor");
+    Assert(CanvasOverlay.CursorForHandle("n") ==
+           ResizeCursorKind.SizeNS &&
+           CanvasOverlay.CursorForHandle("s") ==
+           ResizeCursorKind.SizeNS, "n/s cursor");
+    Assert(CanvasOverlay.CursorForHandle(null) ==
+           ResizeCursorKind.None, "no handle, no resize cursor");
+});
+
+Check("resize drag math: min size clamp, size chip text", () =>
+{
+    var start = new TwipRect(1000, 500, 1500, 750);
+    // Dragging se far past the nw corner clamps at the minimum
+    // instead of flipping the rect.
+    Assert(CanvasGeometry.ResizedBoundsClamped(
+               start, "se", -9999, -9999, 120, 120) ==
+           new TwipRect(1000, 500, 120, 120), "se clamps at min");
+    // West/north clamping keeps the opposite edge fixed.
+    var west = CanvasGeometry.ResizedBoundsClamped(
+        start, "w", 9999, 0, 120, 120);
+    Assert(west == new TwipRect(2380, 500, 120, 750) &&
+           west.Right == start.Right, "w clamp keeps east edge");
+    var north = CanvasGeometry.ResizedBoundsClamped(
+        start, "nw", 9999, 9999, 120, 120);
+    Assert(north == new TwipRect(2380, 1130, 120, 120) &&
+           north.Right == start.Right &&
+           north.Bottom == start.Bottom,
+        "nw clamp keeps se corner");
+    // Normal drags are untouched by the clamp.
+    Assert(CanvasGeometry.ResizedBoundsClamped(
+               start, "se", 150, 75, 120, 120) ==
+           new TwipRect(1000, 500, 1650, 825), "normal se drag");
+    Assert(CanvasGeometry.SizeIndicatorText(3615, 1815) ==
+           "3615 × 1815 twips (241 × 121 px)", "size chip text");
+});
+
+Check("Esc cancel: bounds restored, no undo step, selection kept", () =>
+{
+    // Mirror DesignCanvas.CancelGesture: snapshot at gesture
+    // start, mutate inside the transaction, restore inside it,
+    // then CancelTransaction drops the undo snapshot.
+    var session = DesignerSession.NewForm();
+    session.SnapEnabled = false;
+    var button = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!,
+        left: 240, top: 240);
+    session.Select(button);
+    var before = session.GetBounds(button);
+    var undoBefore = session.CanUndo;
+
+    session.BeginTransaction();
+    var b = CanvasGeometry.ResizedBoundsClamped(
+        before, "se", 600, 300, 120, 120);
+    session.SetBounds(button, b.Left, b.Top, b.Width, b.Height);
+    Assert(session.GetBounds(button) != before, "resize applied");
+    session.SetBounds(button, before.Left, before.Top,
+        before.Width, before.Height, snap: false);
+    session.CancelTransaction();
+    Assert(session.GetBounds(button) == before,
+        "Esc restores exact start bounds");
+    Assert(session.CanUndo == undoBefore,
+        "cancel leaves no undo step");
+    Assert(session.PrimarySelection == button,
+        "selection preserved across cancel");
+
+    // A completed gesture still produces exactly one undo step.
+    session.BeginTransaction();
+    session.SetBounds(button, before.Left, before.Top,
+        before.Width + 150, before.Height);
+    session.EndTransaction();
+    Assert(session.Undo(), "completed resize undoes");
+    var restored = session.Document.AllControls()
+        .First(c => c.Name == button.Name); // Restore reparses
+    Assert(session.GetBounds(restored).Width == before.Width,
+        "one undo step returns to the pre-resize width");
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

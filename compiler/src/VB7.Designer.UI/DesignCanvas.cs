@@ -43,6 +43,18 @@ public sealed class DesignCanvas : Panel
     private TwipRect _dragStartBounds;    // primary control, twips
     private string _resizeHandle = "";    // "nw","n","ne","e","se","s","sw","w"
     private Panel? _rubberPanel;
+    // Bounds of every selected control at gesture start, so Esc
+    // can restore the exact pre-gesture layout (move or resize).
+    private readonly Dictionary<FrmControl, TwipRect>
+        _gestureStartBounds = new();
+    private Control? _gestureSender;     // captured mouse sender
+    private string? _hoverHandle;        // resize handle under mouse
+    private Label? _sizeIndicator;       // live W×H chip while resizing
+    private bool _restoringGesture;      // Esc-restore in progress
+
+    /// <summary>Display DPI scale (1.0 = 96 DPI). Handle/band sizes
+    /// are constant physical size: they scale with DPI, not zoom.</summary>
+    private double DpiScale => Math.Max(0.5, DeviceDpi / 96.0);
 
     /// <summary>Double-click on a control: create/open its default
     /// event handler (MainForm shows the code).</summary>
@@ -54,6 +66,9 @@ public sealed class DesignCanvas : Panel
         AutoScroll = true;
         BackColor = Theme.Background;
         AllowDrop = true;
+        TabStop = true; // keyboard focus for Esc-cancel during drags
+        MouseMove += OnMouseMove;
+        MouseUp += OnMouseUp;
         _session.Changed += OnSessionChanged;
         DragEnter += (_, e) =>
             e.Effect = e.Data?.GetDataPresent(typeof(PaletteItem)) == true
@@ -81,6 +96,7 @@ public sealed class DesignCanvas : Panel
 
     private void OnSessionChanged()
     {
+        if (_restoringGesture) return; // Esc-restore: one Rebuild after
         if (_dragging || _resizing || _rubberBand)
         {
             // Mid-gesture: don't destroy the control under the mouse
@@ -106,6 +122,8 @@ public sealed class DesignCanvas : Panel
 
     public void Rebuild()
     {
+        HideSizeIndicator();
+        _hoverHandle = null;
         SuspendLayout();
         Controls.Clear();
         _visuals.Clear();
@@ -158,8 +176,17 @@ public sealed class DesignCanvas : Panel
         };
         _header.Controls.Add(title);
         _header.Controls.Add(windowButtons);
-        _header.MouseDown += (_, e) => OnSurfaceMouseDown(e, root, rubberBand: false);
-        title.MouseDown += (_, e) => OnSurfaceMouseDown(e, root, rubberBand: false);
+        _header.MouseDown += (s, e) =>
+            OnSurfaceMouseDown((Control)s!, e, root, rubberBand: false);
+        title.MouseDown += (s, e) =>
+            OnSurfaceMouseDown((Control)s!, e, root, rubberBand: false);
+        foreach (var part in new Control[] { _header, title, windowButtons })
+        {
+            part.MouseMove += OnMouseMove;
+            part.MouseUp += OnMouseUp;
+        }
+        _surface.MouseMove += OnMouseMove;
+        _surface.MouseUp += OnMouseUp;
         _header.DoubleClick += (_, _) => RequestDefaultHandler(root);
         _surface.Controls.Add(_header);
 
@@ -187,6 +214,8 @@ public sealed class DesignCanvas : Panel
                     Tag = menu,
                 };
                 item.MouseDown += (_, e) => OnControlMouseDown(menu, e, item);
+                item.MouseMove += OnMouseMove;
+                item.MouseUp += OnMouseUp;
                 item.DoubleClick += (_, _) => RequestDefaultHandler(menu);
                 _menuBar.Controls.Add(item);
                 x += item.PreferredWidth + 14;
@@ -202,7 +231,8 @@ public sealed class DesignCanvas : Panel
                 ? VbConvert.FromOle(back) : Theme.Surface,
         };
         _client.Paint += PaintDotGrid;
-        _client.MouseDown += (_, e) => OnSurfaceMouseDown(e, root, rubberBand: true);
+        _client.MouseDown += (s, e) =>
+            OnSurfaceMouseDown((Control)s!, e, root, rubberBand: true);
         _client.MouseMove += OnMouseMove;
         _client.MouseUp += OnMouseUp;
         _client.DoubleClick += (_, _) =>
@@ -231,6 +261,8 @@ public sealed class DesignCanvas : Panel
                 Location = new Point(8, 4),
                 AutoSize = true,
             });
+            _tray.MouseMove += OnMouseMove;
+            _tray.MouseUp += OnMouseUp;
             _surface.Controls.Add(_tray);
         }
 
@@ -723,6 +755,10 @@ public sealed class DesignCanvas : Panel
                     BackColor = Theme.Accent,
                     Tag = "adornment",
                 };
+                panel.MouseDown += (s, e) =>
+                    OnAdornmentMouseDown((Control)s!, e);
+                panel.MouseMove += OnMouseMove;
+                panel.MouseUp += OnMouseUp;
                 host.Controls.Add(panel);
                 panel.BringToFront();
                 edges.Add(panel);
@@ -731,23 +767,37 @@ public sealed class DesignCanvas : Panel
             _frames[control] = edges;
 
             // Resize handles on the primary selection only.
+            // Visible square is 9px at 100% DPI (CanvasOverlay);
+            // the grabbable zone is much larger — an 18px square
+            // around each handle plus an 8px band along every
+            // edge — hit-tested in ResizeHitAt, so the resize
+            // cursor does not exist only on a fleeting 8px island
+            // (2026-12-13 Windows test).
             if (control != _session.PrimarySelection) continue;
-            foreach (var (handle, x, y) in CanvasOverlay.GripPoints(rect))
+            foreach (var (handle, gripRect) in
+                     CanvasOverlay.GripRects(rect, DpiScale))
             {
                 var grip = new Panel
                 {
-                    Bounds = new Rectangle(x - 4, y - 4, 8, 8),
+                    Bounds = new Rectangle(gripRect.Left, gripRect.Top,
+                        gripRect.Width, gripRect.Height),
                     BackColor = Theme.Surface,
-                    BorderStyle = BorderStyle.FixedSingle,
                     Cursor = HandleCursor(handle),
                     Tag = handle,
                 };
+                var captured = handle;
                 grip.Paint += (_, e) =>
                 {
+                    var active = captured == _hoverHandle ||
+                        (_resizing && captured == _resizeHandle);
+                    using var fill = new SolidBrush(
+                        active ? Theme.Accent : Theme.Surface);
+                    e.Graphics.FillRectangle(fill,
+                        0, 0, grip.Width, grip.Height);
                     using var pen = new Pen(Theme.Accent);
-                    e.Graphics.DrawRectangle(pen, 0, 0, 7, 7);
+                    e.Graphics.DrawRectangle(pen, 0, 0,
+                        grip.Width - 1, grip.Height - 1);
                 };
-                var captured = handle;
                 grip.MouseDown += (s, e) =>
                     OnHandleMouseDown(control, captured, (Control)s!, e);
                 grip.MouseMove += OnMouseMove;
@@ -781,19 +831,29 @@ public sealed class DesignCanvas : Panel
         foreach (var (control, handle, grip) in _grips)
         {
             var (_, rect) = AdornmentPlacement(control);
-            var point = CanvasOverlay.GripPoints(rect)
-                .First(g => g.Handle == handle);
-            grip.Location = new Point(point.X - 4, point.Y - 4);
+            var placed = CanvasOverlay.GripRects(rect, DpiScale)
+                .First(g => g.Handle == handle).Rect;
+            grip.Bounds = new Rectangle(placed.Left, placed.Top,
+                placed.Width, placed.Height);
         }
     }
 
-    private static Cursor HandleCursor(string handle) => handle switch
-    {
-        "nw" or "se" => Cursors.SizeNWSE,
-        "ne" or "sw" => Cursors.SizeNESW,
-        "n" or "s" => Cursors.SizeNS,
-        _ => Cursors.SizeWE,
-    };
+    private static Cursor HandleCursor(string? handle) =>
+        CanvasOverlay.CursorForHandle(handle) switch
+        {
+            ResizeCursorKind.SizeNWSE => Cursors.SizeNWSE,
+            ResizeCursorKind.SizeNESW => Cursors.SizeNESW,
+            ResizeCursorKind.SizeNS => Cursors.SizeNS,
+            ResizeCursorKind.SizeWE => Cursors.SizeWE,
+            _ => Cursors.Default,
+        };
+
+    private static bool IsResizeCursor(Cursor? cursor) =>
+        cursor is not null &&
+        (cursor.Handle == Cursors.SizeNWSE.Handle ||
+         cursor.Handle == Cursors.SizeNESW.Handle ||
+         cursor.Handle == Cursors.SizeNS.Handle ||
+         cursor.Handle == Cursors.SizeWE.Handle);
 
     // ---- snap guides -------------------------------------------------------
 
@@ -811,7 +871,8 @@ public sealed class DesignCanvas : Panel
         }
         _guides.Clear();
         var primary = _session.PrimarySelection;
-        if (!_dragging || primary is null || primary.IsForm ||
+        if ((!_dragging && !_resizing) || primary is null ||
+            primary.IsForm ||
             primary.Parent is null ||
             !_visuals.TryGetValue(primary, out var primaryVisual))
             return;
@@ -845,9 +906,143 @@ public sealed class DesignCanvas : Panel
     }
 
     // ---- mouse gestures ------------------------------------------------------
+    //
+    // Resize grabbing (2026-12-13 Windows test: "the resize-cursor
+    // point passes too fleetingly"): the primary selection can be
+    // grabbed by an 18px zone around each handle or an 8px band
+    // along any edge (CanvasOverlay.HitTestResize, DPI-scaled,
+    // zoom-independent), with the resize cursor shown over that
+    // whole area and locked for the drag. Esc cancels a drag or
+    // resize and restores the exact start bounds; a live size chip
+    // shows W×H while resizing. The form resizes the same way by
+    // its surface border.
 
     private Point ToClientPoint(Control sender, MouseEventArgs e) =>
         _client.PointToClient(sender.PointToScreen(e.Location));
+
+    /// <summary>Resize handle grabbed at this mouse position, or
+    /// null. Only the primary selection resizes. Sender rules keep
+    /// ordinary clicks intact: a click deep inside another control
+    /// (or a child nested in the primary) selects/moves as before;
+    /// the band outside the primary's rect acts like the handles
+    /// themselves — topmost — even over a sibling.</summary>
+    private string? ResizeHitAt(Control sender, MouseEventArgs e,
+        out FrmControl? primary)
+    {
+        primary = _session.PrimarySelection;
+        if (primary is null || primary.IsMenu ||
+            CanvasOverlay.IsLayoutOwned(primary.ShortType) ||
+            ControlCatalog.IsNonVisual(primary))
+            return null;
+        if (!primary.IsForm &&
+            (!_visuals.TryGetValue(primary, out var visual) ||
+             !IsShown(visual)))
+            return null;
+        var (host, rect) = AdornmentPlacement(primary);
+        var point = host.PointToClient(
+            sender.PointToScreen(e.Location));
+        var handle = CanvasOverlay.HitTestResize(
+            rect, point.X, point.Y, DpiScale);
+        if (handle is null) return null;
+        var senderIsAdornment = sender.Tag is string;
+        var senderIsPrimary = ReferenceEquals(sender.Tag, primary);
+        var outsideRect = point.X < rect.Left || point.X > rect.Right ||
+                          point.Y < rect.Top || point.Y > rect.Bottom;
+        if (primary.IsForm)
+            // Form border only from designer surfaces (header,
+            // client, tray, adornments) — a control sitting at the
+            // form's edge still gets its own click.
+            return sender.Tag is null || senderIsAdornment
+                ? handle : null;
+        return senderIsAdornment || senderIsPrimary ||
+               sender.Tag is null || outsideRect
+            ? handle : null;
+    }
+
+    private void SnapshotGestureBounds()
+    {
+        _gestureStartBounds.Clear();
+        foreach (var control in _session.Selection)
+            if (!control.IsMenu)
+                _gestureStartBounds[control] =
+                    _session.GetBounds(control);
+    }
+
+    private void StartResize(FrmControl control, string handle,
+        Control sender, MouseEventArgs e)
+    {
+        _resizing = true;
+        _resizeHandle = handle;
+        _hoverHandle = handle;
+        _gestureSender = sender;
+        _dragStartPx = ToClientPoint(sender, e);
+        _dragStartBounds = _session.GetBounds(control);
+        SnapshotGestureBounds();
+        _session.BeginTransaction();
+        sender.Capture = true;
+        sender.Cursor = HandleCursor(handle); // locked for the drag
+        Focus();
+        UpdateSizeIndicator();
+        InvalidateGrips();
+    }
+
+    private void InvalidateGrips()
+    {
+        foreach (var (_, _, grip) in _grips) grip.Invalidate();
+    }
+
+    /// <summary>Live W×H chip near the selection's SE corner while
+    /// resizing (overlay layer, like the frames/grips).</summary>
+    private void UpdateSizeIndicator()
+    {
+        var primary = _session.PrimarySelection;
+        if (!_resizing || primary is null)
+        {
+            HideSizeIndicator();
+            return;
+        }
+        var (host, rect) = AdornmentPlacement(primary);
+        _sizeIndicator ??= new Label
+        {
+            AutoSize = true,
+            BackColor = Theme.Text,
+            ForeColor = Color.White,
+            Font = Theme.UiSmall,
+            Padding = new Padding(6, 3, 6, 3),
+            Enabled = false, // never eats mouse during the drag
+        };
+        if (_sizeIndicator.Parent != host)
+        {
+            _sizeIndicator.Parent?.Controls.Remove(_sizeIndicator);
+            host.Controls.Add(_sizeIndicator);
+        }
+        var bounds = _session.GetBounds(primary);
+        _sizeIndicator.Text = CanvasGeometry.SizeIndicatorText(
+            bounds.Width, bounds.Height);
+        var x = Math.Clamp(rect.Right + 10, 0,
+            Math.Max(0, host.ClientSize.Width - _sizeIndicator.Width));
+        var y = Math.Clamp(rect.Bottom + 10, 0,
+            Math.Max(0, host.ClientSize.Height - _sizeIndicator.Height));
+        _sizeIndicator.Location = new Point(x, y);
+        _sizeIndicator.BringToFront();
+        _sizeIndicator.Visible = true;
+    }
+
+    private void HideSizeIndicator()
+    {
+        if (_sizeIndicator is null) return;
+        _sizeIndicator.Parent?.Controls.Remove(_sizeIndicator);
+        _sizeIndicator.Dispose();
+        _sizeIndicator = null;
+    }
+
+    private void OnAdornmentMouseDown(Control sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        if (ResizeHitAt(sender, e, out var primary) is { } handle &&
+            primary is not null)
+            StartResize(primary, handle, sender, e);
+    }
 
     private void OnControlMouseDown(FrmControl control, MouseEventArgs e,
         Control sender)
@@ -857,6 +1052,14 @@ public sealed class DesignCanvas : Panel
         if (additive)
         {
             _session.ToggleSelect(control);
+            return;
+        }
+        // Grabbing the primary selection's edge/handle band resizes
+        // it, even when the band overlaps this (sibling) control.
+        if (ResizeHitAt(sender, e, out var primary) is { } handle &&
+            primary is not null)
+        {
+            StartResize(primary, handle, sender, e);
             return;
         }
         // Gesture state FIRST, selection second. Selecting raises
@@ -873,9 +1076,11 @@ public sealed class DesignCanvas : Panel
             return;
         }
         _dragging = true;
+        _gestureSender = sender;
         _dragStartPx = ToClientPoint(sender, e);
         _session.BeginTransaction();
         sender.Capture = true;
+        Focus();
         if (!_session.IsSelected(control))
             _session.Select(control);
         // Drag math is relative to the PRIMARY selection (the one
@@ -883,21 +1088,32 @@ public sealed class DesignCanvas : Panel
         // clicked control in a multi-selection.
         _dragStartBounds = _session.GetBounds(
             _session.PrimarySelection ?? control);
+        SnapshotGestureBounds();
     }
 
-    private void OnSurfaceMouseDown(MouseEventArgs e, FrmControl root,
-        bool rubberBand)
+    private void OnSurfaceMouseDown(Control sender, MouseEventArgs e,
+        FrmControl root, bool rubberBand)
     {
         if (e.Button != MouseButtons.Left) return;
+        // The selection's edge band (form border included) resizes
+        // from the header/client/tray too, not just from handles.
+        if (ResizeHitAt(sender, e, out var primary) is { } handle &&
+            primary is not null)
+        {
+            StartResize(primary, handle, sender, e);
+            return;
+        }
         if (!rubberBand)
         {
             _session.Select(root);
+            Focus();
             return;
         }
         // Rubber-band multi-select starts on the client area.
         // Same ordering rule as control drag: gesture flag before
         // Select, so the canvas is not rebuilt under the mouse.
         _rubberBand = true;
+        _gestureSender = sender;
         _dragStartPx = e.Location;
         _session.Select(root);
         _rubberPanel = new Panel
@@ -909,18 +1125,32 @@ public sealed class DesignCanvas : Panel
         _client.Controls.Add(_rubberPanel);
         _rubberPanel.BringToFront();
         _client.Capture = true;
+        Focus();
     }
 
     private void OnHandleMouseDown(FrmControl control, string handle,
         Control sender, MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
-        _resizing = true;
-        _resizeHandle = handle;
-        _dragStartPx = ToClientPoint(sender, e);
-        _dragStartBounds = _session.GetBounds(control);
-        _session.BeginTransaction();
-        sender.Capture = true;
+        StartResize(control, handle, sender, e);
+    }
+
+    /// <summary>Hover feedback: resize cursor over the whole
+    /// handle zone / edge band, grip highlight, and clearing the
+    /// resize cursor when leaving the band (without clobbering
+    /// cursors other controls set deliberately, e.g. menu Hand).</summary>
+    private void UpdateHover(Control sender, MouseEventArgs e)
+    {
+        var handle = ResizeHitAt(sender, e, out _);
+        if (handle != _hoverHandle)
+        {
+            _hoverHandle = handle;
+            InvalidateGrips();
+        }
+        if (handle is not null)
+            sender.Cursor = HandleCursor(handle);
+        else if (IsResizeCursor(sender.Cursor))
+            sender.Cursor = Cursors.Default;
     }
 
     private void OnMouseMove(object? sender, MouseEventArgs e)
@@ -934,6 +1164,12 @@ public sealed class DesignCanvas : Panel
             FinishGesture();
             return;
         }
+        if (sender is not Control control) return;
+        if (!_dragging && !_resizing && !_rubberBand)
+        {
+            UpdateHover(control, e);
+            return;
+        }
         if (_rubberBand && _rubberPanel is not null)
         {
             var rect = Rectangle.FromLTRB(
@@ -945,7 +1181,6 @@ public sealed class DesignCanvas : Panel
             return;
         }
         if (!_dragging && !_resizing) return;
-        if (sender is not Control control) return;
         var now = ToClientPoint(control, e);
         var (deltaLeft, deltaTop) = CanvasGeometry.DragDeltaTwips(
             _dragStartPx.X, _dragStartPx.Y, now.X, now.Y, _zoom);
@@ -968,19 +1203,84 @@ public sealed class DesignCanvas : Panel
         }
         else if (_resizing)
         {
-            var b = CanvasGeometry.ResizedBounds(
-                _dragStartBounds, _resizeHandle, deltaLeft, deltaTop);
+            // Cursor stays locked to the handle for the whole drag,
+            // wherever the mouse wanders.
+            control.Cursor = HandleCursor(_resizeHandle);
+            Cursor.Current = control.Cursor;
+            var min = Math.Max(1, _session.GridTwips);
+            var b = CanvasGeometry.ResizedBoundsClamped(
+                _dragStartBounds, _resizeHandle, deltaLeft, deltaTop,
+                min, min);
             if (primary.IsForm)
                 _session.SetBounds(primary, 0, 0, b.Width, b.Height);
             else
                 _session.SetBounds(primary, b.Left, b.Top,
                     b.Width, b.Height);
+            UpdateSizeIndicator();
         }
     }
 
     private void OnMouseUp(object? sender, MouseEventArgs e)
     {
         FinishGesture();
+    }
+
+    /// <summary>Esc during a drag/resize/rubber-band cancels it:
+    /// original bounds restored exactly, no undo step left.</summary>
+    protected override bool ProcessCmdKey(ref Message msg,
+        Keys keyData)
+    {
+        if (keyData == Keys.Escape &&
+            (_dragging || _resizing || _rubberBand))
+        {
+            CancelGesture();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private void CancelGesture()
+    {
+        if (_rubberBand)
+        {
+            _rubberBand = false;
+            if (_rubberPanel is not null)
+            {
+                _client.Controls.Remove(_rubberPanel);
+                _rubberPanel.Dispose();
+                _rubberPanel = null;
+            }
+            _gestureSender = null;
+            return;
+        }
+        if (!_dragging && !_resizing) return;
+        _dragging = _resizing = false;
+        // Restore inside the transaction (no extra undo entries),
+        // then drop the transaction's snapshot.
+        _restoringGesture = true;
+        try
+        {
+            foreach (var (control, bounds) in _gestureStartBounds)
+                _session.SetBounds(control,
+                    control.IsForm ? 0 : bounds.Left,
+                    control.IsForm ? 0 : bounds.Top,
+                    bounds.Width, bounds.Height, snap: false);
+            _session.CancelTransaction();
+        }
+        finally { _restoringGesture = false; }
+        _gestureStartBounds.Clear();
+        HideSizeIndicator();
+        ResetGestureCursor();
+        Rebuild();
+    }
+
+    private void ResetGestureCursor()
+    {
+        if (_gestureSender is { } sender &&
+            IsResizeCursor(sender.Cursor))
+            sender.Cursor = Cursors.Default;
+        _gestureSender = null;
+        _hoverHandle = null;
     }
 
     /// <summary>End any in-progress gesture (MouseUp, or a
@@ -1012,11 +1312,15 @@ public sealed class DesignCanvas : Panel
                     }
                 }
             }
+            _gestureSender = null;
             return;
         }
         if (_dragging || _resizing)
         {
             _dragging = _resizing = false;
+            _gestureStartBounds.Clear();
+            HideSizeIndicator();
+            ResetGestureCursor();
             _session.EndTransaction();
             Rebuild();
         }

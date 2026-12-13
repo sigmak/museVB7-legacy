@@ -71,6 +71,44 @@ public static class CanvasGeometry
         return new TwipRect(left, top, width, height);
     }
 
+    /// <summary>ResizedBounds with a minimum size enforced in the
+    /// drag math itself: dragging past the opposite edge clamps
+    /// instead of flipping the rect, and for west/north handles
+    /// the opposite (east/south) edge stays fixed while clamping.
+    /// (The session also floors the stored size at one grid step;
+    /// clamping here keeps Left/Top consistent with that floor.)</summary>
+    public static TwipRect ResizedBoundsClamped(TwipRect startBounds,
+        string handle, int deltaLeftTwips, int deltaTopTwips,
+        int minWidthTwips, int minHeightTwips)
+    {
+        var b = ResizedBounds(startBounds, handle,
+            deltaLeftTwips, deltaTopTwips);
+        var (left, top, width, height) =
+            (b.Left, b.Top, b.Width, b.Height);
+        if (width < minWidthTwips)
+        {
+            if (handle.Contains('w'))
+                left -= minWidthTwips - width;
+            width = minWidthTwips;
+        }
+        if (height < minHeightTwips)
+        {
+            if (handle.Contains('n'))
+                top -= minHeightTwips - height;
+            height = minHeightTwips;
+        }
+        return new TwipRect(left, top, width, height);
+    }
+
+    /// <summary>Live size readout shown while resizing, e.g.
+    /// "3615 × 1815 twips (241 × 121 px)". Twips first: that is
+    /// the unit .frm files and the Object Inspector use.</summary>
+    public static string SizeIndicatorText(int widthTwips,
+        int heightTwips) =>
+        $"{widthTwips} × {heightTwips} twips " +
+        $"({Math.Round(widthTwips / TwipsPerPixel)} × " +
+        $"{Math.Round(heightTwips / TwipsPerPixel)} px)";
+
     /// <summary>Palette-drop position: the new control is centered
     /// on the cursor, in the parent container's twip coordinates.
     /// clientPointPx is in form-client pixels; containerOriginPx is

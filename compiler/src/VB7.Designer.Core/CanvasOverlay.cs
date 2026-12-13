@@ -44,6 +44,18 @@ public enum OverlayHost
     Surface,
 }
 
+/// <summary>Resize cursor shape for a handle / edge band. The
+/// WinForms shell maps these to Cursors.SizeNWSE etc.; keeping the
+/// choice in the core makes hover feedback headless-testable.</summary>
+public enum ResizeCursorKind
+{
+    None,
+    SizeNWSE,
+    SizeNESW,
+    SizeWE,
+    SizeNS,
+}
+
 /// <summary>Pixel rectangle on the design surface.</summary>
 public readonly record struct PxRect(int Left, int Top, int Width, int Height)
 {
@@ -134,6 +146,114 @@ public static class CanvasOverlay
         ("sw", r.Left, r.Bottom),
         ("w", r.Left, r.Top + r.Height / 2),
     };
+
+    // ---- resize handles: visible size + generous hit area --------------
+    //
+    // 2026-12-13 Windows test: "the point where the cursor changes
+    // to the resize icon passes too fleetingly, resizing is hard."
+    // The grips were 8x8px with exact-hit testing only, so the
+    // resize cursor existed on an 8px island. Modern designers
+    // (VS/Delphi) keep handles a constant SCREEN size (zoom does
+    // not shrink them), show the resize cursor over a band along
+    // the whole selection border, and accept grabs in a larger
+    // invisible zone around each handle. All sizes here are device
+    // pixels at the given DPI scale (1.0 = 96 DPI); zoom is
+    // deliberately NOT an input — the rect passed in is already in
+    // surface pixels, and the band stays grabbable at 50% zoom.
+
+    /// <summary>Visible handle square, device px: 9px at 100% DPI,
+    /// scaling with DPI so the physical size stays constant.</summary>
+    public static int HandleVisualSizePx(double dpiScale = 1.0) =>
+        Math.Max(7, (int)Math.Round(9 * dpiScale));
+
+    /// <summary>Invisible square hit zone centered on each handle,
+    /// device px: 18px at 100% DPI (twice the visible handle), so
+    /// corners/midpoints are easy to grab without pixel hunting.</summary>
+    public static int HandleHitSizePx(double dpiScale = 1.0) =>
+        Math.Max(12, (int)Math.Round(18 * dpiScale));
+
+    /// <summary>Half-width of the resize band along each selection
+    /// edge, device px: the band extends this far inside AND
+    /// outside the border (8px total at 100% DPI), and the resize
+    /// cursor shows over the whole band, not just the handles.</summary>
+    public static int EdgeBandHalfPx(double dpiScale = 1.0) =>
+        Math.Max(3, (int)Math.Round(4 * dpiScale));
+
+    /// <summary>Visible handle squares for a rect, in handle order
+    /// nw, n, ne, e, se, s, sw, w, centered on the grip points.</summary>
+    public static IReadOnlyList<(string Handle, PxRect Rect)>
+        GripRects(PxRect rect, double dpiScale = 1.0)
+    {
+        var size = HandleVisualSizePx(dpiScale);
+        return GripPoints(rect)
+            .Select(g => (g.Handle, new PxRect(
+                g.X - size / 2, g.Y - size / 2, size, size)))
+            .ToList();
+    }
+
+    /// <summary>Which resize handle a surface-pixel point grabs, or
+    /// null. Corner/midpoint hit zones win first (nearest grip when
+    /// zones overlap on a small control); otherwise a point in the
+    /// band along an edge grabs that edge, and a point in two
+    /// bands at once (near a corner, outside the handle zone)
+    /// grabs the corner. Points deep inside or far outside the
+    /// rect grab nothing, so move/select clicks are unaffected.</summary>
+    public static string? HitTestResize(PxRect rect, int x, int y,
+        double dpiScale = 1.0)
+    {
+        var hit = HandleHitSizePx(dpiScale);
+        string? best = null;
+        var bestDist = int.MaxValue;
+        foreach (var (handle, gx, gy) in GripPoints(rect))
+        {
+            if (Math.Abs(x - gx) * 2 > hit ||
+                Math.Abs(y - gy) * 2 > hit)
+                continue;
+            var dist = (x - gx) * (x - gx) + (y - gy) * (y - gy);
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                best = handle;
+            }
+        }
+        if (best is not null) return best;
+
+        var band = EdgeBandHalfPx(dpiScale);
+        var nearLeft = Math.Abs(x - rect.Left) <= band;
+        var nearRight = Math.Abs(x - rect.Right) <= band;
+        var nearTop = Math.Abs(y - rect.Top) <= band;
+        var nearBottom = Math.Abs(y - rect.Bottom) <= band;
+        // Along the edge's span (extended by the band at the ends,
+        // so the corner squares just outside the rect still count).
+        var inXSpan = x >= rect.Left - band && x <= rect.Right + band;
+        var inYSpan = y >= rect.Top - band && y <= rect.Bottom + band;
+        var vertical = inYSpan
+            ? nearLeft ? "w" : nearRight ? "e" : null
+            : null;
+        var horizontal = inXSpan
+            ? nearTop ? "n" : nearBottom ? "s" : null
+            : null;
+        // "n"+"w" -> "nw", "s"+"e" -> "se", single band -> edge.
+        return (horizontal, vertical) switch
+        {
+            (null, null) => null,
+            (var h, null) => h,
+            (null, var v) => v,
+            (var h, var v) => h + v,
+        };
+    }
+
+    /// <summary>Cursor shape for a handle ("nw".."w"); None for
+    /// null/unknown, so hover code can clear the resize cursor.</summary>
+    public static ResizeCursorKind CursorForHandle(string? handle) =>
+        handle switch
+        {
+            "nw" or "se" => ResizeCursorKind.SizeNWSE,
+            "ne" or "sw" => ResizeCursorKind.SizeNESW,
+            "n" or "s" => ResizeCursorKind.SizeNS,
+            "e" or "w" => ResizeCursorKind.SizeWE,
+            _ => ResizeCursorKind.None,
+        };
 
     /// <summary>Snap-guide positions (surface pixels) where the
     /// moving rect's edges/centers align with a sibling rect's.
