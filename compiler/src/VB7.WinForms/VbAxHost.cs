@@ -513,14 +513,121 @@ public class VbAxHost : AxHost, IVbControl
     internal int ResolveDispId(IDispatch dispatch, string name, int dispid)
     {
         if (dispid != 0) return dispid;
-        var names = new[] { name };
-        var ids = new int[1];
-        var hr = dispatch.GetIDsOfNames(Guid.Empty, names, 1, 0, ids);
+        var hr = TryResolveDispId(dispatch, name, out var id);
         if (hr < 0)
             throw new InvalidOperationException(
                 $"{DisplayName()} has no member '{name}' " +
                 $"(GetIDsOfNames HRESULT 0x{hr:X8}; VB6 error 438).");
-        return ids[0];
+        return id;
+    }
+
+    /// <summary>IDispatch::GetIDsOfNames with manual buffers:
+    /// rgNames is LPOLESTR* and rgDispId is DISPID*, plain C
+    /// arrays — NOT SAFEARRAYs. The previous declaration
+    /// (string[] + [Out] int[]) sent the [Out] array through
+    /// MngdSafeArrayMarshaler, which walked a SAFEARRAY descriptor
+    /// the callee had overwritten with raw DISPIDs and killed the
+    /// x86 IDE designer with Internal CLR error 0x80131506
+    /// (Farpoint fpSpread, FlushQueue, 2026-12-13). Same class as
+    /// the ITypeInfo::GetNames helper crash: no array parameters
+    /// on COM declarations, buffers via ComBuffers.</summary>
+    internal static int TryResolveDispId(IDispatch dispatch,
+        string name, out int dispid)
+    {
+        dispid = 0;
+        var names = ComBuffers.AllocNameArray(
+            new[] { name }, out var strings);
+        var ids = ComBuffers.AllocInt32Buffer(1);
+        try
+        {
+            var hr = dispatch.GetIDsOfNames(Guid.Empty, names, 1,
+                0, ids);
+            if (hr >= 0)
+                dispid = ComBuffers.ReadInt32Buffer(ids, 1)[0];
+            return hr;
+        }
+        finally
+        {
+            ComBuffers.FreeNameArray(names, strings);
+            Marshal.FreeHGlobal(ids);
+        }
+    }
+
+    /// <summary>Enumerate every connection point with a manual
+    /// IConnectionPoint** buffer (Next's rgp is a C array of
+    /// interface pointers, not a SAFEARRAY). Returned points are
+    /// owned by the caller (Unadvise + ReleaseComObject).</summary>
+    internal static List<IConnectionPoint> EnumConnectionPoints(
+        IConnectionPointContainer container)
+    {
+        var points = new List<IConnectionPoint>();
+        if (container.EnumConnectionPoints(out var enumerator) < 0 ||
+            enumerator is null)
+            return points;
+        try
+        {
+            const int capacity = 4;
+            var buffer = ComBuffers.AllocPointerBuffer(capacity);
+            try
+            {
+                while (true)
+                {
+                    // Zero the slots: only fetched entries hold
+                    // references we own.
+                    for (var i = 0; i < capacity; i++)
+                        Marshal.WriteIntPtr(buffer,
+                            i * IntPtr.Size, IntPtr.Zero);
+                    var hr = enumerator.Next(capacity, buffer,
+                        out var fetched);
+                    foreach (var ptr in ComBuffers.ReadPointerBuffer(
+                                 buffer, fetched, capacity))
+                    {
+                        if (ptr == IntPtr.Zero) continue;
+                        try
+                        {
+                            if (Marshal.GetTypedObjectForIUnknown(ptr,
+                                    typeof(IConnectionPoint)) is
+                                IConnectionPoint point)
+                                points.Add(point);
+                        }
+                        finally { Marshal.Release(ptr); }
+                    }
+                    if (hr != 0 || fetched == 0) break;
+                }
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        finally { Marshal.ReleaseComObject(enumerator); }
+        return points;
+    }
+
+    /// <summary>IStream::Write with a manual pv buffer (void*,
+    /// not a SAFEARRAY).</summary>
+    internal static int StreamWrite(IStream stream, byte[] bytes,
+        out int written)
+    {
+        var buffer = ComBuffers.AllocByteBuffer(bytes);
+        try
+        {
+            written = 0;
+            return stream.Write(buffer, bytes.Length, ref written);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>IStream::Read with a manual pv buffer; returns
+    /// the bytes actually read.</summary>
+    internal static byte[] StreamRead(IStream stream, int length)
+    {
+        var buffer = ComBuffers.AllocZeroed(length);
+        try
+        {
+            var read = 0;
+            stream.Read(buffer, length, ref read);
+            return ComBuffers.ReadByteBuffer(buffer,
+                Math.Clamp(read, 0, Math.Max(0, length)));
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
 
     internal string DisplayName() =>
@@ -626,11 +733,9 @@ public class VbAxHost : AxHost, IVbControl
             return;
         }
         var dispatch = Dispatch; // throws the clear creation error
-        var names = new[] { name };
-        var ids = new int[1];
-        if (dispatch.GetIDsOfNames(Guid.Empty, names, 1, 0, ids) < 0)
+        if (TryResolveDispId(dispatch, name, out var id) < 0)
             return; // control has no such property: extender no-op
-        SetOcxProperty(name, ids[0], value, vtHint);
+        SetOcxProperty(name, id, value, vtHint);
     }
 
     // ---- public late-bound API (any member, incl. hidden) -------------
@@ -650,12 +755,7 @@ public class VbAxHost : AxHost, IVbControl
     {
         dispid = 0;
         if (!_ocxCreated) return false;
-        var ids = new int[1];
-        if (Dispatch.GetIDsOfNames(Guid.Empty, new[] { name }, 1,
-                0, ids) < 0)
-            return false;
-        dispid = ids[0];
-        return true;
+        return TryResolveDispId(Dispatch, name, out dispid) >= 0;
     }
 
     /// <summary>True when the OCX has a member of this name
@@ -1189,8 +1289,7 @@ public class VbAxHost : AxHost, IVbControl
                 ".frx OleObjectBlob.");
         try
         {
-            var written = 0;
-            var hr = streamObject.Write(blob, blob.Length, ref written);
+            var hr = StreamWrite(streamObject, blob, out _);
             if (hr < 0)
                 throw new InvalidOperationException(
                     $"{DisplayName()}: writing the .frx OleObjectBlob " +
@@ -1244,10 +1343,7 @@ public class VbAxHost : AxHost, IVbControl
                 out var end);
             var length = (int)end;
             streamObject.Seek(0, 0, out _);
-            var bytes = new byte[length];
-            var read = 0;
-            streamObject.Read(bytes, length, ref read);
-            return bytes;
+            return StreamRead(streamObject, length);
         }
         finally
         {
@@ -1261,9 +1357,7 @@ public class VbAxHost : AxHost, IVbControl
     public bool SetOcxPicture(string propertyName, byte[] imageBytes)
     {
         var dispatch = Dispatch;
-        var ids = new int[1];
-        if (dispatch.GetIDsOfNames(Guid.Empty,
-                new[] { propertyName }, 1, 0, ids) < 0)
+        if (TryResolveDispId(dispatch, propertyName, out var id) < 0)
             return false;
         var hr = CreateStreamOnHGlobal(IntPtr.Zero, true,
             out var streamObject);
@@ -1273,9 +1367,7 @@ public class VbAxHost : AxHost, IVbControl
                 "the picture.");
         try
         {
-            var written = 0;
-            streamObject.Write(imageBytes, imageBytes.Length,
-                ref written);
+            StreamWrite(streamObject, imageBytes, out _);
             streamObject.Seek(0, 0, out _);
             var iidPicture = new Guid(
                 "7BF80980-BF32-101A-8BBB-00AA00300CAB");
@@ -1288,7 +1380,7 @@ public class VbAxHost : AxHost, IVbControl
                     "a supported image (bmp/gif/jpg/ico/wmf).");
             try
             {
-                SetOcxPropertyRef(propertyName, ids[0], picture, 9);
+                SetOcxPropertyRef(propertyName, id, picture, 9);
             }
             finally { Marshal.ReleaseComObject(picture); }
             return true;
@@ -1315,12 +1407,10 @@ public class VbAxHost : AxHost, IVbControl
         var dispatch = (IDispatch)font;
         object? Get(string name)
         {
-            var ids = new int[1];
-            if (dispatch.GetIDsOfNames(Guid.Empty, new[] { name },
-                    1, 0, ids) < 0)
+            if (TryResolveDispId(dispatch, name, out var id) < 0)
                 return null;
             return InvokeDispatchCore(dispatch, "StdFont", name,
-                ids[0], DispatchFlags.PropertyGet,
+                id, DispatchFlags.PropertyGet,
                 Array.Empty<object?>(), null);
         }
         return new VbAxFontInfo(
@@ -1350,9 +1440,7 @@ public class VbAxHost : AxHost, IVbControl
             return;
         }
         var dispatch = Dispatch;
-        var ids = new int[1];
-        if (dispatch.GetIDsOfNames(Guid.Empty, new[] { "Font" }, 1, 0,
-                ids) < 0)
+        if (TryResolveDispId(dispatch, "Font", out var id) < 0)
             return;
         var stdFontType = Type.GetTypeFromCLSID(
             new Guid("0BE35203-8F91-11CE-9DE3-00AA004BB851"));
@@ -1371,7 +1459,7 @@ public class VbAxHost : AxHost, IVbControl
             SetDispatchProperty(fontDispatch, "Underline", underline, 11);
             SetDispatchProperty(fontDispatch, "Strikethrough",
                 strikethrough, 11);
-            SetOcxPropertyRef("Font", ids[0], font, 9);
+            SetOcxPropertyRef("Font", id, font, 9);
         }
         finally
         {
@@ -1382,9 +1470,7 @@ public class VbAxHost : AxHost, IVbControl
     private void SetDispatchProperty(IDispatch dispatch, string name,
         object value, int vtHint)
     {
-        var ids = new int[1];
-        if (dispatch.GetIDsOfNames(Guid.Empty, new[] { name }, 1, 0,
-                ids) < 0)
+        if (TryResolveDispId(dispatch, name, out var id) < 0)
             return;
         var variant = Variant.FromObject(value, vtHint, false, out _);
         var argsPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Variant>());
@@ -1402,7 +1488,7 @@ public class VbAxHost : AxHost, IVbControl
             };
             var result = new Variant();
             var exception = new ExcepInfo();
-            dispatch.Invoke(ids[0], Guid.Empty, 0,
+            dispatch.Invoke(id, Guid.Empty, 0,
                 (ushort)DispatchFlags.PropertyPut, ref parameters,
                 ref result, ref exception, out _);
             Variant.Clear(ref result);
@@ -1456,25 +1542,7 @@ public class VbAxHost : AxHost, IVbControl
         // interfaces (data-binding notifications etc.) fire those
         // events too, and VB6 sinks the default one — advising all
         // exposes strictly more, dispatched by dispid.
-        var points = new List<IConnectionPoint>();
-        if (container.EnumConnectionPoints(out var enumerator) >= 0 &&
-            enumerator is not null)
-        {
-            try
-            {
-                while (true)
-                {
-                    var batch = new IConnectionPoint?[4];
-                    var hr = enumerator.Next(batch.Length, batch,
-                        out var fetched);
-                    for (var i = 0; i < fetched; i++)
-                        if (batch[i] is not null)
-                            points.Add(batch[i]!);
-                    if (hr != 0 || fetched == 0) break;
-                }
-            }
-            finally { Marshal.ReleaseComObject(enumerator); }
-        }
+        var points = EnumConnectionPoints(container);
         if (points.Count == 0 && _eventInterfaceId is not null &&
             Guid.TryParse(_eventInterfaceId, out var eventIid) &&
             container.FindConnectionPoint(ref eventIid,
@@ -1813,11 +1881,16 @@ public class VbAxHost : AxHost, IVbControl
         [PreserveSig] int GetTypeInfoCount(out int count);
         [PreserveSig] int GetTypeInfo(int index, int lcid,
             out IntPtr typeInfo);
+        // rgNames is LPOLESTR* and rgDispId is DISPID*: caller-
+        // allocated C arrays, NOT SAFEARRAYs. Array parameters
+        // here ([Out] int[] especially) route through
+        // MngdSafeArrayMarshaler and crash the process with
+        // Internal CLR error 0x80131506 (Farpoint fpSpread in the
+        // x86 IDE designer, 2026-12-13). Bare IntPtr buffers via
+        // ComBuffers only; see TryResolveDispId.
         [PreserveSig] int GetIDsOfNames(
             [MarshalAs(UnmanagedType.LPStruct)] Guid iid,
-            [MarshalAs(UnmanagedType.LPArray,
-                ArraySubType = UnmanagedType.LPWStr)] string[] names,
-            int count, int lcid, [Out] int[] dispIds);
+            IntPtr names, int count, int lcid, IntPtr dispIds);
         [PreserveSig] int Invoke(int dispId,
             [MarshalAs(UnmanagedType.LPStruct)] Guid iid, int lcid,
             ushort flags, ref DispParams parameters,
@@ -1857,10 +1930,10 @@ public class VbAxHost : AxHost, IVbControl
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IEnumConnectionPoints
     {
-        [PreserveSig] int Next(int count,
-            [Out, MarshalAs(UnmanagedType.LPArray,
-                ArraySubType = UnmanagedType.Interface)]
-            IConnectionPoint?[] points, out int fetched);
+        // rgp is IConnectionPoint**: caller-allocated C array of
+        // interface pointers, not a SAFEARRAY (see GetIDsOfNames).
+        [PreserveSig] int Next(int count, IntPtr points,
+            out int fetched);
         [PreserveSig] int Skip(int count);
         [PreserveSig] int Reset();
         [PreserveSig] int Clone(
@@ -1911,12 +1984,12 @@ public class VbAxHost : AxHost, IVbControl
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IStream
     {
-        [PreserveSig] int Read(
-            [Out, MarshalAs(UnmanagedType.LPArray)] byte[] buffer,
-            int count, ref int read);
-        [PreserveSig] int Write(
-            [MarshalAs(UnmanagedType.LPArray)] byte[] buffer,
-            int count, ref int written);
+        // pv is void*: caller-allocated byte buffer, not a
+        // SAFEARRAY (see GetIDsOfNames).
+        [PreserveSig] int Read(IntPtr buffer, int count,
+            ref int read);
+        [PreserveSig] int Write(IntPtr buffer, int count,
+            ref int written);
         [PreserveSig] int Seek(long offset, int origin,
             out long newPosition);
         [PreserveSig] int SetSize(long size);
@@ -1986,8 +2059,8 @@ public class VbAxHost : AxHost, IVbControl
             return unchecked((int)0x80004001); // E_NOTIMPL
         }
 
-        int IDispatch.GetIDsOfNames(Guid iid, string[] names,
-            int count, int lcid, int[] dispIds) =>
+        int IDispatch.GetIDsOfNames(Guid iid, IntPtr names,
+            int count, int lcid, IntPtr dispIds) =>
             unchecked((int)0x80020006); // DISP_E_UNKNOWNNAME
 
         int IDispatch.Invoke(int dispId, Guid iid, int lcid,
@@ -2065,10 +2138,10 @@ public static class VbAxEnumerator
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IEnumVariant
     {
-        [PreserveSig] int Next(uint count,
-            [Out, MarshalAs(UnmanagedType.LPArray,
-                ArraySubType = UnmanagedType.Struct)]
-            VbAxHost.Variant[] items, out uint fetched);
+        // rgVar is VARIANT*: caller-allocated C array, not a
+        // SAFEARRAY (see VbAxHost IDispatch.GetIDsOfNames).
+        [PreserveSig] int Next(uint count, IntPtr items,
+            out uint fetched);
         [PreserveSig] int Skip(uint count);
         [PreserveSig] int Reset();
         [PreserveSig] int Clone(
@@ -2118,16 +2191,23 @@ public static class VbAxEnumerator
 
         public bool MoveNext()
         {
-            var items = new VbAxHost.Variant[1];
-            var hr = _enum.Next(1, items, out var fetched);
-            if (hr != 0 || fetched == 0)
+            var buffer = ComBuffers.AllocZeroed(
+                Marshal.SizeOf<VbAxHost.Variant>());
+            try
             {
-                Current = null;
-                return false;
+                var hr = _enum.Next(1, buffer, out var fetched);
+                if (hr != 0 || fetched == 0)
+                {
+                    Current = null;
+                    return false;
+                }
+                var item = Marshal.PtrToStructure<VbAxHost.Variant>(
+                    buffer);
+                Current = item.ToObject();
+                VbAxHost.Variant.Clear(ref item);
+                return true;
             }
-            Current = items[0].ToObject();
-            VbAxHost.Variant.Clear(ref items[0]);
-            return true;
+            finally { Marshal.FreeHGlobal(buffer); }
         }
 
         public void Reset()
@@ -2246,14 +2326,13 @@ public class VbComObject : IDisposable
     private int ResolveDispId(string name, int dispid)
     {
         if (dispid != 0) return dispid;
-        var ids = new int[1];
-        var hr = Dispatch.GetIDsOfNames(Guid.Empty,
-            new[] { name }, 1, 0, ids);
+        var hr = VbAxHost.TryResolveDispId(Dispatch, name,
+            out var id);
         if (hr < 0)
             throw new InvalidOperationException(
                 $"{DisplayName()} has no member '{name}' " +
                 $"(GetIDsOfNames HRESULT 0x{hr:X8}; VB6 error 438).");
-        return ids[0];
+        return id;
     }
 
     public int GetDispId(string name) => ResolveDispId(name, 0);
@@ -2333,25 +2412,7 @@ public class VbComObject : IDisposable
         if (_dispatchObject is not
                 VbAxHost.IConnectionPointContainer container)
             return;
-        var points = new List<VbAxHost.IConnectionPoint>();
-        if (container.EnumConnectionPoints(out var enumerator) >= 0 &&
-            enumerator is not null)
-        {
-            try
-            {
-                while (true)
-                {
-                    var batch = new VbAxHost.IConnectionPoint?[4];
-                    var hr = enumerator.Next(batch.Length, batch,
-                        out var fetched);
-                    for (var i = 0; i < fetched; i++)
-                        if (batch[i] is not null)
-                            points.Add(batch[i]!);
-                    if (hr != 0 || fetched == 0) break;
-                }
-            }
-            finally { Marshal.ReleaseComObject(enumerator); }
-        }
+        var points = VbAxHost.EnumConnectionPoints(container);
         if (points.Count == 0 && EventInterfaceId is not null &&
             Guid.TryParse(EventInterfaceId, out var iid) &&
             container.FindConnectionPoint(ref iid, out var found) >= 0 &&

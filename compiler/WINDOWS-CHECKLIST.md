@@ -254,6 +254,18 @@ SysWOW64의 regsvr32). 32비트 .NET 10 Desktop Runtime을
       CLASS_E_NOTLICENSED = 라이선스, 0x8007007E = 의존 DLL
       없음)가 적혀 있어야 한다 — 그 문구를 그대로 알려주면
       원인을 바로 좁힐 수 있다
+- [ ] **fpSpread 디자이너 열기 크래시** (2026-12-13 재확인:
+      x86 IDE로 프로젝트를 열면 `Internal CLR error 0x80131506` /
+      `MngdSafeArrayMarshaler`가
+      `VbAxHost IDispatch.GetIDsOfNames ← FlushQueue ←
+      AxHost.EndInit`에서 발생해 IDE가 죽던 문제 수정 —
+      `GetIDsOfNames`의 `string[]`/`[Out] int[]` 선언이
+      SAFEARRAY로 마샬링되던 것을 LPOLESTR*/DISPID* 수동
+      버퍼로 교체하고, IEnumConnectionPoints.Next/IStream
+      Read·Write/IEnumVariant.Next의 배열 파라미터도 전부
+      같은 방식으로 교체). x86 IDE에서 fpSpread가 있는
+      프로젝트를 열면 죽지 않고 실제 Spread가 그려지며,
+      큐에 쌓인 디자인 타임 속성(위치/크기 등)이 적용된다
 - [ ] Object Inspector에 타입 라이브러리의 속성(Rows/Cols 등)이
       OCX 카테고리로 뜨고, Rows를 바꾸면 캔버스의 실제 그리드
       행 수가 바뀐다. BackColor는 색상 선택, Font는 폰트
