@@ -61,6 +61,7 @@ public sealed record PeIconInfo(
 
 public static class PeVersionResource
 {
+    private const int RtBitmap = 2;
     private const int RtIcon = 3;
     private const int RtGroupIcon = 14;
     private const int RtVersion = 16;
@@ -184,6 +185,156 @@ public static class PeVersionResource
             entries.Select(e => e.TypeId).Distinct().OrderBy(t => t).ToList(),
             image.Sections.Select(s => s.Name).ToList(),
             image.EntryPointRva, image.Subsystem);
+    }
+
+    /// <summary>Reconstruct an .ico file from the PE's
+    /// RT_GROUP_ICON + RT_ICON resources (the OCX toolbox icon),
+    /// or null when the PE has no icon resources. The first icon
+    /// group wins; a group-less set of RT_ICON entries is wrapped
+    /// with sizes read from the image data itself.</summary>
+    public static byte[]? TryExtractIconIco(byte[] pe)
+    {
+        List<ResourceEntry> entries;
+        try
+        {
+            entries = PeImage.Parse(pe).ReadResources();
+        }
+        catch (CompileException)
+        {
+            return null;
+        }
+        var icons = entries.Where(e => e.TypeId == RtIcon).ToList();
+        if (icons.Count == 0) return null;
+        var group = entries.FirstOrDefault(
+            e => e.TypeId == RtGroupIcon);
+
+        // (width, height, colorCount, planes, bitCount, image)
+        var images = new List<(byte, byte, byte, ushort, ushort,
+            byte[])>();
+        if (group is not null && group.Data.Length >= 6)
+        {
+            var count = BitConverter.ToUInt16(group.Data, 4);
+            for (var i = 0; i < count; i++)
+            {
+                var o = 6 + i * 14;
+                if (o + 14 > group.Data.Length) break;
+                var id = BitConverter.ToUInt16(group.Data, o + 12);
+                var icon = icons.FirstOrDefault(e => e.Id == id);
+                if (icon is null) continue;
+                images.Add((group.Data[o], group.Data[o + 1],
+                    group.Data[o + 2],
+                    BitConverter.ToUInt16(group.Data, o + 4),
+                    BitConverter.ToUInt16(group.Data, o + 6),
+                    icon.Data));
+            }
+        }
+        if (images.Count == 0)
+        {
+            foreach (var icon in icons)
+            {
+                var (width, height, bitCount) =
+                    IconImageSize(icon.Data);
+                images.Add(((byte)(width >= 256 ? 0 : width),
+                    (byte)(height >= 256 ? 0 : height), 0, 1,
+                    (ushort)bitCount, icon.Data));
+            }
+        }
+        if (images.Count == 0) return null;
+
+        using var stream = new MemoryStream();
+        void U16(int v) =>
+            stream.Write(BitConverter.GetBytes((ushort)v));
+        void U32(uint v) => stream.Write(BitConverter.GetBytes(v));
+        U16(0); U16(1); U16(images.Count);
+        var offset = 6 + images.Count * 16;
+        foreach (var (width, height, colors, planes, bitCount,
+                     data) in images)
+        {
+            stream.WriteByte(width);
+            stream.WriteByte(height);
+            stream.WriteByte(colors);
+            stream.WriteByte(0);
+            U16(planes);
+            U16(bitCount);
+            U32((uint)data.Length);
+            U32((uint)offset);
+            offset += data.Length;
+        }
+        foreach (var image in images) stream.Write(image.Item6);
+        return stream.ToArray();
+    }
+
+    /// <summary>Width/height/bit depth of one RT_ICON image (PNG
+    /// IHDR or BMP/DIB header; DIB height counts the mask too).</summary>
+    private static (int Width, int Height, int BitCount)
+        IconImageSize(byte[] data)
+    {
+        if (data.Length >= 24 && data[0] == 0x89 &&
+            data[1] == (byte)'P')
+        {
+            static int Be32(byte[] b, int o) =>
+                b[o] << 24 | b[o + 1] << 16 | b[o + 2] << 8 | b[o + 3];
+            return (Be32(data, 16), Be32(data, 20),
+                data[24] * (data[25] switch
+                {
+                    2 => 3, 6 => 4, 4 => 2, _ => 1,
+                }));
+        }
+        if (data.Length >= 16)
+            return (BitConverter.ToInt32(data, 4),
+                BitConverter.ToInt32(data, 8) / 2,
+                BitConverter.ToUInt16(data, 14));
+        return (16, 16, 32);
+    }
+
+    /// <summary>Extract the RT_BITMAP closest to toolbox size
+    /// (16x16) as a .bmp file (BITMAPFILEHEADER prepended to the
+    /// stored DIB), or null when the PE has no bitmap resources.
+    /// Many OCXs carry their toolbox bitmap this way.</summary>
+    public static byte[]? TryExtractBitmapBmp(byte[] pe)
+    {
+        List<ResourceEntry> entries;
+        try
+        {
+            entries = PeImage.Parse(pe).ReadResources();
+        }
+        catch (CompileException)
+        {
+            return null;
+        }
+        ResourceEntry? best = null;
+        var bestScore = int.MaxValue;
+        foreach (var entry in entries.Where(
+                     e => e.TypeId == RtBitmap))
+        {
+            if (entry.Data.Length < 40) continue;
+            var width = Math.Abs(BitConverter.ToInt32(entry.Data, 4));
+            var height = Math.Abs(BitConverter.ToInt32(entry.Data, 8));
+            var score = Math.Abs(width - 16) + Math.Abs(height - 16);
+            if (score < bestScore)
+            {
+                bestScore = score;
+                best = entry;
+            }
+        }
+        if (best is null) return null;
+        var dib = best.Data;
+        var headerSize = BitConverter.ToInt32(dib, 0);
+        var bitCount = BitConverter.ToUInt16(dib, 14);
+        var compression = BitConverter.ToInt32(dib, 16);
+        var colorsUsed = BitConverter.ToInt32(dib, 32);
+        var colorEntries = colorsUsed > 0 ? colorsUsed
+            : bitCount <= 8 ? 1 << bitCount : 0;
+        var pixelOffset = 14 + headerSize + colorEntries * 4 +
+                          (compression == 3 ? 12 : 0); // BI_BITFIELDS
+        using var stream = new MemoryStream();
+        stream.WriteByte((byte)'B');
+        stream.WriteByte((byte)'M');
+        stream.Write(BitConverter.GetBytes(14 + dib.Length));
+        stream.Write(BitConverter.GetBytes(0));
+        stream.Write(BitConverter.GetBytes(pixelOffset));
+        stream.Write(dib);
+        return stream.ToArray();
     }
 
     /// <summary>Read the VERSIONINFO resource back, or null when the

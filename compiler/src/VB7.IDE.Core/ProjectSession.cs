@@ -828,13 +828,17 @@ public sealed class ProjectSession
                     .Where(c => c.IsControl).ToList();
                 foreach (var coclass in controls.Count > 0
                              ? controls : library.Classes)
-                    items.Add(PaletteItem.ForOcx(coclass));
+                    // library.Path is the .ocx file: toolbox icon
+                    // source (its PE icon/bitmap resource).
+                    items.Add(PaletteItem.ForOcx(coclass,
+                        library.Path));
             }
         }
         else
         {
             foreach (var reference in ocxReferences)
-                items.Add(PaletteItem.ForOcx(reference.Name));
+                items.Add(PaletteItem.ForOcx(reference.Name,
+                    ResolveOcxPath(reference)));
         }
         return items;
     }

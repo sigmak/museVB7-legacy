@@ -2293,6 +2293,334 @@ Check("custom full: codec C# literals for codegen", () =>
         "generic C# type spelling");
 });
 
+// ---- toolbox icons (2026-12-13) ---------------------------------------
+// Every Toolbox row shows its own icon before the text: built-in
+// vector glyphs, the original ToolboxBitmap/OCX icon for
+// reference-loaded controls, or a generated initials tile.
+
+Check("toolbox icons: every built-in item resolves to a glyph", () =>
+{
+    var ids = new HashSet<string>();
+    foreach (var item in ControlCatalog.Palette)
+    {
+        var descriptor = ToolboxIcons.For(item);
+        Assert(descriptor.Kind == ToolboxIconKind.BuiltIn,
+            item.TypeName + " is built-in, got " + descriptor.Kind);
+        Assert(descriptor.Id.Length > 0 &&
+               descriptor.Initials.Length > 0,
+            item.TypeName + " has id + fallback initials");
+        Assert(ids.Add(descriptor.Id),
+            "glyph id unique: " + descriptor.Id);
+    }
+    Assert(ToolboxIcons.BuiltInIconIds.Count ==
+           ControlCatalog.Palette.Count,
+        "one glyph per built-in palette item (" +
+        ToolboxIcons.BuiltInIconIds.Count + " vs " +
+        ControlCatalog.Palette.Count + ")");
+    // Dialogs get the circle fallback shape, controls rounded.
+    var dialog = ControlCatalog.Palette.First(
+        p => p.Group == ControlCatalog.DialogsGroup);
+    Assert(ToolboxIcons.For(dialog).Shape ==
+           ToolboxIconShape.Circle, "dialog fallback shape circle");
+});
+
+Check("toolbox icons: DPI pixel sizes are exact, never scaled", () =>
+{
+    Assert(ToolboxIcons.PixelSize(1.0) == 16, "100% -> 16px");
+    Assert(ToolboxIcons.PixelSize(1.25) == 20, "125% -> 20px");
+    Assert(ToolboxIcons.PixelSize(1.5) == 24, "150% -> 24px");
+    Assert(ToolboxIcons.PixelSize(2.0) == 32, "200% -> 32px");
+    Assert(ToolboxIcons.PixelSize(0.5) == 16, "below 100% clamps");
+});
+
+Check("toolbox icons: generated fallback for custom/OCX", () =>
+{
+    Assert(ToolboxIcons.InitialsFor("fpSpread") == "FS",
+        "fpSpread initials");
+    Assert(ToolboxIcons.InitialsFor("MSFlexGrid") == "MS",
+        "MSFlexGrid initials");
+    Assert(ToolboxIcons.InitialsFor("Gauge") == "Ga",
+        "Gauge initials");
+    Assert(ToolboxIcons.InitialsFor("TreeView") == "TV",
+        "TreeView initials");
+    Assert(ToolboxIcons.AccentFor("Acme.Gauge") ==
+           ToolboxIcons.AccentFor("Acme.Gauge"),
+        "accent deterministic");
+
+    var custom = ToolboxIcons.For(PaletteItem.ForCustom(
+        new CustomControlInfo("AcmeControls", "Acme.Controls.Gauge",
+            true, Array.Empty<CustomPropertyInfo>(),
+            Array.Empty<string>(),
+            AssemblyPath: "AcmeControls.dll")));
+    Assert(custom.Kind == ToolboxIconKind.Generated &&
+           custom.Shape == ToolboxIconShape.RoundedSquare &&
+           custom.Initials == "Ga",
+        "custom without bitmap -> generated tile");
+
+    var ocxNoPath = ToolboxIcons.For(
+        PaletteItem.ForOcx("fpSpread"));
+    Assert(ocxNoPath.Kind == ToolboxIconKind.Generated &&
+           ocxNoPath.Shape == ToolboxIconShape.Diamond &&
+           ocxNoPath.Initials == "FS",
+        "OCX without path -> generated diamond");
+    var ocxPath = ToolboxIcons.For(
+        PaletteItem.ForOcx("fpSpread", @"C:\OCX\fpSpread.ocx"));
+    Assert(ocxPath.Kind == ToolboxIconKind.Extracted &&
+           ocxPath.OcxPath is not null &&
+           ocxPath.Initials == "FS",
+        "OCX with path -> extracted, fallback kept");
+});
+
+Check("toolbox icons: search filter keeps items and icons", () =>
+{
+    var custom = new[] { PaletteItem.ForOcx("fpSpread") };
+    var all = ControlCatalog.OrderedPaletteItems(custom);
+    Assert(ControlCatalog.FilterPaletteItems(all, "").Count ==
+           all.Count, "empty query keeps everything");
+    var tree = ControlCatalog.FilterPaletteItems(all, "tree");
+    Assert(tree.Count == 1 &&
+           tree[0].DisplayName == "TreeView" &&
+           ToolboxIcons.For(tree[0]).Kind ==
+               ToolboxIconKind.BuiltIn,
+        "filter by name keeps built-in icon");
+    var spread = ControlCatalog.FilterPaletteItems(all, "SPREAD");
+    Assert(spread.Count == 1 &&
+           ToolboxIcons.For(spread[0]).Shape ==
+               ToolboxIconShape.Diamond,
+        "filter is case-insensitive, custom icon kept");
+    Assert(ControlCatalog.FilterPaletteItems(all, "zzzz").Count ==
+           0, "no match -> empty");
+    Assert(ControlCatalog.FilterPaletteItems(all, "dialogs")
+               .Count == 5, "filter by group");
+});
+
+static byte[] TestBmp16()
+{
+    // Minimal 16x16 24bpp BMP (the classic toolbox bitmap).
+    var pixels = new byte[16 * 16 * 3];
+    for (var i = 0; i < pixels.Length; i++) pixels[i] = 0x40;
+    using var stream = new MemoryStream();
+    void U16(int v) =>
+        stream.Write(BitConverter.GetBytes((ushort)v));
+    void U32(int v) => stream.Write(BitConverter.GetBytes(v));
+    stream.WriteByte((byte)'B');
+    stream.WriteByte((byte)'M');
+    U32(54 + pixels.Length);
+    U32(0);
+    U32(54);
+    U32(40);
+    U32(16);
+    U32(16);
+    U16(1);
+    U16(24);
+    U32(0);
+    U32(pixels.Length);
+    U32(0); U32(0); U32(0); U32(0);
+    stream.Write(pixels);
+    return stream.ToArray();
+}
+
+Check("toolbox icons: ToolboxBitmapAttribute extracted from assembly",
+    () =>
+{
+    var dir = Directory.CreateDirectory(Path.Combine(
+        Path.GetTempPath(),
+        "vb7-icons-" + Guid.NewGuid().ToString("N"))).FullName;
+    try
+    {
+        var bmp = TestBmp16();
+        var source = """
+            using System.Drawing;
+            using System.Windows.Forms;
+            namespace Acme.Controls
+            {
+                [ToolboxBitmap(typeof(Gauge), "Gauge.bmp")]
+                public class Gauge : Control { }
+                [ToolboxBitmap(typeof(Dial))]
+                public class Dial : Control { }
+                public class DerivedGauge : Gauge { }
+                [ToolboxBitmap("filegauge.bmp")]
+                public class FileGauge : Control { }
+                public class Plain : Control { }
+            }
+            """;
+        var references = ((string)AppContext.GetData(
+                "TRUSTED_PLATFORM_ASSEMBLIES")!)
+            .Split(Path.PathSeparator)
+            .Select(p => (Microsoft.CodeAnalysis.MetadataReference)
+                Microsoft.CodeAnalysis.MetadataReference
+                    .CreateFromFile(p))
+            .ToList();
+        var refDir = VbCompiler.FindWindowsDesktopRefDir()
+            ?? throw new InvalidOperationException(
+                "WindowsDesktop ref pack not found");
+        foreach (var dll in Directory.GetFiles(refDir, "*.dll"))
+            references.Add(Microsoft.CodeAnalysis.MetadataReference
+                .CreateFromFile(dll));
+        var compilation = Microsoft.CodeAnalysis.CSharp
+            .CSharpCompilation.Create("IconControls",
+                new[] { Microsoft.CodeAnalysis.CSharp
+                    .CSharpSyntaxTree.ParseText(source) },
+                references,
+                new Microsoft.CodeAnalysis.CSharp
+                    .CSharpCompilationOptions(
+                        Microsoft.CodeAnalysis.OutputKind
+                            .DynamicallyLinkedLibrary));
+        var path = Path.Combine(dir, "IconControls.dll");
+        var resources = new[]
+        {
+            new Microsoft.CodeAnalysis.ResourceDescription(
+                "Acme.Controls.Gauge.bmp",
+                () => new MemoryStream(bmp), isPublic: true),
+            new Microsoft.CodeAnalysis.ResourceDescription(
+                "Acme.Controls.Dial.bmp",
+                () => new MemoryStream(bmp), isPublic: true),
+        };
+        using (var stream = File.Create(path))
+        {
+            var emit = compilation.Emit(stream,
+                manifestResources: resources);
+            Assert(emit.Success, "fixture assembly emits: " +
+                string.Join("; ", emit.Diagnostics
+                    .Where(d => d.Severity ==
+                        Microsoft.CodeAnalysis.DiagnosticSeverity
+                            .Error)
+                    .Select(d => d.ToString())));
+        }
+
+        var catalog = AssemblyCatalog.Read(path);
+        var gauge = catalog.FindType("Acme.Controls.Gauge")!;
+        Assert(gauge.ToolboxBitmapResources is { Count: > 0 } &&
+               gauge.ToolboxBitmapResources[0] ==
+                   "Acme.Controls.Gauge.bmp",
+            "(Type, name) candidate is namespace + name: " +
+            string.Join(",", gauge.ToolboxBitmapResources ??
+                             Array.Empty<string>()));
+        var dial = catalog.FindType("Acme.Controls.Dial")!;
+        Assert(dial.ToolboxBitmapResources?[0] ==
+               "Acme.Controls.Dial.bmp",
+            "(Type) candidate is FullName + .bmp");
+        var derived = catalog.FindType(
+            "Acme.Controls.DerivedGauge")!;
+        Assert(derived.ToolboxBitmapResources?[0] ==
+               "Acme.Controls.Gauge.bmp",
+            "derived control inherits base toolbox bitmap");
+        var fileGauge = catalog.FindType(
+            "Acme.Controls.FileGauge")!;
+        Assert(fileGauge.ToolboxBitmapFile == "filegauge.bmp" &&
+               fileGauge.ToolboxBitmapResources is null,
+            "(string) form is an image file");
+        var plain = catalog.FindType("Acme.Controls.Plain")!;
+        Assert(plain.ToolboxBitmapResources is null &&
+               plain.ToolboxBitmapFile is null,
+            "no attribute -> no bitmap (generated tile)");
+
+        var extracted = ToolboxBitmap.FromAssembly(path,
+            gauge.ToolboxBitmapResources);
+        Assert(extracted is not null &&
+               extracted.Format == ToolboxImageFormat.Bmp &&
+               extracted.Bytes.SequenceEqual(bmp),
+            "manifest bitmap extracted byte-identical");
+        Assert(ToolboxBitmap.ExtractManifestResource(path,
+                   "Acme.Controls.Missing.bmp") is null,
+            "missing resource -> null, not a crash");
+        Assert(ToolboxBitmap.FromAssembly(path,
+                   new[] { "Acme.Controls.Missing.bmp" }) is null,
+            "no candidate exists -> null (generated fallback)");
+
+        var descriptor = ToolboxIcons.For(PaletteItem.ForCustom(
+            catalog.ToCustomControlInfo("Acme.Controls.Gauge")!));
+        Assert(descriptor.Kind == ToolboxIconKind.Extracted &&
+               descriptor.AssemblyPath == path,
+            "palette item resolves to extracted icon");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("toolbox icons: OCX PE icon/bitmap resources extracted", () =>
+{
+    // Icon: stamp the VB7 default icon into a PE, extract it back
+    // as .ico (the OCX RT_GROUP_ICON/RT_ICON path).
+    var pe = VbCompiler.CreateAppHost("fake.dll");
+    var stamped = PeVersionResource.Stamp(pe, new VersionInfo(),
+        "fake.ocx", "fake", DefaultIcon.Bytes);
+    var ico = PeVersionResource.TryExtractIconIco(stamped);
+    Assert(ico is not null, "icon group extracted");
+    var parsed = IcoFile.Parse(ico!, "extracted");
+    var original = IcoFile.Parse(DefaultIcon.Bytes, "default");
+    Assert(parsed.Entries.Count == original.Entries.Count &&
+           parsed.SizeList == original.SizeList,
+        "extracted .ico carries every size: " + parsed.SizeList);
+    var fromPe = ToolboxBitmap.FromPeBytes(stamped, "fake.ocx");
+    Assert(fromPe is not null &&
+           fromPe.Format == ToolboxImageFormat.Ico,
+        "PE toolbox image prefers the icon");
+    Assert(PeVersionResource.TryExtractIconIco(pe) is null,
+        "PE without icon resources -> null");
+    Assert(PeVersionResource.TryExtractBitmapBmp(stamped) is null,
+        "PE without bitmap resources -> null");
+
+    // Bitmap: emit a PE carrying an RT_BITMAP win32 resource
+    // (the other classic OCX toolbox-bitmap form).
+    var dib = TestBmp16()[14..]; // DIB = BMP minus file header
+    using var res = new MemoryStream();
+    void ResU32(int v) => res.Write(BitConverter.GetBytes(v));
+    void ResU16(int v) =>
+        res.Write(BitConverter.GetBytes((ushort)v));
+    // Leading empty entry (32 bytes).
+    ResU32(0); ResU32(32);
+    for (var i = 0; i < 6; i++) ResU32(0);
+    // RT_BITMAP (type 2), id 1, neutral language.
+    ResU32(dib.Length);
+    ResU32(32);
+    ResU16(0xFFFF); ResU16(2);      // type
+    ResU16(0xFFFF); ResU16(1);      // name
+    ResU32(0);                      // data version
+    ResU16(0x1010);                 // memory flags
+    ResU16(0);                      // language
+    ResU32(0);                      // version
+    ResU32(0);                      // characteristics
+    res.Write(dib);
+    while (res.Length % 4 != 0) res.WriteByte(0);
+    res.Position = 0;
+
+    var references = ((string)AppContext.GetData(
+            "TRUSTED_PLATFORM_ASSEMBLIES")!)
+        .Split(Path.PathSeparator)
+        .Select(p => (Microsoft.CodeAnalysis.MetadataReference)
+            Microsoft.CodeAnalysis.MetadataReference
+                .CreateFromFile(p))
+        .ToList();
+    var compilation = Microsoft.CodeAnalysis.CSharp
+        .CSharpCompilation.Create("BitmapOcx",
+            new[] { Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree
+                .ParseText("public class X { }") },
+            references,
+            new Microsoft.CodeAnalysis.CSharp
+                .CSharpCompilationOptions(
+                    Microsoft.CodeAnalysis.OutputKind
+                        .DynamicallyLinkedLibrary));
+    using var peStream = new MemoryStream();
+    var emit = compilation.Emit(peStream, win32Resources: res);
+    Assert(emit.Success, "bitmap PE emits: " + string.Join("; ",
+        emit.Diagnostics
+            .Where(d => d.Severity ==
+                Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
+            .Select(d => d.ToString())));
+    var bmp = PeVersionResource.TryExtractBitmapBmp(
+        peStream.ToArray());
+    Assert(bmp is not null &&
+           ToolboxBitmap.Sniff(bmp) == ToolboxImageFormat.Bmp &&
+           bmp.Length == 14 + dib.Length &&
+           BitConverter.ToInt32(bmp, 10) == 54,
+        "RT_BITMAP extracted as .bmp with pixel offset 54");
+    var fromBitmapPe = ToolboxBitmap.FromPeBytes(
+        peStream.ToArray(), "bitmap.ocx");
+    Assert(fromBitmapPe is not null &&
+           fromBitmapPe.Format == ToolboxImageFormat.Bmp,
+        "bitmap-only PE toolbox image is the bitmap");
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

@@ -69,7 +69,12 @@ public sealed record AssemblyTypeInfo(
     bool IsFlagsEnum = false,
     IReadOnlyList<CustomEnumValue>? EnumValues = null,
     IReadOnlyList<string>? Interfaces = null,
-    IReadOnlyList<CustomParameterInfo>? DelegateParameters = null)
+    IReadOnlyList<CustomParameterInfo>? DelegateParameters = null,
+    // ToolboxBitmapAttribute (own or inherited): manifest-resource
+    // name candidates for the toolbox icon, or the image file of
+    // the (string) constructor. Null = no declared bitmap.
+    IReadOnlyList<string>? ToolboxBitmapResources = null,
+    string? ToolboxBitmapFile = null)
 {
     /// <summary>Can be placed from the toolbox: concrete WinForms
     /// control/component with a public parameterless constructor.
@@ -105,7 +110,8 @@ public sealed record AssemblyCatalogInfo(
                 type.DefaultEvent, type.DefaultProperty,
                 type.Description, type.Category, type.DisplayName,
                 type.BaseTypeName, type.Interfaces,
-                type.IsAbstract, type.IsGeneric)
+                type.IsAbstract, type.IsGeneric,
+                type.ToolboxBitmapResources, type.ToolboxBitmapFile)
             : null;
 }
 
@@ -308,6 +314,7 @@ public static class AssemblyCatalog
         "System.ComponentModel.EditorAttribute",
         "System.ComponentModel.DefaultEventAttribute",
         "System.ComponentModel.DefaultPropertyAttribute",
+        "System.Drawing.ToolboxBitmapAttribute",
         "System.FlagsAttribute",
         "System.ParamArrayAttribute",
     };
@@ -315,7 +322,11 @@ public static class AssemblyCatalog
     private sealed record RawAttribute(
         string TypeName,
         IReadOnlyList<object?> Fixed,
-        IReadOnlyDictionary<string, object?> Named)
+        IReadOnlyDictionary<string, object?> Named,
+        // Declared parameter types of the fixed arguments
+        // ("System.Type" vs "System.String" distinguishes the
+        // ToolboxBitmapAttribute constructor forms).
+        IReadOnlyList<string>? FixedTypes = null)
     {
         public object? First => Fixed.Count > 0 ? Fixed[0] : null;
         public string? FirstString => First as string;
@@ -349,7 +360,9 @@ public static class AssemblyCatalog
                     value.FixedArguments.Select(a => a.Value).ToList(),
                     value.NamedArguments.ToDictionary(
                         a => a.Name ?? "", a => a.Value,
-                        StringComparer.OrdinalIgnoreCase));
+                        StringComparer.OrdinalIgnoreCase),
+                    value.FixedArguments.Select(a => a.Type)
+                        .ToList());
             }
             catch
             {
@@ -564,6 +577,49 @@ public static class AssemblyCatalog
         return attr.Fixed[index] as string is { Length: > 0 } s
             ? new AttributeTypeProvider().GetTypeFromSerializedName(s)
             : null;
+    }
+
+    /// <summary>ToolboxBitmapAttribute of one type as manifest-
+    /// resource name candidates (preference order) or an image
+    /// file, following the designer's own conventions:
+    /// (Type) -> "&lt;Type.FullName&gt;.bmp";
+    /// (Type, "name.bmp") -> "&lt;Type.Namespace&gt;.name.bmp"
+    /// (then the name as written); (string) -> image file path.
+    /// The control's own "&lt;FullName&gt;.bmp" is always a final
+    /// candidate. Null/null when the type declares no bitmap.</summary>
+    private static (IReadOnlyList<string>? Resources, string? File)
+        ToolboxBitmapFor(RawType type)
+    {
+        if (!type.Attributes.TryGetValue(
+                "System.Drawing.ToolboxBitmapAttribute", out var attr) ||
+            attr.Fixed.Count == 0)
+            return (null, null);
+        var firstType = attr.FixedTypes is { Count: > 0 }
+            ? attr.FixedTypes[0] : null;
+        if (firstType == "System.String" &&
+            attr.Fixed[0] is string file && file.Length > 0)
+            return (null, file);
+        if (attr.Fixed[0] is not string bitmapType ||
+            bitmapType.Length == 0)
+            return (null, null);
+        var candidates = new List<string>();
+        void Add(string? name)
+        {
+            if (name is { Length: > 0 } &&
+                !candidates.Contains(name))
+                candidates.Add(name);
+        }
+        if (attr.Fixed.Count > 1 && attr.Fixed[1] is string imageName &&
+            imageName.Length > 0)
+        {
+            var ns = bitmapType.Contains('.')
+                ? bitmapType[..bitmapType.LastIndexOf('.')] : null;
+            Add(ns is null ? imageName : ns + "." + imageName);
+            Add(imageName);
+        }
+        Add(bitmapType + ".bmp");
+        Add(type.FullName + ".bmp");
+        return (candidates, null);
     }
 
     // ---- one type definition ----------------------------------------------
@@ -1168,6 +1224,8 @@ public static class AssemblyCatalog
         var seenFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? defaultEvent = null;
         string? defaultProperty = null;
+        IReadOnlyList<string>? toolboxBitmapResources = null;
+        string? toolboxBitmapFile = null;
         var interfaces = new List<string>();
         var interfaceQueue = new Queue<(RawAssembly Asm, string Full,
             string? Scope)>();
@@ -1210,6 +1268,14 @@ public static class AssemblyCatalog
                 "System.ComponentModel.DefaultEventAttribute");
             defaultProperty ??= AttrString(raw.Attributes,
                 "System.ComponentModel.DefaultPropertyAttribute");
+            // Toolbox bitmap: the type's own wins, else the
+            // nearest base type's (AddMembers walks derived ->
+            // base), so a Button-derived control shows the
+            // Button bitmap like in Visual Studio.
+            if (toolboxBitmapResources is null &&
+                toolboxBitmapFile is null)
+                (toolboxBitmapResources, toolboxBitmapFile) =
+                    ToolboxBitmapFor(raw);
             foreach (var (full, scope) in raw.Interfaces)
             {
                 if (!interfaces.Contains(full,
@@ -1358,7 +1424,8 @@ public static class AssemblyCatalog
                 "System.ComponentModel.BrowsableAttribute", true),
             type.IsGeneric, type.IsNested, type.IsValueType,
             type.IsDelegate, type.IsFlagsEnum, type.EnumValues,
-            interfaces, delegateParameters);
+            interfaces, delegateParameters,
+            toolboxBitmapResources, toolboxBitmapFile);
     }
 
     /// <summary>Attach enum choices/values and value-type knowledge

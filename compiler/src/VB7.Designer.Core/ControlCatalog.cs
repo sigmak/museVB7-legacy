@@ -95,7 +95,14 @@ public sealed record PaletteItem(
     string? AssemblyName = null,
     string? FullTypeName = null,
     string? AssemblyPath = null,
-    string? Description = null)
+    string? Description = null,
+    // Toolbox icon sources (see ToolboxIcons): the control's own
+    // ToolboxBitmapAttribute resource candidates / image file
+    // (.NET custom), or the .ocx file whose PE icon/bitmap
+    // resource is the icon (OCX). All null = generated icon.
+    IReadOnlyList<string>? ToolboxBitmapResources = null,
+    string? ToolboxBitmapFile = null,
+    string? OcxPath = null)
 {
     public string ShortType => TypeName[(TypeName.LastIndexOf('.') + 1)..];
 
@@ -108,18 +115,24 @@ public sealed record PaletteItem(
         info.ShortTypeName, 2415, 1215,
         info.AssemblyName, info.FullTypeName, info.AssemblyPath,
         Description: info.Description ??
-            $"{info.FullTypeName} ({info.AssemblyName})");
+            $"{info.FullTypeName} ({info.AssemblyName})",
+        ToolboxBitmapResources: info.ToolboxBitmapResources,
+        ToolboxBitmapFile: info.ToolboxBitmapFile);
 
     /// <summary>Palette entry for an OCX control. When the type
     /// library is known there is one entry per coclass (real
     /// hosting); the .frm type stays VB7Ocx.<Name> and the model is
-    /// matched by coclass name.</summary>
-    public static PaletteItem ForOcx(string name) => new(
+    /// matched by coclass name. The .ocx path (when known) is the
+    /// toolbox icon source: its PE icon/bitmap resource.</summary>
+    public static PaletteItem ForOcx(string name,
+        string? ocxPath = null) => new(
         CustomControlType.OcxPrefix + name, name,
-        ControlCatalog.CustomGroup, name, 2415, 1215);
+        ControlCatalog.CustomGroup, name, 2415, 1215,
+        OcxPath: ocxPath);
 
-    public static PaletteItem ForOcx(AxCoClass coclass) =>
-        ForOcx(coclass.Name);
+    public static PaletteItem ForOcx(AxCoClass coclass,
+        string? ocxPath = null) =>
+        ForOcx(coclass.Name, ocxPath);
 }
 
 /// <summary>One event a control can raise, with its VB6 handler signature.</summary>
@@ -214,6 +227,25 @@ public static class ControlCatalog
                     ? index : PaletteGroupOrder.Count;
             })
             .ToList();
+
+    /// <summary>Toolbox search/filter: items whose display name,
+    /// type name or group contains the query (case-insensitive).
+    /// Empty query = everything. Group order and icons are the
+    /// caller's rendering concern; filtering never reorders.</summary>
+    public static IReadOnlyList<PaletteItem> FilterPaletteItems(
+        IEnumerable<PaletteItem> items, string? query)
+    {
+        var list = items.ToList();
+        if (string.IsNullOrWhiteSpace(query)) return list;
+        var needle = query.Trim();
+        return list.Where(p =>
+            p.DisplayName.Contains(needle,
+                StringComparison.OrdinalIgnoreCase) ||
+            p.TypeName.Contains(needle,
+                StringComparison.OrdinalIgnoreCase) ||
+            p.Group.Contains(needle,
+                StringComparison.OrdinalIgnoreCase)).ToList();
+    }
 
     public static PaletteItem? FindPaletteItem(string typeName) =>
         Palette.FirstOrDefault(p =>
