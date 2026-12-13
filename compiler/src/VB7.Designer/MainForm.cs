@@ -412,6 +412,24 @@ internal sealed class MainForm : Form
         }
     }
 
+    /// <summary>Top-level exception guard target (Program hooks
+    /// Application.ThreadException): log to the Output pane, show
+    /// the error, keep running. Never silent.</summary>
+    public void ReportUnhandledException(Exception ex)
+    {
+        _outputPanel.Visible = true;
+        _output.AppendText(
+            $"> Unhandled exception: {ex.GetType().Name}: {ex.Message}\r\n" +
+            ex + "\r\n");
+        _output.SelectionStart = _output.TextLength;
+        _output.ScrollToCaret();
+        MessageBox.Show(this,
+            $"{ex.GetType().Name}: {ex.Message}\n\n" +
+            "The designer recovered and keeps running. " +
+            "Details are in the Output pane.",
+            "VB7 Designer", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+
     private bool SaveForm()
     {
         if (_session.FilePath is null) return SaveFormAs();

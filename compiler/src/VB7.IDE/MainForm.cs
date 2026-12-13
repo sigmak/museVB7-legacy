@@ -1489,6 +1489,26 @@ internal sealed class MainForm : Form
         if (_runButton is not null) _runButton.Enabled = enabled;
     }
 
+    /// <summary>Top-level exception guard target (Program hooks
+    /// Application.ThreadException): a designer/IDE exception is
+    /// logged to the Output panel and shown, and the IDE keeps
+    /// running instead of stopping. Never silent.</summary>
+    public void ReportUnhandledException(Exception ex)
+    {
+        ShowOutputPanel(true);
+        _outputTabs.SelectedIndex = 0;
+        _output.AppendText(
+            $"> Unhandled exception: {ex.GetType().Name}: {ex.Message}\r\n" +
+            ex + "\r\n");
+        _output.SelectionStart = _output.TextLength;
+        _output.ScrollToCaret();
+        MessageBox.Show(this,
+            $"{ex.GetType().Name}: {ex.Message}\n\n" +
+            "The IDE recovered and keeps running. " +
+            "Details are in the Output panel.",
+            "VB7 IDE", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+
     private void ShowOutputPanel(bool show)
     {
         _outputPanel.Visible = show;

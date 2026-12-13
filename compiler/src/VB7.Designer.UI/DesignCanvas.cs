@@ -27,7 +27,10 @@ public sealed class DesignCanvas : Panel
     private Panel _tray = new();
     private readonly Dictionary<FrmControl, Control> _visuals = new();
     private readonly List<Control> _adornments = new();
-    private readonly Dictionary<FrmControl, Panel> _frames = new();
+    // Selection frame = four edge panels in the overlay layer
+    // (CanvasOverlay: never parented into a designed control —
+    // TabControl throws ArgumentException on a child Panel).
+    private readonly Dictionary<FrmControl, List<Panel>> _frames = new();
     private readonly List<(FrmControl Control, string Handle, Panel Grip)>
         _grips = new();
     private readonly List<Panel> _guides = new();
@@ -301,8 +304,19 @@ public sealed class DesignCanvas : Panel
             _visuals[child] = visual;
             if (parentVisual is TabControl tabs && visual is TabPage page)
                 tabs.TabPages.Add(page);
-            else
+            else if (CanvasOverlay.CanParentVisual(
+                         parent.ShortType, child.ShortType))
                 parentVisual.Controls.Add(visual);
+            else
+                // Child-restricting parent with a foreign child in
+                // the model (e.g. a non-TabPage nested in a
+                // TabControl block): WinForms would throw
+                // ArgumentException here. Route the visual to a
+                // legal host instead — the model is untouched, the
+                // control stays visible/selectable, and saving
+                // round-trips the file as-is.
+                RouteForeignChild(parent, parentVisual, visual)
+                    .Controls.Add(visual);
             if (ControlCatalog.IsContainer(child) ||
                 child.ShortType is "TabControl" or "SplitContainer" or
                     "ToolStrip" or "StatusStrip")
@@ -321,6 +335,29 @@ public sealed class DesignCanvas : Panel
             if (parent.GetInt("SelectedIndex") is { } selected &&
                 selected >= 0 && selected < pages.Count)
                 tabControl.SelectedIndex = selected;
+        }
+    }
+
+    /// <summary>Legal visual host for a model child its parent
+    /// control rejects (CanvasOverlay.CanParentVisual == false):
+    /// TabControl strays render inside the selected/first TabPage,
+    /// SplitContainer strays in Panel1, strip strays next to the
+    /// strip. Falls back to the form client area.</summary>
+    private Control RouteForeignChild(FrmControl parent,
+        Control parentVisual, Control visual)
+    {
+        switch (parentVisual)
+        {
+            case TabControl tabs:
+                return (Control?)tabs.SelectedTab ??
+                       tabs.TabPages.Cast<TabPage>().FirstOrDefault() ??
+                       _client;
+            case SplitContainer split:
+                return split.Panel1;
+            case ToolStrip:
+                return parentVisual.Parent ?? _client;
+            default:
+                return _client;
         }
     }
 
@@ -610,7 +647,55 @@ public sealed class DesignCanvas : Panel
         _header.Width = _client.Width + 2;
     }
 
-    // ---- selection adornments --------------------------------------------
+    // ---- selection adornments (overlay layer) ---------------------------
+    //
+    // Frames/grips/guides are designer Panels parented ONLY to the
+    // overlay layer (the form surface, or the canvas itself for the
+    // form's own frame) — never into a designed control or its
+    // parent container. TabControl/SplitContainer/strips throw
+    // ArgumentException on a foreign child Panel (2026-12-13
+    // Windows test: clicking a placed TabControl stopped the IDE).
+    // Policy + geometry: CanvasOverlay (Designer.Core, tested).
+
+    /// <summary>Visual bounds in surface pixel coordinates (the
+    /// overlay layer's space), wherever the visual is nested —
+    /// form client, Frame, TabPage, splitter panel, tray.</summary>
+    private PxRect SurfaceRect(Control visual)
+    {
+        var origin = _surface.PointToClient(
+            visual.PointToScreen(Point.Empty));
+        return new PxRect(origin.X, origin.Y,
+            visual.Width, visual.Height);
+    }
+
+    /// <summary>True when the visual is actually shown (a control
+    /// on a non-selected TabPage is not; it gets no frame).</summary>
+    private static bool IsShown(Control visual)
+    {
+        for (Control? c = visual; c is not null; c = c.Parent)
+            if (!c.Visible) return false;
+        return true;
+    }
+
+    /// <summary>Controls that should currently have a frame.</summary>
+    private HashSet<FrmControl> ExpectedAdornmentControls() =>
+        _session.Selection
+            .Where(c => !c.IsMenu &&
+                        !CanvasOverlay.IsLayoutOwned(c.ShortType) &&
+                        (c.IsForm ||
+                         (_visuals.TryGetValue(c, out var v) &&
+                          IsShown(v))))
+            .ToHashSet();
+
+    /// <summary>Overlay host + rect for a control's frame/grips.
+    /// Non-form: the surface. Form: the canvas, ringing the
+    /// surface (the frame would clip inside the surface).</summary>
+    private (Control Host, PxRect Rect) AdornmentPlacement(
+        FrmControl control) =>
+        control.IsForm
+            ? (this, new PxRect(_surface.Left, _surface.Top,
+                _surface.Width, _surface.Height))
+            : (_surface, SurfaceRect(_visuals[control]));
 
     private void DrawAdornments()
     {
@@ -623,39 +708,35 @@ public sealed class DesignCanvas : Panel
         _frames.Clear();
         _grips.Clear();
 
-        foreach (var control in _session.Selection)
+        foreach (var control in ExpectedAdornmentControls())
         {
-            if (control.IsMenu ||
-                control.ShortType is "TabPage" or "SplitterPanel")
-                continue; // layout-owned; inspector shows selection
-            var host = control.IsForm ? _surface
-                : _visuals.TryGetValue(control, out var v) ? v.Parent
-                : null;
-            if (host is null) continue;
-            var rect = control.IsForm
-                ? new Rectangle(0, 0, _surface.Width, _surface.Height)
-                : _visuals[control].Bounds;
-            // Accent frame just outside the control.
-            var frame = new Panel
+            var (host, rect) = AdornmentPlacement(control);
+            // Accent frame: four thin edge panels, front-most in
+            // the overlay, so they never cover the control.
+            var edges = new List<Panel>();
+            foreach (var edge in CanvasOverlay.FrameEdges(rect))
             {
-                Bounds = Rectangle.Inflate(rect, 2, 2),
-                BackColor = Theme.Accent,
-                Tag = "adornment",
-            };
-            host.Controls.Add(frame);
-            frame.SendToBack();
-            if (!control.IsForm && _visuals.TryGetValue(control, out var visual))
-                visual.BringToFront();
-            _adornments.Add(frame);
-            _frames[control] = frame;
+                var panel = new Panel
+                {
+                    Bounds = new Rectangle(edge.Left, edge.Top,
+                        edge.Width, edge.Height),
+                    BackColor = Theme.Accent,
+                    Tag = "adornment",
+                };
+                host.Controls.Add(panel);
+                panel.BringToFront();
+                edges.Add(panel);
+                _adornments.Add(panel);
+            }
+            _frames[control] = edges;
 
             // Resize handles on the primary selection only.
             if (control != _session.PrimarySelection) continue;
-            foreach (var (handle, point) in HandlePoints(rect))
+            foreach (var (handle, x, y) in CanvasOverlay.GripPoints(rect))
             {
                 var grip = new Panel
                 {
-                    Bounds = new Rectangle(point.X - 4, point.Y - 4, 8, 8),
+                    Bounds = new Rectangle(x - 4, y - 4, 8, 8),
                     BackColor = Theme.Surface,
                     BorderStyle = BorderStyle.FixedSingle,
                     Cursor = HandleCursor(handle),
@@ -682,49 +763,28 @@ public sealed class DesignCanvas : Panel
     /// <summary>True when the drawn selection frames no longer
     /// match the session selection (e.g. the mouse-down that
     /// started this drag also changed the selection).</summary>
-    private bool AdornmentsStale()
-    {
-        var selected = _session.Selection
-            .Where(c => !c.IsMenu &&
-                        c.ShortType is not ("TabPage" or "SplitterPanel"))
-            .ToHashSet();
-        return !selected.SetEquals(_frames.Keys);
-    }
+    private bool AdornmentsStale() =>
+        !ExpectedAdornmentControls().SetEquals(_frames.Keys);
 
     /// <summary>Follow the model during a drag without recreating
     /// the adornments (recreating would drop mouse capture).</summary>
     private void RepositionAdornments()
     {
-        foreach (var (control, frame) in _frames)
+        foreach (var (control, edges) in _frames)
         {
-            var rect = control.IsForm
-                ? new Rectangle(0, 0, _surface.Width, _surface.Height)
-                : _visuals.TryGetValue(control, out var v) ? v.Bounds
-                : frame.Bounds;
-            frame.Bounds = Rectangle.Inflate(rect, 2, 2);
+            var (_, rect) = AdornmentPlacement(control);
+            var placed = CanvasOverlay.FrameEdges(rect);
+            for (var i = 0; i < edges.Count && i < placed.Count; i++)
+                edges[i].Bounds = new Rectangle(placed[i].Left,
+                    placed[i].Top, placed[i].Width, placed[i].Height);
         }
         foreach (var (control, handle, grip) in _grips)
         {
-            var rect = control.IsForm
-                ? new Rectangle(0, 0, _surface.Width, _surface.Height)
-                : _visuals.TryGetValue(control, out var v) ? v.Bounds
-                : grip.Bounds;
-            var point = HandlePoints(rect)
-                .First(h => h.Item1 == handle).Item2;
+            var (_, rect) = AdornmentPlacement(control);
+            var point = CanvasOverlay.GripPoints(rect)
+                .First(g => g.Handle == handle);
             grip.Location = new Point(point.X - 4, point.Y - 4);
         }
-    }
-
-    private static IEnumerable<(string, Point)> HandlePoints(Rectangle r)
-    {
-        yield return ("nw", new Point(r.Left, r.Top));
-        yield return ("n", new Point(r.Left + r.Width / 2, r.Top));
-        yield return ("ne", new Point(r.Right, r.Top));
-        yield return ("e", new Point(r.Right, r.Top + r.Height / 2));
-        yield return ("se", new Point(r.Right, r.Bottom));
-        yield return ("s", new Point(r.Left + r.Width / 2, r.Bottom));
-        yield return ("sw", new Point(r.Left, r.Bottom));
-        yield return ("w", new Point(r.Left, r.Top + r.Height / 2));
     }
 
     private static Cursor HandleCursor(string handle) => handle switch
@@ -739,7 +799,9 @@ public sealed class DesignCanvas : Panel
 
     /// <summary>Show alignment guides when the moving selection's
     /// edges/centers line up with a sibling's (modern designer cue;
-    /// grid snap itself is in the session).</summary>
+    /// grid snap itself is in the session). Guides live in the
+    /// overlay layer (the surface), like frames/grips — never
+    /// parented into the designed container.</summary>
     private void DrawGuides()
     {
         foreach (var guide in _guides)
@@ -750,40 +812,34 @@ public sealed class DesignCanvas : Panel
         _guides.Clear();
         var primary = _session.PrimarySelection;
         if (!_dragging || primary is null || primary.IsForm ||
-            primary.Parent is null)
+            primary.Parent is null ||
+            !_visuals.TryGetValue(primary, out var primaryVisual))
             return;
-        var moving = _session.GetBounds(primary);
-        var host = _visuals.TryGetValue(primary, out var v) ? v.Parent : null;
-        if (host is null) return;
-        var offsetX = primary.Parent.IsForm ? 0 : 0;
-        _ = offsetX;
+        var moving = SurfaceRect(primaryVisual);
         foreach (var sibling in primary.Parent.Children)
         {
             if (sibling == primary || sibling.IsMenu ||
-                _session.IsSelected(sibling))
+                _session.IsSelected(sibling) ||
+                !_visuals.TryGetValue(sibling, out var siblingVisual) ||
+                !IsShown(siblingVisual))
                 continue;
-            var other = _session.GetBounds(sibling);
-            foreach (var x in new[] { other.Left, other.Left + other.Width / 2, other.Right })
-                if (x == moving.Left || x == moving.Left + moving.Width / 2 ||
-                    x == moving.Right)
-                    AddGuide(host, vertical: true, TwipsToPx(x));
-            foreach (var y in new[] { other.Top, other.Top + other.Height / 2, other.Bottom })
-                if (y == moving.Top || y == moving.Top + moving.Height / 2 ||
-                    y == moving.Bottom)
-                    AddGuide(host, vertical: false, TwipsToPx(y));
+            var (xs, ys) = CanvasOverlay.GuidePositions(
+                moving, SurfaceRect(siblingVisual));
+            foreach (var x in xs) AddGuide(vertical: true, x);
+            foreach (var y in ys) AddGuide(vertical: false, y);
         }
     }
 
-    private void AddGuide(Control host, bool vertical, int positionPx)
+    private void AddGuide(bool vertical, int positionPx)
     {
         var guide = new Panel
         {
             BackColor = Theme.Accent,
             Bounds = vertical
-                ? new Rectangle(positionPx, 0, 1, host.Height)
-                : new Rectangle(0, positionPx, host.Width, 1),
+                ? new Rectangle(positionPx, 0, 1, _surface.Height)
+                : new Rectangle(0, positionPx, _surface.Width, 1),
         };
-        host.Controls.Add(guide);
+        _surface.Controls.Add(guide);
         guide.BringToFront();
         _guides.Add(guide);
     }
@@ -1001,6 +1057,32 @@ public sealed class DesignCanvas : Panel
                 bestArea = area;
                 parent = candidate;
                 origin = candidateOrigin;
+            }
+        }
+        // Dropped on a TabControl's header strip (outside every
+        // TabPage rect): the parent is its selected page, never
+        // the TabControl itself — it accepts TabPages only.
+        if (parent.IsForm)
+        {
+            foreach (var tabs in _session.Document.AllControls()
+                         .Where(c => c.ShortType == "TabControl"))
+            {
+                if (!_visuals.TryGetValue(tabs, out var tabsVisual) ||
+                    tabsVisual is not TabControl tabControl)
+                    continue;
+                var tabsOrigin = _client.PointToClient(
+                    tabsVisual.PointToScreen(Point.Empty));
+                if (!new Rectangle(tabsOrigin, tabsVisual.Size)
+                        .Contains(clientPoint))
+                    continue;
+                if (tabControl.SelectedTab?.Tag is FrmControl page &&
+                    _visuals.TryGetValue(page, out var pageVisual))
+                {
+                    parent = page;
+                    origin = _client.PointToClient(
+                        pageVisual.PointToScreen(Point.Empty));
+                }
+                break;
             }
         }
         if (item.ShortType == "Menu" ||

@@ -19,6 +19,33 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
+        // Exception guard: a designer/IDE exception (e.g. the
+        // TabControl adornment crash, 2026-12-13) shows a message,
+        // logs to the Output panel, and the IDE recovers instead
+        // of stopping. Nothing is swallowed silently.
+        Application.SetUnhandledExceptionMode(
+            UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) =>
+        {
+            var form = Application.OpenForms.OfType<MainForm>()
+                .FirstOrDefault();
+            if (form is not null)
+                form.ReportUnhandledException(e.Exception);
+            else
+                MessageBox.Show(
+                    $"{e.Exception.GetType().Name}: {e.Exception.Message}",
+                    "VB7 IDE", MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (e.ExceptionObject is Exception ex)
+                MessageBox.Show(
+                    $"{ex.GetType().Name}: {ex.Message}",
+                    "VB7 IDE", MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+        };
+
         ProjectSession? session = null;
         if (args.Length > 0)
         {
