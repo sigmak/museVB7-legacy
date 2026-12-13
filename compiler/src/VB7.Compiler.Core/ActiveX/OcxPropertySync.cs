@@ -9,9 +9,14 @@ namespace VB7.Compiler.ActiveX;
 //
 // After the control's own property pages (ISpecifyPropertyPages) or a
 // verb (IOleObject::DoVerb — About, a custom designer) closes, the
-// designer reads back every type-library property through IDispatch
-// and syncs the changed values into the designer model, exactly like
-// VB6/VS: simple values become .frm text lines, Font becomes a
+// designer reads back the sync-eligible type-library properties
+// through IDispatch and syncs ONLY the values that changed versus a
+// snapshot taken BEFORE the dialog opened (2026-12-14 regression:
+// comparing against the .frm model wrote ~300 fpSpread defaults and
+// volatile runtime state — ActiveCol, hWnd, ... — into the .frm,
+// and re-applying ActiveCol then failed activation, dropping the
+// control to a placeholder). Simple values become .frm text lines,
+// Font becomes a
 // BeginProperty block, Picture/array/complex values and the
 // OleObjectBlob (IPersistStream/IPersistPropertyBag state) become
 // .frx blobs referenced from the .frm. The values then survive
@@ -69,8 +74,180 @@ public sealed record OcxSyncResult(
     public bool AnyChange => Changed.Count > 0;
 }
 
+/// <summary>Live values captured BEFORE a property page / verb
+/// opens. The post-dialog sync persists only properties whose
+/// value differs from this snapshot, so defaults and untouched
+/// state never reach the .frm. A property whose pre-dialog read
+/// failed is in <see cref="Failures"/> and is never persisted
+/// (change cannot be proven — e.g. fpSpread's write-only
+/// Action/InterfaceDesigner, whose getter throws 0x80020009).</summary>
+public sealed record OcxPropertySnapshot(
+    IReadOnlyDictionary<string, object?> Values,
+    IReadOnlyDictionary<string, string> Failures,
+    byte[]? Blob = null,
+    string? BlobFailure = null);
+
 public static class OcxPropertySync
 {
+    /// <summary>Runtime/volatile members that must never be
+    /// persisted to .frm/.frx or read-back-synced, whatever the
+    /// type library flags say: window handles, current-cell /
+    /// selection / scroll state, edit state, command triggers
+    /// (Spread's Action/InterfaceDesigner are write-only command
+    /// properties). Re-applying them at design time is what made
+    /// fpSpread activation fail (ActiveCol, HRESULT 0x8000FFFF).
+    /// Generic names only — snapshot diffing is the main guard,
+    /// this list is the belt to its braces.</summary>
+    private static readonly HashSet<string> VolatileNames =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "hWnd", "hDC", "hDCPrinter", "Action",
+            "InterfaceDesigner", "ActiveCol", "ActiveRow",
+            "EditMode", "DataChanged", "ChangeMade",
+            "IsBlockSelected", "SelectionCount", "MultiSelCount",
+            "MultiSelIndex", "SelModeIndex", "SelModeSelCount",
+            "SelModeSelected", "SelLength", "SelStart", "SelText",
+            "Clip", "ClipValue", "DestCol", "DestRow",
+            "SheetSendingEvent", "TypeComboBoxhWnd",
+            "TypeComboBoxCount", "TypeComboBoxCurSel",
+            "TypeComboBoxIndex", "TypeComboBoxString",
+            "VirtualCurRowCount", "VirtualCurTop", "DataColCnt",
+            "DataRowCnt", "MaxTextCellHeight", "MaxTextCellWidth",
+            "VisibleCols", "VisibleRows", "PrintPageCount",
+            "PrintNextPageBreakCol", "PrintNextPageBreakRow",
+            "FileNum", "Position", "LeftCol", "TopRow",
+            "Col", "Col2", "Row", "Row2",
+        };
+
+    /// <summary>True for a volatile runtime member (see
+    /// <see cref="VolatileNames"/>). Design-time application of a
+    /// stored .frm value skips these too, so a .frm already
+    /// polluted by the pre-snapshot sync still opens hosted.</summary>
+    public static bool IsVolatile(string name) =>
+        VolatileNames.Contains(name);
+
+    /// <summary>Whether a property may take part in read-back
+    /// sync at all. Excluded: extender/persistence keys (the
+    /// container owns them), indexed, write-only (never read),
+    /// read-only, hidden/restricted/non-browsable (the type
+    /// library says these are not design-time state; complex
+    /// state belongs to the OleObjectBlob), and volatile
+    /// runtime members. <paramref name="reason"/> names the
+    /// exclusion for the sync report.</summary>
+    public static bool IsSyncEligible(AxProperty property,
+        out string? reason)
+    {
+        reason = null;
+        if (AxExtender.IsHostOnly(property.Name) ||
+            AxExtender.IsPersistenceKey(property.Name))
+            reason = "extender (container) property";
+        else if (property.IsIndexed)
+            reason = "indexed property (code-only)";
+        else if (!property.CanGet)
+            reason = "write-only property";
+        else if (!property.CanPut && !property.CanPutRef)
+            reason = "read-only property";
+        else if (IsVolatile(property.Name))
+            reason = "volatile runtime property";
+        else if (property.NonBrowsable)
+            reason = "non-browsable property";
+        else if (property.Hidden)
+            reason = "hidden property";
+        else if (property.Restricted)
+            reason = "restricted property";
+        return reason is null;
+    }
+
+    /// <summary>Capture the pre-dialog snapshot: every
+    /// sync-eligible property plus the persisted-state blob.
+    /// Per-property isolation — a failing read is recorded in
+    /// Failures and simply never syncs; capture itself never
+    /// throws for a misbehaving member.</summary>
+    public static OcxPropertySnapshot CaptureSnapshot(
+        AxCoClass coclass,
+        Func<AxProperty, object?> getter,
+        Func<byte[]?>? blobGetter = null)
+    {
+        var values = new Dictionary<string, object?>(
+            StringComparer.OrdinalIgnoreCase);
+        var failures = new Dictionary<string, string>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var property in coclass.Props)
+        {
+            if (!IsSyncEligible(property, out _)) continue;
+            try
+            {
+                values[property.Name] = getter(property);
+            }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                failures[property.Name] =
+                    ex.Message.Split('\n')[0];
+            }
+        }
+        byte[]? blob = null;
+        string? blobFailure = null;
+        if (blobGetter is not null)
+        {
+            try { blob = blobGetter(); }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                blobFailure = ex.Message.Split('\n')[0];
+            }
+        }
+        return new OcxPropertySnapshot(values, failures, blob,
+            blobFailure);
+    }
+
+    /// <summary>Semantic equality of two live read-back values
+    /// (snapshot vs post-dialog): numbers across box types,
+    /// Font by its design fields, bytes/arrays elementwise.</summary>
+    public static bool LiveValuesEqual(object? a, object? b)
+    {
+        if (a is null || b is null) return a is null && b is null;
+        if (a is AxFontValue fa && b is AxFontValue fb)
+            return fa.Name.Equals(fb.Name,
+                       StringComparison.OrdinalIgnoreCase) &&
+                   Math.Abs(fa.Size - fb.Size) < 0.001 &&
+                   fa.Bold == fb.Bold && fa.Italic == fb.Italic &&
+                   fa.Underline == fb.Underline &&
+                   fa.Strikethrough == fb.Strikethrough;
+        if (a is byte[] ba && b is byte[] bb)
+            return ba.AsSpan().SequenceEqual(bb);
+        if (a is Array aa && b is Array ab)
+        {
+            if (aa.Length != ab.Length) return false;
+            for (var i = 0; i < aa.Length; i++)
+                if (!LiveValuesEqual(aa.GetValue(i),
+                        ab.GetValue(i)))
+                    return false;
+            return true;
+        }
+        if (a is string || b is string)
+            return a is string sa && b is string sb && sa == sb;
+        if (a is bool || b is bool) return a.Equals(b);
+        if (a is DateTime || b is DateTime) return a.Equals(b);
+        if (a is IConvertible && b is IConvertible)
+        {
+            try
+            {
+                return System.Convert.ToDecimal(a,
+                           CultureInfo.InvariantCulture) ==
+                       System.Convert.ToDecimal(b,
+                           CultureInfo.InvariantCulture);
+            }
+            catch (Exception ex) when (ex is FormatException or
+                                           OverflowException or
+                                           InvalidCastException)
+            {
+                return a.Equals(b);
+            }
+        }
+        return a.Equals(b);
+    }
+
     /// <summary>Plan the model edits that bring
     /// <paramref name="control"/> in sync with the live OCX.
     /// <paramref name="getter"/> reads one property from the live
@@ -83,7 +260,12 @@ public static class OcxPropertySync
     /// (IPersistStream/IPersistPropertyBag); null result = the
     /// control has no persistence, existing blob left alone.
     /// <paramref name="existingBlob"/> resolves a stored .frx
-    /// reference to its bytes for change comparison.</summary>
+    /// reference to its bytes for change comparison.
+    /// <paramref name="snapshot"/> is the pre-dialog capture:
+    /// with it, ONLY properties whose live value changed across
+    /// the dialog are persisted (defaults/unchanged never reach
+    /// the .frm). Without it (legacy callers/tests) the model
+    /// comparison in Convert is the only guard.</summary>
     public static (IReadOnlyList<OcxSyncEdit> Edits,
         OcxSyncResult Result) Plan(
         FrmControl control,
@@ -91,7 +273,8 @@ public static class OcxPropertySync
         AxCoClass coclass,
         Func<AxProperty, object?> getter,
         Func<byte[]?>? blobGetter = null,
-        Func<FrmProperty, byte[]?>? existingBlob = null)
+        Func<FrmProperty, byte[]?>? existingBlob = null,
+        OcxPropertySnapshot? snapshot = null)
     {
         var edits = new List<OcxSyncEdit>();
         var changed = new List<string>();
@@ -102,30 +285,31 @@ public static class OcxPropertySync
         foreach (var property in coclass.Props)
         {
             var name = property.Name;
-            // Extender properties belong to the container; the
-            // model already holds them (bounds/Visible/TabIndex).
-            // Host-forward stock properties (BackColor/ForeColor/
+            // Extender, indexed, write-only, read-only, hidden/
+            // restricted/non-browsable and volatile runtime
+            // members never sync (IsSyncEligible). Host-forward
+            // stock properties (BackColor/ForeColor/
             // MousePointer/Caption) DO read back: property pages
             // edit them on the control itself.
-            if (AxExtender.IsHostOnly(name) ||
-                AxExtender.IsPersistenceKey(name))
+            if (!IsSyncEligible(property, out var ineligible))
             {
-                skipped.Add((name, "extender (container) property"));
+                skipped.Add((name, ineligible!));
                 continue;
             }
-            if (property.IsIndexed)
+            if (snapshot is not null &&
+                !snapshot.Values.ContainsKey(name))
             {
-                skipped.Add((name, "indexed property (code-only)"));
-                continue;
-            }
-            if (!property.CanGet)
-            {
-                skipped.Add((name, "write-only property"));
-                continue;
-            }
-            if (!property.CanPut && !property.CanPutRef)
-            {
-                skipped.Add((name, "read-only property"));
+                // Pre-dialog read failed (or property was not
+                // captured): change cannot be proven, so the
+                // value is never persisted. One diagnostic,
+                // then skip — never an activation failure.
+                if (snapshot.Failures.TryGetValue(name,
+                        out var failure))
+                    diagnostics.Add(
+                        $"{control.Name}.{name}: read-back " +
+                        $"failed: {failure}");
+                skipped.Add((name,
+                    "no pre-dialog snapshot value"));
                 continue;
             }
 
@@ -135,14 +319,26 @@ public static class OcxPropertySync
                 live = getter(property);
             }
             catch (Exception ex)
+                when (ex is not OutOfMemoryException)
             {
                 // Per-property isolation: a failing get (the
                 // control refuses at design time, a member the
-                // model over-declares) never loses the rest.
+                // model over-declares) never loses the rest and
+                // never fails activation / placeholders the
+                // control.
                 diagnostics.Add(
                     $"{control.Name}.{name}: read-back failed: " +
                     ex.Message.Split('\n')[0]);
                 skipped.Add((name, "read-back failed"));
+                continue;
+            }
+
+            if (snapshot is not null &&
+                LiveValuesEqual(snapshot.Values[name], live))
+            {
+                // Untouched by the dialog: the default/current
+                // value is NOT written to the .frm.
+                unchanged++;
                 continue;
             }
 
@@ -165,7 +361,13 @@ public static class OcxPropertySync
         // Persisted state (OleObjectBlob): complex OCX state that
         // has no property-line form (Spread sheet layout, grid
         // column state, ...). Captured after the property reads
-        // so it reflects the same post-dialog state.
+        // so it reflects the same post-dialog state. Capture
+        // failure is a non-fatal diagnostic only (fpSpread
+        // 0x80004005): property edits still apply and the
+        // control stays hosted. With a snapshot, the blob is
+        // written only when a property actually changed or the
+        // blob bytes differ from the pre-dialog capture — an
+        // open/close with no edits must not dirty the document.
         var blobChanged = false;
         if (blobGetter is not null)
         {
@@ -177,8 +379,14 @@ public static class OcxPropertySync
                     var existingBytes = existing is not null
                         ? existingBlob?.Invoke(existing)
                         : null;
-                    if (existingBytes is null ||
-                        !existingBytes.AsSpan().SequenceEqual(blob))
+                    var differsFromModel = existingBytes is null ||
+                        !existingBytes.AsSpan().SequenceEqual(blob);
+                    var differsFromSnapshot =
+                        snapshot?.Blob is { } before &&
+                        !before.AsSpan().SequenceEqual(blob);
+                    var provenChange = snapshot is null ||
+                        changed.Count > 0 || differsFromSnapshot;
+                    if (differsFromModel && provenChange)
                     {
                         edits.Add(new OcxSyncEdit("OleObjectBlob",
                             OcxSyncAction.SetBlob, Blob: blob));
@@ -195,6 +403,7 @@ public static class OcxPropertySync
                 }
             }
             catch (Exception ex)
+                when (ex is not OutOfMemoryException)
             {
                 diagnostics.Add(
                     $"{control.Name}.OleObjectBlob: capture " +

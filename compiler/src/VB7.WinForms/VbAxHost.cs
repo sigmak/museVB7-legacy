@@ -460,17 +460,21 @@ public class VbAxHost : AxHost, IVbControl
                             break;
                     }
                 }
-                catch (Exception ex) when (
-                    ex is InvalidOperationException or COMException)
+                catch (Exception ex)
+                    when (ex is not OutOfMemoryException)
                 {
-                    // A property the OCX does not have (extender
-                    // name that slipped through, unknown .frm
-                    // property, stock property the control does
-                    // not dispatch) is log-and-skip: it must never
-                    // fail activation (fpSpread 'Height',
-                    // 2026-12-14). Non-strict Try sets keep their
-                    // no-op semantics; strict failures of any
-                    // other kind still surface.
+                    // Queued design-time/stored-state application
+                    // NEVER fails activation: every failure is
+                    // log-and-skip. Extender/unknown members
+                    // (fpSpread 'Height'), volatile runtime state
+                    // a polluted .frm stored (fpSpread
+                    // 'ActiveCol', HRESULT 0x8000FFFF), a blob
+                    // the control refuses — none of these may
+                    // drop a successfully created control to a
+                    // placeholder (2026-12-14). Direct runtime
+                    // sets after creation stay strict; only the
+                    // pre-creation queue is forgiving, like the
+                    // VB6/VS designers applying stored state.
                     if (AxExtender.IsUnknownMemberFailure(
                             (ex as COMException)?.ErrorCode,
                             ex.Message))
@@ -479,8 +483,14 @@ public class VbAxHost : AxHost, IVbControl
                             $"'{action.Name}' — design-time value " +
                             "skipped (extender/unknown property, " +
                             "not an activation failure).");
-                    else if (action.Strict)
-                        throw;
+                    else
+                        ReportDiagnostic(
+                            $"ActiveX: {DisplayName()}." +
+                            $"{action.Name} stored value not " +
+                            $"applied: " +
+                            ex.Message.Split('\n')[0] +
+                            " (skipped; not an activation " +
+                            "failure).");
                 }
             }
         }

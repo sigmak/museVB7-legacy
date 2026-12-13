@@ -3389,6 +3389,134 @@ Check("ocx sync: empty read-back removes stored line", () =>
         "no persistence reported, existing state untouched");
 });
 
+Check("ocx sync: snapshot diff persists only dialog edits",
+    () =>
+{
+    // fpSpread regression (2026-12-14): comparing against the
+    // .frm model wrote ~300 defaults + volatile state; the
+    // snapshot diff must persist ONLY what the dialog changed.
+    var library = new AxTypeLibrary("SpreadLib",
+        Bitness: AxBitness.X86,
+        CoClasses: new[]
+        {
+            new AxCoClass("fpSpread",
+                Guid.Parse("{DE52502E-F837-492B-AE14-A182531AFDF4}"),
+                Properties: new[]
+                {
+                    new AxProperty("MaxCols", 1, AxType.Long),
+                    new AxProperty("MaxRows", 2, AxType.Long),
+                    new AxProperty("Font", -512,
+                        new AxType(AxVarType.Dispatch,
+                            "IFontDisp")),
+                    // Volatile runtime state: never persisted,
+                    // even when it changes across the dialog.
+                    new AxProperty("ActiveCol", 3, AxType.Long),
+                    new AxProperty("hWnd", 4, AxType.Long),
+                    // Write-only command: never read.
+                    new AxProperty("Action", 5, AxType.Long,
+                        CanGet: false),
+                    // Write-only command (volatile list): never
+                    // read, never persisted.
+                    new AxProperty("InterfaceDesigner", 6,
+                        AxType.Long),
+                    // Getter throws (write-only in practice):
+                    // snapshot failure -> never persisted.
+                    new AxProperty("BrokenGet", 10, AxType.Long),
+                    new AxProperty("HiddenProp", 7, AxType.Long,
+                        Hidden: true),
+                    new AxProperty("NonBrowsableProp", 8,
+                        AxType.Long, NonBrowsable: true),
+                    new AxProperty("RestrictedProp", 9,
+                        AxType.Long, Restricted: true),
+                }),
+        });
+    var session = DesignerSession.NewForm();
+    session.ActiveXTypeLibraries = new[] { library };
+    var spread = session.AddControl(
+        PaletteItem.ForOcx(library.Classes[0]),
+        left: 240, top: 240);
+    var reads = new List<string>();
+    var before = new Dictionary<string, object?>
+    {
+        ["MaxCols"] = 10, ["MaxRows"] = 100, ["ActiveCol"] = 1,
+        ["hWnd"] = 1234, ["HiddenProp"] = 1,
+        ["NonBrowsableProp"] = 1, ["RestrictedProp"] = 1,
+        ["Font"] = new AxFontValue("Arial", 10, false, false,
+            false, false),
+    };
+    object? Getter(Dictionary<string, object?> values,
+        AxProperty property)
+    {
+        reads.Add(property.Name);
+        if (property.Name == "BrokenGet")
+            throw new InvalidOperationException(
+                "write-only (0x80020009)");
+        return values.TryGetValue(property.Name, out var v)
+            ? v : null;
+    }
+    var snapshot = session.CaptureOcxSnapshot(spread,
+        p => Getter(before, p),
+        () => throw new InvalidOperationException(
+            "blob capture failed (0x80004005)"))!;
+    Assert(snapshot.Failures.ContainsKey("BrokenGet"),
+        "snapshot records the failing read");
+    Assert(!reads.Contains("Action") &&
+           !reads.Contains("InterfaceDesigner") &&
+           !reads.Contains("ActiveCol") &&
+           !reads.Contains("HiddenProp"),
+        "write-only/volatile/hidden never read: " +
+        string.Join(",", reads));
+
+    // Dialog changes MaxRows + Font only; volatile/hidden state
+    // also moves, defaults stay. Blob capture fails again.
+    var after = new Dictionary<string, object?>(before)
+    {
+        ["MaxRows"] = 200, ["ActiveCol"] = 7, ["hWnd"] = 9999,
+        ["HiddenProp"] = 2,
+        ["Font"] = new AxFontValue("Consolas", 11, true, false,
+            false, false, 700, 0),
+    };
+    var result = session.SyncOcxProperties(spread,
+        p => Getter(after, p),
+        () => throw new InvalidOperationException(
+            "blob capture failed (0x80004005)"),
+        snapshot);
+    Assert(result.Changed.OrderBy(n => n)
+               .SequenceEqual(new[] { "Font", "MaxRows" }),
+        "only dialog edits persist: " +
+        string.Join(",", result.Changed));
+    Assert(spread.GetInt("MaxRows") == 200 &&
+           spread.GetProperty("MaxCols") is null &&
+           spread.GetProperty("ActiveCol") is null &&
+           spread.GetProperty("hWnd") is null &&
+           spread.GetProperty("Action") is null &&
+           spread.GetProperty("HiddenProp") is null,
+        "defaults/volatile/write-only/hidden not in .frm");
+    Assert(result.Diagnostics.Any(d =>
+               d.Contains("BrokenGet")) &&
+           result.Diagnostics.Any(d =>
+               d.Contains("OleObjectBlob")),
+        "read + blob failures are diagnostics, sync applied");
+    Assert(session.IsDirty, "real edit marks dirty");
+
+    // Open/close with no edits: nothing persists, no dirty,
+    // even though the blob capture keeps failing.
+    var clean = DesignerSession.FromSource(
+        session.SaveToString());
+    clean.ActiveXTypeLibraries = new[] { library };
+    var cleanSpread = clean.Document.FindControl(spread.Name)!;
+    var snapshot2 = clean.CaptureOcxSnapshot(cleanSpread,
+        p => Getter(after, p), () => null)!;
+    var noop = clean.SyncOcxProperties(cleanSpread,
+        p => Getter(after, p),
+        () => throw new InvalidOperationException(
+            "blob capture failed (0x80004005)"),
+        snapshot2);
+    Assert(!noop.AnyChange && !clean.IsDirty,
+        "unchanged dialog writes nothing: " +
+        string.Join(",", noop.Changed));
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

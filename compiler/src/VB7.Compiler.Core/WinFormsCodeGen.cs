@@ -1578,7 +1578,17 @@ public sealed partial class CodeGen
                 default:
                 {
                     var descriptor = model?.CoClass.FindProperty(name);
-                    if (AxExtender.IsHostOnly(name))
+                    if (OcxPropertySync.IsVolatile(name))
+                    {
+                        // Volatile runtime state stored in the
+                        // .frm (pre-snapshot sync pollution, e.g.
+                        // fpSpread ActiveCol): never re-apply —
+                        // setting it fails activation.
+                        sb.AppendLine(pad +
+                            $"// {control.Name}.{name}: volatile " +
+                            "runtime state, stored value not applied");
+                    }
+                    else if (AxExtender.IsHostOnly(name))
                     {
                         sb.AppendLine(pad +
                             $"{target}.TrySetMember({StrLit(name)}, " +
@@ -1638,6 +1648,8 @@ public sealed partial class CodeGen
             {
                 foreach (var (entryName, entryValue) in bag.Entries)
                 {
+                    if (OcxPropertySync.IsVolatile(entryName))
+                        continue; // volatile runtime state: never re-apply
                     var descriptor = coclass.FindProperty(entryName);
                     if (AxExtender.Route(entryName,
                             descriptor is not null) !=
