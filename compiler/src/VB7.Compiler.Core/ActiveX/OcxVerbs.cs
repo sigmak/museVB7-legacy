@@ -40,8 +40,11 @@ static class OcxVerbMapping
     // Standard OLE verbs (negative ids). The container-action ones
     // (show/open/hide/activate) are not menu items — the designer
     // already hosts the control in place. Properties (-7) IS a
-    // menu item, unless property pages already provide the same
-    // entry (then it would duplicate "Properties...").
+    // menu item and is kept even when ISpecifyPropertyPages pages
+    // exist: -7 is the control's own designer (fpSpread's Spread
+    // designer), while the generic property frame may expose only
+    // a Font page. DesignerContextMenu.Build then drops the
+    // generic "Properties..." entry instead of this verb.
     public const int VerbPrimary = 0;
     public const int VerbShow = -1;
     public const int VerbOpen = -2;
@@ -68,7 +71,10 @@ static class OcxVerbMapping
     /// feature. Unnamed entries and container-action standard
     /// verbs are dropped.</summary>
     public static IReadOnlyList<OcxVerbInfo> Map(
-        IEnumerable<OcxVerbRaw> rawVerbs, bool hasPropertyPages)
+        IEnumerable<OcxVerbRaw> rawVerbs,
+        // Kept for call-site compatibility; the -7 verb is no
+        // longer dropped when pages exist (see above).
+        bool hasPropertyPages = false)
     {
         var result = new List<OcxVerbInfo>();
         var seen = new HashSet<int>();
@@ -83,8 +89,6 @@ static class OcxVerbMapping
                     VerbUiActivate or VerbInPlaceActivate or
                     VerbDiscardUndoState:
                     continue;
-                case VerbProperties when hasPropertyPages:
-                    continue; // "Properties..." already covers it
             }
             // A negative id we don't know, without the container-
             // menu attribute, is a container action, not a menu

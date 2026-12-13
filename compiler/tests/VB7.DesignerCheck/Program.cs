@@ -3068,8 +3068,12 @@ Check("OCX verb mapping: menu verbs kept, actions dropped", () =>
         new OcxVerbRaw(-8, "Unknown Action", 0, 0),
     };
     var withPages = OcxVerbMapping.Map(raw, hasPropertyPages: true);
+    // -7 (the control's own designer) is kept even when
+    // ISpecifyPropertyPages pages exist: fpSpread's generic
+    // frame only exposes a Font page, so dropping -7 left the
+    // Spread designer unreachable (2026-12-14).
     Assert(withPages.Select(v => v.VerbId)
-            .SequenceEqual(new[] { 0, 1, 2, 3 }),
+            .SequenceEqual(new[] { -7, 0, 1, 2, 3 }),
         "verbs with property pages: " +
         string.Join(",", withPages.Select(v => v.VerbId)));
     Assert(!withPages.First(v => v.VerbId == 2).Enabled &&
@@ -3515,6 +3519,102 @@ Check("ocx sync: snapshot diff persists only dialog edits",
     Assert(!noop.AnyChange && !clean.IsDirty,
         "unchanged dialog writes nothing: " +
         string.Join(",", noop.Changed));
+});
+
+Check("ocx sync: un-appliable property + blob failure idempotent",
+    () =>
+{
+    // fpSpread 2026-12-14: TypeOwnerDrawStyle's stored value
+    // fails to apply (0x8000FFFF) and OleObjectBlob capture
+    // fails (0x80004005); every popup-menu action re-synced
+    // TypeOwnerDrawStyle and re-dirtied the document.
+    var library = new AxTypeLibrary("SpreadLib",
+        Bitness: AxBitness.X86,
+        CoClasses: new[]
+        {
+            new AxCoClass("fpSpread",
+                Guid.Parse("{DE52502E-F837-492B-AE14-A182531AFDF4}"),
+                Properties: new[]
+                {
+                    new AxProperty("MaxRows", 2, AxType.Long),
+                    new AxProperty("TypeOwnerDrawStyle", 3,
+                        AxType.Long),
+                }),
+        });
+    var session = DesignerSession.NewForm();
+    session.ActiveXTypeLibraries = new[] { library };
+    var spread = session.AddControl(
+        PaletteItem.ForOcx(library.Classes[0]),
+        left: 240, top: 240);
+    session.SetPropertyFromText(spread, "MaxRows", "100");
+    session = DesignerSession.FromSource(session.SaveToString());
+    session.ActiveXTypeLibraries = new[] { library };
+    spread = session.Document.FindControl(spread.Name)!;
+    Assert(!session.IsDirty, "clean baseline");
+
+    // Design-time apply of the stored value failed once:
+    // remembered, so sync excludes it entirely.
+    session.NoteOcxApplyFailure(spread, "TypeOwnerDrawStyle");
+    Assert(session.IsOcxUnappliable(spread,
+        "TypeOwnerDrawStyle"), "apply failure remembered");
+
+    var blobAttempts = 0;
+    var reads = new List<string>();
+    var liveValue = 0;
+    for (var round = 0; round < 3; round++)
+    {
+        liveValue++; // live value keeps drifting
+        var snapshot = session.CaptureOcxSnapshot(spread,
+            property =>
+            {
+                reads.Add(property.Name);
+                return property.Name == "TypeOwnerDrawStyle"
+                    ? liveValue : 100;
+            },
+            () =>
+            {
+                blobAttempts++;
+                throw new InvalidOperationException(
+                    "saving the OleObjectBlob failed " +
+                    "(HRESULT 0x80004005)");
+            })!;
+        var result = session.SyncOcxProperties(spread,
+            property =>
+            {
+                reads.Add(property.Name);
+                return property.Name == "TypeOwnerDrawStyle"
+                    ? liveValue + 100 : 100;
+            },
+            () =>
+            {
+                blobAttempts++;
+                throw new InvalidOperationException(
+                    "saving the OleObjectBlob failed " +
+                    "(HRESULT 0x80004005)");
+            },
+            snapshot);
+        Assert(!result.AnyChange && !session.IsDirty,
+            $"round {round}: no re-sync, no dirty: " +
+            string.Join(",", result.Changed));
+        Assert(result.Diagnostics.Count(d =>
+                   d.Contains("OleObjectBlob")) == 1,
+            "blob failure diagnosed once per sync");
+    }
+    Assert(!reads.Contains("TypeOwnerDrawStyle"),
+        "un-appliable property never read: " +
+        string.Join(",", reads));
+    Assert(spread.GetProperty("TypeOwnerDrawStyle") is null,
+        "un-appliable value never persisted");
+    // One blob attempt per snapshot; sync does not retry a
+    // capture the snapshot already proved failing.
+    Assert(blobAttempts == 3,
+        $"blob attempted once per dialog, not per sync ({blobAttempts})");
+
+    // Explicit inspector edit clears the memory.
+    session.SetPropertyFromText(spread, "TypeOwnerDrawStyle",
+        "1");
+    Assert(!session.IsOcxUnappliable(spread,
+        "TypeOwnerDrawStyle"), "explicit edit clears failure");
 });
 
 Console.WriteLine(failures == 0

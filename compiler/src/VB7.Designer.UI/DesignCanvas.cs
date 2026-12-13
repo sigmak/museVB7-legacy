@@ -66,6 +66,12 @@ public sealed class DesignCanvas : Panel, IMessageFilter
     private bool _restoringGesture;      // Esc-restore in progress
     private bool _handlingChange;        // OnSessionChanged guard
     private bool _changePending;         // queued re-raise
+    // OleObjectBlob capture failures remembered per control:
+    // fpSpread's IPersistStream.Save fails 0x80004005 every
+    // time, and retrying it on every snapshot/sync/menu action
+    // only spammed the log. Attempted once, logged once.
+    private readonly Dictionary<string, string>
+        _ocxBlobFailures = new(StringComparer.OrdinalIgnoreCase);
     private ContextMenuStrip? _contextMenu; // shown popup (see
     // DesignerContextMenuLifetime: disposed only on the deferred
     // tick after Closed, never inside Closed itself)
@@ -147,18 +153,50 @@ public sealed class DesignCanvas : Panel, IMessageFilter
     private byte[]? CaptureLiveOcxBlob(FrmControl control,
         VbAxHost host)
     {
-        if (host.SaveOcxBlob() is { Length: > 0 } blob)
-            return blob;
-        if (host.TrySaveOcxPropertyBag() is { } entries)
+        // Remembered failure: no COM retry on every menu action.
+        if (_ocxBlobFailures.TryGetValue(control.Name,
+                out var cached))
+            throw new InvalidOperationException(cached);
+        try
         {
-            var diagnostics = new List<string>();
-            var bag = OcxPropertySync
-                .BagBytesFromEntries(entries, diagnostics);
-            foreach (var line in diagnostics)
-                LogOcx($"ActiveX: {control.Name}." + line);
-            return bag;
+            try
+            {
+                if (host.SaveOcxBlob() is { Length: > 0 } blob)
+                    return blob;
+            }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                // Stream persistence refused (fpSpread
+                // 0x80004005): fall back to the property bag
+                // instead of giving up on persisted state.
+                if (host.TrySaveOcxPropertyBag() is not { } bagEntries)
+                    throw;
+                return BagBytes(control, bagEntries);
+            }
+            if (host.TrySaveOcxPropertyBag() is { } entries)
+                return BagBytes(control, entries);
+            return null;
         }
-        return null;
+        catch (Exception ex)
+            when (ex is not OutOfMemoryException)
+        {
+            _ocxBlobFailures[control.Name] =
+                ex.Message.Split('\n')[0];
+            throw;
+        }
+    }
+
+    private byte[] BagBytes(FrmControl control,
+        IReadOnlyList<(string Name, object? Value)> entries)
+    {
+        var diagnostics = new List<string>();
+        var bag = OcxPropertySync
+            .BagBytesFromEntries(entries, diagnostics);
+        foreach (var line in diagnostics)
+            LogOcxOnce(control.Name + "\nbag" + line,
+                $"ActiveX: {control.Name}." + line);
+        return bag;
     }
 
     /// <summary>Snapshot the live OCX BEFORE its property pages /
@@ -206,7 +244,11 @@ public sealed class DesignCanvas : Panel, IMessageFilter
                 () => CaptureLiveOcxBlob(control, host),
                 snapshot);
             foreach (var line in result.Diagnostics)
-                LogOcx("ActiveX: " + line);
+                if (line.Contains("OleObjectBlob"))
+                    LogOcxOnce(control.Name + "\nblob",
+                        "ActiveX: " + line);
+                else
+                    LogOcx("ActiveX: " + line);
             if (result.AnyChange)
                 LogOcx(
                     $"ActiveX: {control.Name} property-page " +
@@ -533,96 +575,86 @@ public sealed class DesignCanvas : Panel, IMessageFilter
     private void ExecuteMenuCommand(DesignerMenuItem entry,
         FrmControl control, VbAxHost? host)
     {
-        switch (entry.Command)
+        // Single routing table (Designer.Core, headless-tested):
+        // every enabled item executes exactly its own action;
+        // OCX verbs carry their verb id to DoVerb.
+        DesignerMenuDispatch.Dispatch(entry,
+            new DesignerMenuActions(
+                Cut: () =>
+                {
+                    if (_session.CutSelectionToText() is { } cut)
+                        Clipboard.SetText(cut);
+                },
+                Copy: () =>
+                {
+                    if (_session.CopySelectionToText() is { } copy)
+                        Clipboard.SetText(copy);
+                },
+                Paste: () =>
+                {
+                    try
+                    {
+                        _session.PasteFromText(
+                            Clipboard.GetText());
+                    }
+                    catch (System.Runtime.InteropServices
+                               .ExternalException)
+                    {
+                        // Clipboard busy: nothing pasted.
+                    }
+                },
+                Delete: () => _session.DeleteSelection(),
+                BringToFront: () =>
+                {
+                    if (_session.PrimarySelection is { } front)
+                        _session.BringToFront(front);
+                },
+                SendToBack: () =>
+                {
+                    if (_session.PrimarySelection is { } back)
+                        _session.SendToBack(back);
+                },
+                Lock: () => _session.ToggleLockSelection(),
+                Properties: () =>
+                    PropertiesRequested?.Invoke(control),
+                OcxPropertyPages: () =>
+                    RunOcxDialog(control, host, () =>
+                        host!.ShowPropertyPages(this,
+                            control.Name + " Properties")),
+                OcxVerb: verbId =>
+                    RunOcxDialog(control, host, () =>
+                    {
+                        host!.ExecuteOcxVerb(verbId, this);
+                        return true;
+                    }, verbId)));
+    }
+
+    /// <summary>Run an OCX property-pages/verb dialog with the
+    /// pre-dialog snapshot + post-dialog read-back sync. The
+    /// snapshot is taken only when a dialog will actually run,
+    /// sync runs only when it did, and any failure is isolated
+    /// to the Output log (control stays hosted).</summary>
+    private void RunOcxDialog(FrmControl control,
+        VbAxHost? host, Func<bool> show, int? verbId = null)
+    {
+        if (host is null) return;
+        try
         {
-            case DesignerMenuCommand.Cut:
-                if (_session.CutSelectionToText() is { } cut)
-                    Clipboard.SetText(cut);
-                break;
-            case DesignerMenuCommand.Copy:
-                if (_session.CopySelectionToText() is { } copy)
-                    Clipboard.SetText(copy);
-                break;
-            case DesignerMenuCommand.Paste:
-                try { _session.PasteFromText(Clipboard.GetText()); }
-                catch (System.Runtime.InteropServices
-                           .ExternalException)
-                {
-                    // Clipboard busy: nothing pasted.
-                }
-                break;
-            case DesignerMenuCommand.Delete:
-                _session.DeleteSelection();
-                break;
-            case DesignerMenuCommand.BringToFront:
-                if (_session.PrimarySelection is { } front)
-                    _session.BringToFront(front);
-                break;
-            case DesignerMenuCommand.SendToBack:
-                if (_session.PrimarySelection is { } back)
-                    _session.SendToBack(back);
-                break;
-            case DesignerMenuCommand.Lock:
-                _session.ToggleLockSelection();
-                break;
-            case DesignerMenuCommand.Properties:
-                PropertiesRequested?.Invoke(control);
-                break;
-            case DesignerMenuCommand.OcxPropertyPages:
-                try
-                {
-                    if (host is not null)
-                    {
-                        // Snapshot BEFORE the dialog: only values
-                        // the dialog changes may reach .frm/.frx
-                        // (defaults/volatile state written by the
-                        // pre-snapshot sync broke fpSpread
-                        // activation, 2026-12-14).
-                        var snapshot =
-                            CaptureOcxSnapshot(control, host);
-                        if (host.ShowPropertyPages(this,
-                                control.Name + " Properties"))
-                            // Read the edits back into the model
-                            // (.frm/.frx) — without this they
-                            // lived only on the live control and
-                            // vanished on reopen (2026-12-14
-                            // half-feature).
-                            SyncOcxFromLive(control, host,
-                                snapshot);
-                    }
-                }
-                catch (Exception ex)
-                    when (ex is not OutOfMemoryException)
-                {
-                    // Isolated: control stays hosted, designer
-                    // continues, error in Output only.
-                    LogOcxOnce(control.Name + "\npages",
-                        $"ActiveX: {control.Name} property pages " +
-                        $"failed: {ex.Message.Split('\n')[0]}");
-                }
-                break;
-            case DesignerMenuCommand.OcxVerb:
-                try
-                {
-                    if (host is not null)
-                    {
-                        var snapshot =
-                            CaptureOcxSnapshot(control, host);
-                        host.ExecuteOcxVerb(entry.VerbId, this);
-                        // A verb (custom designer, About with
-                        // settings) may change properties too.
-                        SyncOcxFromLive(control, host, snapshot);
-                    }
-                }
-                catch (Exception ex)
-                    when (ex is not OutOfMemoryException)
-                {
-                    LogOcxOnce(control.Name + "\nverb" + entry.VerbId,
-                        $"ActiveX: {control.Name} verb " +
-                        $"{entry.VerbId} failed: " +
-                        ex.Message.Split('\n')[0]);
-                }
-                break;
+            var snapshot = CaptureOcxSnapshot(control, host);
+            if (show())
+                SyncOcxFromLive(control, host, snapshot);
+        }
+        catch (Exception ex)
+            when (ex is not OutOfMemoryException)
+        {
+            LogOcxOnce(
+                control.Name + "\n" +
+                (verbId is { } id ? "verb" + id : "pages"),
+                $"ActiveX: {control.Name} " +
+                (verbId is { } v
+                    ? $"verb {v} failed: "
+                    : "property pages failed: ") +
+                ex.Message.Split('\n')[0]);
         }
     }
 
@@ -1217,6 +1249,8 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             // and skipped by the host, never activation failures.
             host.OcxDiagnostic += line =>
                 LogOcxOnce(control.Name + "\n" + line, line);
+            host.OcxApplyFailed += (name, _) =>
+                _session.NoteOcxApplyFailure(control, name);
             host.AmbientUserMode = false;
             host.AmbientDisplayName = control.Name;
             // Do NOT force creation here: the host is not sited yet
@@ -1470,7 +1504,10 @@ public sealed class DesignCanvas : Panel, IMessageFilter
                                                .COMException)
             {
                 // Design-time only; queued sets are guarded in
-                // VbAxHost.FlushQueue the same way.
+                // VbAxHost.FlushQueue the same way. Remember
+                // the failure so sync stops re-persisting it.
+                _session.NoteOcxApplyFailure(control,
+                    property.Name);
             }
         }
         if (control.GetInt("BackColor") is { } back)

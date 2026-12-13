@@ -253,6 +253,13 @@ public class VbAxHost : AxHost, IVbControl
     /// Output log; Diagnostics keeps every line for inspection.</summary>
     public event Action<string>? OcxDiagnostic;
 
+    /// <summary>A queued design-time property set failed when
+    /// applied to the live control (property name + message).
+    /// The designer remembers it so read-back sync does not
+    /// re-persist/re-dirty an un-appliable value (fpSpread
+    /// TypeOwnerDrawStyle, 0x8000FFFF) on every menu action.</summary>
+    public event Action<string, string>? OcxApplyFailed;
+
     private readonly List<string> _diagnostics = new();
     public IReadOnlyList<string> Diagnostics => _diagnostics;
 
@@ -484,6 +491,7 @@ public class VbAxHost : AxHost, IVbControl
                             "skipped (extender/unknown property, " +
                             "not an activation failure).");
                     else
+                    {
                         ReportDiagnostic(
                             $"ActiveX: {DisplayName()}." +
                             $"{action.Name} stored value not " +
@@ -491,6 +499,10 @@ public class VbAxHost : AxHost, IVbControl
                             ex.Message.Split('\n')[0] +
                             " (skipped; not an activation " +
                             "failure).");
+                        if (action.Name.Length > 0)
+                            OcxApplyFailed?.Invoke(action.Name,
+                                ex.Message.Split('\n')[0]);
+                    }
                 }
             }
         }
@@ -1191,17 +1203,42 @@ public class VbAxHost : AxHost, IVbControl
             throw new InvalidOperationException(
                 $"{DisplayName()}: control does not implement " +
                 "IOleObject verbs.");
-        var rect = new OleRect
+        // DoVerb needs the REAL client site: passing a null
+        // pActiveSite (the old code) makes many controls
+        // silently do nothing — fpSpread's designer/About verbs
+        // never opened, only the generic property frame (Font
+        // page) worked (2026-12-14). AxHost sited the control,
+        // so ask the object for its site and hand it back.
+        var site = IntPtr.Zero;
+        oleObject.GetClientSite(out site);
+        try
         {
-            Left = Bounds.Left, Top = Bounds.Top,
-            Right = Bounds.Right, Bottom = Bounds.Bottom,
-        };
-        var hr = oleObject.DoVerb(verbId, IntPtr.Zero, IntPtr.Zero,
-            0, owner?.Handle ?? Handle, ref rect);
-        if (hr < 0)
-            throw new InvalidOperationException(
-                $"{DisplayName()}: DoVerb({verbId}) failed " +
-                $"(HRESULT 0x{hr:X8}).");
+            // hwndParent owns any dialog the verb opens;
+            // lprcPosRect is in that window's client coords.
+            var parent = owner as Control ?? Parent;
+            var bounds = Bounds;
+            if (parent is not null && Parent is not null &&
+                !ReferenceEquals(parent, Parent))
+            {
+                var screen = Parent.RectangleToScreen(Bounds);
+                bounds = parent.RectangleToClient(screen);
+            }
+            var rect = new OleRect
+            {
+                Left = bounds.Left, Top = bounds.Top,
+                Right = bounds.Right, Bottom = bounds.Bottom,
+            };
+            var hr = oleObject.DoVerb(verbId, IntPtr.Zero, site,
+                0, parent?.Handle ?? Handle, ref rect);
+            if (hr < 0)
+                throw new InvalidOperationException(
+                    $"{DisplayName()}: DoVerb({verbId}) failed " +
+                    $"(HRESULT 0x{hr:X8}).");
+        }
+        finally
+        {
+            if (site != IntPtr.Zero) Marshal.Release(site);
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]

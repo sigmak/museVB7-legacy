@@ -73,6 +73,43 @@ public sealed class DesignerSession
     // persist it either), keyed by control name.
     private readonly HashSet<string> _lockedNames =
         new(StringComparer.OrdinalIgnoreCase);
+    // OCX properties whose stored value failed to apply at
+    // design time (fpSpread TypeOwnerDrawStyle, HRESULT
+    // 0x8000FFFF: a cell-type-dependent setter the control
+    // refuses for the current cell). Remembered per control so
+    // read-back sync never re-persists/re-dirties them on every
+    // property-page/verb close. IDE state only, never saved;
+    // an explicit inspector edit of the property clears it.
+    private readonly HashSet<string> _ocxUnappliable =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static string UnappliableKey(FrmControl control,
+        string name) => control.Name + "\n" + name;
+
+    /// <summary>Record that applying the stored value of an OCX
+    /// property failed at design time. Sync then excludes it
+    /// (not read, not persisted) instead of re-syncing and
+    /// re-dirtying the document on every menu action.</summary>
+    public void NoteOcxApplyFailure(FrmControl control,
+        string name) =>
+        _ocxUnappliable.Add(UnappliableKey(control, name));
+
+    public bool IsOcxUnappliable(FrmControl control,
+        string name) =>
+        _ocxUnappliable.Contains(UnappliableKey(control, name));
+
+    private IReadOnlySet<string> OcxSyncExcluded(
+        FrmControl control)
+    {
+        var excluded = new HashSet<string>(
+            StringComparer.OrdinalIgnoreCase);
+        var prefix = control.Name + "\n";
+        foreach (var key in _ocxUnappliable)
+            if (key.StartsWith(prefix,
+                    StringComparison.OrdinalIgnoreCase))
+                excluded.Add(key[prefix.Length..]);
+        return excluded;
+    }
 
     private DesignerSession(FrmDocument document, string? filePath,
         SourceFormat? format = null, byte[]? frxBytes = null)
@@ -1452,6 +1489,9 @@ public sealed class DesignerSession
     /// default), except for text properties where empty is a value.</summary>
     public void SetPropertyFromText(FrmControl control, string name, string text)
     {
+        // Explicit user edit: the property may apply now (e.g.
+        // the cell type changed), so forget the failure.
+        _ocxUnappliable.Remove(UnappliableKey(control, name));
         if (name.Equals("Name", StringComparison.OrdinalIgnoreCase))
         {
             Rename(control, text);
@@ -1726,7 +1766,8 @@ public sealed class DesignerSession
         if (ActiveXInfoFor(control) is not { } model)
             return null;
         return OcxPropertySync.CaptureSnapshot(
-            model.CoClass, getter, blobGetter);
+            model.CoClass, getter, blobGetter,
+            OcxSyncExcluded(control));
     }
 
     /// <summary>Read-back sync after the OCX's own property pages
@@ -1766,7 +1807,8 @@ public sealed class DesignerSession
                 BlobChanged: false);
         var (edits, result) = OcxPropertySync.Plan(
             control, model.Library, model.CoClass, getter,
-            blobGetter, ReadFrxBlob, snapshot);
+            blobGetter, ReadFrxBlob, snapshot,
+            OcxSyncExcluded(control));
         if (edits.Count == 0) return result;
         BeforeEdit();
         foreach (var edit in edits)
@@ -1808,6 +1850,7 @@ public sealed class DesignerSession
 
     public void SetProperty(FrmControl control, string name, FrmValue value)
     {
+        _ocxUnappliable.Remove(UnappliableKey(control, name));
         BeforeEdit();
         control.SetProperty(name, value);
         RaiseChanged();
