@@ -93,7 +93,17 @@ public static class DesignerContextMenu
         if (kind == DesignerMenuTargetKind.Ocx && single)
         {
             var ocxItems = new List<DesignerMenuItem>();
-            if (hasPropertyPages)
+            // OLEIVERB_PROPERTIES (-7) is the control's OWN
+            // designer entry (fpSpread's Spread designer). When
+            // the control offers it, it wins over the generic
+            // ISpecifyPropertyPages frame — for fpSpread that
+            // frame only exposes a Font page, and dropping the
+            // -7 verb (the old mapping) left the real designer
+            // unreachable from the menu (2026-12-14).
+            var hasPropertiesVerb = verbs is not null &&
+                verbs.Any(v => v.VerbId ==
+                    OcxVerbMapping.VerbProperties);
+            if (hasPropertyPages && !hasPropertiesVerb)
                 ocxItems.Add(new(
                     DesignerMenuCommand.OcxPropertyPages,
                     "Properties..."));
@@ -163,5 +173,47 @@ public sealed class DesignerContextMenuLifetime
         if (!IsClosed || IsDisposed) return false;
         IsDisposed = true;
         return true;
+    }
+}
+
+/// <summary>Actions behind the designer context menu. The shell
+/// supplies one callback per command; Dispatch is the single
+/// routing table (headless-tested) so a menu item can never be
+/// wired to the wrong handler or silently no-op: every enabled
+/// item executes exactly its own action, OCX verbs carry their
+/// verb id through, and only separators/disabled items do
+/// nothing (2026-12-14 fpSpread popup audit).</summary>
+public sealed record DesignerMenuActions(
+    Action Cut, Action Copy, Action Paste, Action Delete,
+    Action BringToFront, Action SendToBack, Action Lock,
+    Action Properties, Action OcxPropertyPages,
+    Action<int> OcxVerb);
+
+public static class DesignerMenuDispatch
+{
+    public static void Dispatch(DesignerMenuItem item,
+        DesignerMenuActions actions)
+    {
+        if (!item.Enabled) return;
+        switch (item.Command)
+        {
+            case DesignerMenuCommand.Cut: actions.Cut(); break;
+            case DesignerMenuCommand.Copy: actions.Copy(); break;
+            case DesignerMenuCommand.Paste: actions.Paste(); break;
+            case DesignerMenuCommand.Delete:
+                actions.Delete(); break;
+            case DesignerMenuCommand.BringToFront:
+                actions.BringToFront(); break;
+            case DesignerMenuCommand.SendToBack:
+                actions.SendToBack(); break;
+            case DesignerMenuCommand.Lock: actions.Lock(); break;
+            case DesignerMenuCommand.Properties:
+                actions.Properties(); break;
+            case DesignerMenuCommand.OcxPropertyPages:
+                actions.OcxPropertyPages(); break;
+            case DesignerMenuCommand.OcxVerb:
+                actions.OcxVerb(item.VerbId); break;
+            case DesignerMenuCommand.Separator: break;
+        }
     }
 }

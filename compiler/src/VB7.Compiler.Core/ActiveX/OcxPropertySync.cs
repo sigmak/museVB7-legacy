@@ -166,7 +166,8 @@ public static class OcxPropertySync
     public static OcxPropertySnapshot CaptureSnapshot(
         AxCoClass coclass,
         Func<AxProperty, object?> getter,
-        Func<byte[]?>? blobGetter = null)
+        Func<byte[]?>? blobGetter = null,
+        IReadOnlySet<string>? excluded = null)
     {
         var values = new Dictionary<string, object?>(
             StringComparer.OrdinalIgnoreCase);
@@ -175,6 +176,12 @@ public static class OcxPropertySync
         foreach (var property in coclass.Props)
         {
             if (!IsSyncEligible(property, out _)) continue;
+            // Remembered un-appliable (design-time set failed,
+            // e.g. fpSpread TypeOwnerDrawStyle 0x8000FFFF): not
+            // even read, so it can never re-sync/re-dirty.
+            if (excluded is not null &&
+                excluded.Contains(property.Name))
+                continue;
             try
             {
                 values[property.Name] = getter(property);
@@ -274,7 +281,8 @@ public static class OcxPropertySync
         Func<AxProperty, object?> getter,
         Func<byte[]?>? blobGetter = null,
         Func<FrmProperty, byte[]?>? existingBlob = null,
-        OcxPropertySnapshot? snapshot = null)
+        OcxPropertySnapshot? snapshot = null,
+        IReadOnlySet<string>? excluded = null)
     {
         var edits = new List<OcxSyncEdit>();
         var changed = new List<string>();
@@ -294,6 +302,12 @@ public static class OcxPropertySync
             if (!IsSyncEligible(property, out var ineligible))
             {
                 skipped.Add((name, ineligible!));
+                continue;
+            }
+            if (excluded is not null && excluded.Contains(name))
+            {
+                skipped.Add((name,
+                    "design-time set failed before; not re-synced"));
                 continue;
             }
             if (snapshot is not null &&
@@ -369,7 +383,18 @@ public static class OcxPropertySync
         // blob bytes differ from the pre-dialog capture — an
         // open/close with no edits must not dirty the document.
         var blobChanged = false;
-        if (blobGetter is not null)
+        if (snapshot?.BlobFailure is { } blobFailure)
+        {
+            // The pre-dialog capture already failed (fpSpread
+            // IPersistStream.Save 0x80004005): do NOT retry the
+            // same capture on sync — one attempt per dialog,
+            // one diagnostic, property edits still apply.
+            diagnostics.Add(
+                $"{control.Name}.OleObjectBlob: capture " +
+                $"failed: {blobFailure}");
+            skipped.Add(("OleObjectBlob", "capture failed"));
+        }
+        else if (blobGetter is not null)
         {
             try
             {

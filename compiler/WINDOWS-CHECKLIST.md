@@ -233,6 +233,21 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
       닫으면 문서가 dirty가 되지 않는다. 이미 오염된
       .frm(ActiveCol 등 저장됨)을 열어도 실제 Spread로
       열린다.
+- [ ] **fpSpread 팝업 메뉴 동사 + 동기화 반복** (2026-12-14
+      재확인: Properties...만 폰트 창이 뜨고 다른 메뉴는
+      반응이 없으며 TypeOwnerDrawStyle 동기화/OleObjectBlob
+      캡처 실패 로그가 반복되던 문제 수정 — DoVerb에 실제
+      IOleClientSite를 전달하고, OLEIVERB_PROPERTIES(-7,
+      Spread 자체 디자이너)를 범용 속성 프레임보다 우선하며,
+      디자인 타임 적용이 실패한 속성은 기억해 재동기화하지
+      않고, 블롭 캡처 실패는 한 번만 시도/기록한다). x86
+      IDE에서 fpSpread 우클릭 후 각 메뉴(Cut/Copy/Paste/
+      Delete, Bring to Front/Send to Back, Lock, Properties
+      동사/About 등 동사, Properties)를 골라 각각 실제로
+      실행되는지(Spread 디자이너/About 창이 뜨는지), 메뉴를
+      여러 번 골라도 TypeOwnerDrawStyle 동기화 로그와
+      OleObjectBlob 캡처 실패 로그가 반복되지 않고 문서가
+      dirty가 되지 않는지 확인
 - [ ] DLL/OCX를 선택하고 OK를 눌러도 IDE가 죽지 않는다
       (2026-12-13 StackOverflow 수정 재확인: .NET dll 선택→OK,
       등록된 OCX 체크→OK, .ocx 찾아보기→Add→OK 각각, 폼 디자인

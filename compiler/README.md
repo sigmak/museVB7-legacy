@@ -182,7 +182,7 @@ Set DataGrid1.DataSource = rs
   VB7.WinForms에 대해 컴파일, 타입 있는 속성/메서드/이벤트 연결,
   .frx 속성 가방/OleObjectBlob, PE 비트수 + win-x86/win-x64 결정,
   혼합 비트수 오류, 모델 없을 때 플레이스홀더+경고).
-- DesignerCheck 63/63: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+- DesignerCheck 67/67: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
@@ -196,7 +196,10 @@ Set DataGrid1.DataSource = rs
   핸들러 스텁, 도구상자 아이콘(전 기본 항목 글리프 대응, DPI
   픽셀 크기, 커스텀/OCX 생성 타일 폴백, 검색 필터,
   ToolboxBitmapAttribute 매니페스트 추출, OCX PE 아이콘/비트맵
-  리소스 추출).
+  리소스 추출, 우클릭 메뉴 모델/수명/디스패치 전 항목,
+  OCX 동사 매핑(-7 자체 디자이너 우선), 속성 페이지 스냅샷
+  동기화(바뀐 값만, 적용 실패 속성·블롭 캡처 실패 반복
+  방지)).
 - 크기 (프레임워크 종속): exe(apphost+버전+기본 아이콘 리소스)
   198,144 bytes, Calculator dll 8,192 bytes,
   `VB7.Runtime.dll` 58,368 bytes, `VB7.WinForms.dll`
@@ -209,7 +212,7 @@ Set DataGrid1.DataSource = rs
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다.
-- IdeCheck 89/89: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+- IdeCheck 92/92: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
