@@ -281,6 +281,10 @@ public sealed class ProjectSession
         document.ChangedCallback = RaiseChanged;
         Project.Items.Add(item);
         _documents.Add(document);
+        // A form added after references were set must still get
+        // the OCX/custom models, or its controls render as
+        // placeholders (2026-12-13).
+        SyncCustomControls();
         RaiseChanged();
         return document;
     }
@@ -528,6 +532,11 @@ public sealed class ProjectSession
             r.Identity == reference.Identity);
         if (existing is not null) return existing;
         Project.References.Add(reference);
+        // The type-library cache was filled at project open (often
+        // before any OCX reference existed); without invalidation
+        // a newly added OCX never gets a model and renders as a
+        // placeholder until reopen (2026-12-13 user test).
+        _activeXCache = null;
         SyncCustomControls();
         RaiseChanged();
         return reference;
@@ -548,9 +557,9 @@ public sealed class ProjectSession
         });
     }
 
-    /// <summary>Add an OCX control library reference. The control
-    /// name becomes its toolbox entry (placeholder rendering; real
-    /// AxHost hosting is not implemented yet).</summary>
+    /// <summary>Add an OCX control library reference. Its coclasses
+    /// become toolbox entries and host for real in the designer
+    /// when the type library loads and bitness matches.</summary>
     public ProjectReference AddOcxReference(string ocxPath, string name)
     {
         var reference = AddReference(new ProjectReference(
@@ -587,6 +596,7 @@ public sealed class ProjectSession
     public bool RemoveReference(ProjectReference reference)
     {
         if (!Project.References.Remove(reference)) return false;
+        _activeXCache = null;
         // Toolbox entries from a removed .NET assembly go with it.
         if (reference.Kind == ReferenceKind.DotNetAssembly)
             Project.ToolboxControls.RemoveAll(entry =>
@@ -668,6 +678,23 @@ public sealed class ProjectSession
     }
 
     private IReadOnlyList<AxTypeLibrary>? _activeXCache;
+    private IReadOnlyList<string> _activeXDiagnostics =
+        Array.Empty<string>();
+
+    /// <summary>Why each OCX/COM reference produced no type-library
+    /// model (helper missing/crashed, file not found, …). Empty
+    /// when every reference loaded. Shown on the designer
+    /// placeholder and in the Output log — a model that silently
+    /// fails to load looks like a generic placeholder rectangle
+    /// (2026-12-13 user test).</summary>
+    public IReadOnlyList<string> ActiveXDiagnostics
+    {
+        get
+        {
+            _ = ActiveXTypeLibraries(); // ensure the cache is filled
+            return _activeXDiagnostics;
+        }
+    }
 
     /// <summary>OCX type-library models for the project's OCX/COM
     /// references (real ActiveX hosting). Read on Windows via
@@ -686,13 +713,17 @@ public sealed class ProjectSession
         // handlers) returns the partially built list instead of
         // recursing into another full read.
         _activeXCache = result;
+        var diagnostics = new List<string>();
+        _activeXDiagnostics = diagnostics;
         foreach (var reference in Project.References.Where(r =>
                      r.Kind is ReferenceKind.OcxControl or
                                ReferenceKind.ComTypeLibrary))
         {
             var path = ResolveOcxPath(reference);
+            string? error = null;
             if (path is not null &&
-                AxTypeLibReader.TryRead(path, out var library, out _) &&
+                AxTypeLibReader.TryRead(path, out var library,
+                    out error) &&
                 library is not null)
             {
                 result.Add(library);
@@ -701,9 +732,26 @@ public sealed class ProjectSession
             if (reference.Guid is not null &&
                 Guid.TryParse(reference.Guid, out var guid) &&
                 AxTypeLibReader.TryReadRegistered(guid,
-                    reference.Version, out var registered, out _) &&
+                    reference.Version, out var registered,
+                    out var registeredError) &&
                 registered is not null)
+            {
                 result.Add(registered);
+                continue;
+            }
+            else if (path is null)
+            {
+                error = "OCX file not found" +
+                    (reference.Path.Length > 0
+                        ? $": {reference.Path}" : "") +
+                    (reference.Guid is not null
+                        ? $" (type library {reference.Guid} also " +
+                          "not readable from the registry)"
+                        : "");
+            }
+            diagnostics.Add(
+                $"{reference.Name}: {error ?? "type library could " +
+                    "not be read"}");
         }
         return result;
     }
@@ -827,6 +875,7 @@ public sealed class ProjectSession
             {
                 designer.CustomControls = infos;
                 designer.ActiveXTypeLibraries = libraries;
+                designer.ActiveXDiagnostics = _activeXDiagnostics;
             }
     }
 
