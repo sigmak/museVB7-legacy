@@ -167,6 +167,21 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
       항목이 뜨고, 폼에 올리면 실제 컨트롤이 그려진다
       (플레이스홀더 아님). 단, 32비트 OCX는 IDE도 win-x86으로
       실행해야 한다(아래 ActiveX 호스팅 항목 참조)
+- [ ] 참조 대화상자를 열면 설치된 DLL/OCX 목록이 탭을 오가지
+      않아도 바로(로딩 표시 후) 뜨고, 탭 제목에 개수가 보인다.
+      대화상자 크기를 바꿀 수 있고, 목록에 가로/세로 스크롤바가
+      있으며, 긴 파일명/경로는 스크롤하거나 마우스를 올리면
+      툴팁으로 전체가 보인다
+- [ ] 프로젝트 속성 대화상자가 General/Build/Version Information
+      탭으로 나뉘고, 크기를 바꾸거나 배율을 올려도 필드가
+      잘리지 않는다
+- [ ] **Farpoint Spread 8.0 (OLEDB) 32비트 OCX**를 등록 목록에서
+      선택하고 OK를 눌러도 IDE가 죽지 않는다 (2026-12-13
+      ExecutionEngineException 재확인: x64 IDE에서 선택→OK,
+      도구상자 Custom 그룹에 fpSpread 항목이 뜨고, 폼에 올리면
+      플레이스홀더+win-x86 안내가 뜬다. x86 IDE로 다시 열면
+      실제 Spread 그리드가 그려지고 MaxCols/MaxRows 등 속성이
+      인스펙터에 뜬다)
 - [ ] DLL/OCX를 선택하고 OK를 눌러도 IDE가 죽지 않는다
       (2026-12-13 StackOverflow 수정 재확인: .NET dll 선택→OK,
       등록된 OCX 체크→OK, .ocx 찾아보기→Add→OK 각각, 폼 디자인
@@ -175,11 +190,15 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 
 ## 실제 ActiveX(OCX) 호스팅 + 비트수
 
-준비: 알려진 32비트 OCX 하나(예: MSFLXGRD.OCX/MSCOMCTL.OCX)를
-등록한다(regsvr32, 32비트 OCX는 SysWOW64의 regsvr32). 32비트
-.NET 10 Desktop Runtime을 설치한다. IDE를 win-x86으로
-퍼블리시/실행한다(64비트 IDE에서는 32비트 OCX가 플레이스홀더+
-안내 배너로 그려지는 것이 정상이다).
+준비: 알려진 32비트 OCX 하나(예: MSFLXGRD.OCX/MSCOMCTL.OCX,
+Farpoint Spread 8.0)를 등록한다(regsvr32, 32비트 OCX는
+SysWOW64의 regsvr32). 32비트 .NET 10 Desktop Runtime을
+설치한다. **32비트 OCX는 win-x86 IDE에서 쓴다**: 릴리스
+패키지의 `win-x86/VB7.IDE.exe`를 실행하거나, x64 IDE에서
+32비트 OCX 프로젝트를 열 때 뜨는 "win-x86 IDE로 다시 열까요?"
+안내에서 예를 누른다(소스 트리에서는 x86 IDE를 publish한 뒤
+같은 프로젝트로 다시 연다). 만든 exe는 win-x86이며 대상 PC에
+32비트 .NET 10 Desktop Runtime + OCX 등록이 필요하다.
 
 - [ ] 32비트 OCX 참조를 추가하면 도구상자 Custom 그룹에
       coclass별 항목(예: MSFlexGrid)이 뜬다. 폼에 올리면 실제
@@ -201,6 +220,10 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 - [ ] 64비트 IDE로 같은 프로젝트를 열면 32비트 OCX는 이유와
       win-x86 안내 배너가 있는 플레이스홀더로 그려지고 IDE가
       죽지 않는다. Make 결과 exe는 그래도 win-x86이다
+- [ ] x64 IDE에서 32비트 OCX 프로젝트를 열면 win-x86 IDE로 다시
+      열지 묻고, 예를 누르면 같은 프로젝트가 x86 IDE에서 열린다
+      (저장 안 한 변경이 있으면 먼저 묻는다). Project 메뉴의
+      "32비트 OCX용 x86 IDE로 다시 시작…"으로도 된다
 - [ ] OCX 등록을 해제하고 실행하면 CLSID와 regsvr32 안내가 든
       명확한 오류가 난다(조용한 빈 화면 아님). 디자이너에서는
       이유 적힌 플레이스홀더가 뜨고 죽지 않는다
@@ -285,6 +308,18 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 - [ ] VB7.IDE.exe 자체 아이콘이 탐색기/작업 표시줄/창 제목줄에
       기본 아이콘으로 보인다
 - [ ] single-file/self-contained로 Make한 exe도 같은 아이콘이다
+
+## ADO 데이터베이스 (MS-SQL)
+
+- [ ] samples/11-Database를 열고 Make → bin에
+      Microsoft.Data.SqlClient.dll 등 약 30파일이 함께 들어간다
+      (DB 없는 프로젝트는 종전 6파일 그대로)
+- [ ] MS-SQL Server(pubs DB)에 연결 문자열을 맞춰 Open →
+      DataGrid에 authors 행이 뜨고 상태줄에 레코드 수가 보인다
+- [ ] AddNew 버튼 → 새 행이 DB에 들어가고 그리드에 반영된다
+- [ ] 틀린 서버/비밀번호로 Open → ADO 오류 번호와 설명이
+      상태줄에 뜨고 프로그램이 죽지 않는다
+- [ ] 통합 인증(SSPI)과 SQL 인증(User ID/Password) 둘 다 연결된다
 
 ## 깨끗한 PC 확인
 

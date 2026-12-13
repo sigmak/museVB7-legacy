@@ -72,4 +72,26 @@
        from the base64 bytes in VB7.Compiler.Core/DefaultIcon.cs
        (no binary .ico in the repo; see DefaultIcon.targets). -->
   <Import Project="..\DefaultIcon.targets" />
+
+  <!-- Type-library helper next to this exe: OCX type libraries are
+       read in a child process at the OCX's bitness, never in-process
+       (Farpoint Spread ExecutionEngineException, 2026-12-13). -->
+  <Target Name="BuildTypeLibHelper" BeforeTargets="Build">
+    <MSBuild Projects="..\VB7.TypeLibHelper\VB7.TypeLibHelper.csproj" Targets="Build"
+             Properties="Configuration=$(Configuration)"
+             RemoveProperties="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishTrimmed;PublishAot;EnableCompressionInSingleFile" />
+  </Target>
+  <Target Name="CopyTypeLibHelper" AfterTargets="Build">
+    <Copy SourceFiles="..\VB7.TypeLibHelper\bin\$(Configuration)\net10.0\VB7.TypeLibHelper.dll"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="..\VB7.TypeLibHelper\bin\$(Configuration)\net10.0\VB7.TypeLibHelper.runtimeconfig.json"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyTypeLibHelperToPublish" AfterTargets="Publish">
+    <Copy SourceFiles="..\VB7.TypeLibHelper\bin\$(Configuration)\net10.0\VB7.TypeLibHelper.dll"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="..\VB7.TypeLibHelper\bin\$(Configuration)\net10.0\VB7.TypeLibHelper.runtimeconfig.json"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

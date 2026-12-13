@@ -1,4 +1,5 @@
 using VB7.Compiler;
+using VB7.Compiler.ActiveX;
 using VB7.Ide;
 
 // Roadmap phase 4A acceptance check (headless IDE core; the WinForms
@@ -3089,6 +3090,305 @@ static void WriteCyclicAssembly(string dir, string assemblyName,
     File.WriteAllBytes(Path.Combine(dir, assemblyName + ".dll"),
         blob.ToArray());
 }
+
+
+// ---- OCX crash prevention + 32-bit first-class path (2026-12-13) ----
+// Farpoint Spread 8.0 (OLEDB) 32-bit OCX killed the 64-bit IDE
+// with ExecutionEngineException when its type library was read
+// in-process. Now: PE bitness gate before any COM, typelib always
+// read in the VB7.TypeLibHelper child at the OCX's bitness, model
+// back as JSON; x64 IDE offers one-click relaunch as win-x86.
+
+Check("ocx: bitness gate routes helper by OCX bitness", () =>
+{
+    // Full matrix: helper follows the OCX, never the host.
+    Assert(AxTypeLibRoute.Decide(AxBitness.X86) is
+        { HelperBitness: AxBitness.X86, RuntimeId: "win-x86",
+          AssumedLegacy32Bit: false }, "32-bit OCX -> win-x86 helper");
+    Assert(AxTypeLibRoute.Decide(AxBitness.X64) is
+        { HelperBitness: AxBitness.X64, RuntimeId: "win-x64" },
+        "64-bit OCX -> win-x64 helper");
+    Assert(AxTypeLibRoute.Decide(AxBitness.Unknown) is
+        { HelperBitness: AxBitness.X86, AssumedLegacy32Bit: true },
+        "unknown -> assumed legacy 32-bit helper");
+    Assert(AxTypeLibRoute.Decide(AxBitness.Arm64) is null,
+        "ARM64 OCX has no helper route (clear error, no load)");
+    // Designer hosting gate unchanged: mismatch = placeholder.
+    Assert(AxProjectBitness.DesignerPlaceholderReason(
+        AxBitness.X86, AxBitness.X64) is not null,
+        "32-bit OCX in x64 IDE is a placeholder, never hosted");
+    Assert(AxProjectBitness.DesignerPlaceholderReason(
+        AxBitness.X86, AxBitness.X86) is null,
+        "32-bit OCX in x86 IDE hosts for real");
+    Assert(AxProjectBitness.DesignerPlaceholderReason(
+        AxBitness.X64, AxBitness.X86) is not null,
+        "64-bit OCX in x86 IDE is a placeholder");
+});
+
+Check("ocx: synthetic PE bitness detection", () =>
+{
+    static byte[] Pe(ushort machine)
+    {
+        var bytes = new byte[0x100];
+        bytes[0] = (byte)'M'; bytes[1] = (byte)'Z';
+        BitConverter.GetBytes(0x80).CopyTo(bytes, 0x3C);
+        bytes[0x80] = (byte)'P'; bytes[0x81] = (byte)'E';
+        BitConverter.GetBytes(machine).CopyTo(bytes, 0x84);
+        return bytes;
+    }
+    Assert(PeBitness.Read(Pe(0x014c)) == AxBitness.X86, "I386");
+    Assert(PeBitness.Read(Pe(0x8664)) == AxBitness.X64, "AMD64");
+    Assert(PeBitness.Read(Pe(0xAA64)) == AxBitness.Arm64, "ARM64");
+    Assert(PeBitness.Read(Pe(0x1234)) == AxBitness.Unknown,
+        "unknown machine");
+    Assert(PeBitness.Read(new byte[10]) == AxBitness.Unknown,
+        "truncated");
+    Assert(PeBitness.Read("not a pe file at all......"u8) ==
+        AxBitness.Unknown, "non-PE");
+});
+
+Check("ocx: helper JSON model round-trip (Farpoint-like)", () =>
+{
+    var library = new AxTypeLibrary(
+        "FPSpreadADO", Guid.Parse("{6C19B7A0-0B7B-11D2-B8E8-00A0C90F26F4}"),
+        "8.0", @"C:\Windows\SysWOW64\SPR32X80.OCX", AxBitness.X86,
+        new[]
+        {
+            new AxCoClass("fpSpread",
+                Guid.Parse("{6C19B7A1-0B7B-11D2-B8E8-00A0C90F26F4}"),
+                "FPSpreadADO.fpSpread", "_DSpreadSheet", "_DSpreadSheetEvents",
+                Guid.Parse("{6C19B7A2-0B7B-11D2-B8E8-00A0C90F26F4}"),
+                new[]
+                {
+                    new AxProperty("MaxCols", 1, AxType.Long),
+                    new AxProperty("Text", 2, AxType.String,
+                        IndexParameters: new[]
+                        {
+                            new AxParameter("Col", AxType.Long),
+                            new AxParameter("Row", AxType.Long,
+                                Optional: true, DefaultValue: 1,
+                                HasDefault: true),
+                        }),
+                    new AxProperty("BackColor", 3,
+                        new AxType(AxVarType.UInt32, "OLE_COLOR")),
+                },
+                new[]
+                {
+                    new AxMethod("SetText", 4, AxType.Boolean,
+                        new[]
+                        {
+                            new AxParameter("Col", AxType.Long),
+                            new AxParameter("Value",
+                                new AxType(AxVarType.Variant,
+                                    ByRef: true)),
+                        }),
+                },
+                new[]
+                {
+                    new AxEvent("LeaveCell", 5, new[]
+                    {
+                        new AxParameter("Col", AxType.Long),
+                        new AxParameter("Cancel",
+                            new AxType(AxVarType.Short, ByRef: true)),
+                    }, IsDefault: false),
+                }),
+        });
+    var json = AxTypeLibraryJson.SerializeResult(library);
+    Assert(AxTypeLibraryJson.TryParseResult(json,
+        out var parsed, out var error) && parsed is not null,
+        "round-trip parses: " + error);
+    Assert(parsed!.Name == "FPSpreadADO" &&
+           parsed.Bitness == AxBitness.X86 &&
+           parsed.Version == "8.0" &&
+           parsed.Classes.Count == 1, "library fields");
+    var cls = parsed.Classes[0];
+    Assert(cls.Name == "fpSpread" && cls.IsControl &&
+           cls.Props.Count == 3 && cls.Meths.Count == 1 &&
+           cls.Evts.Count == 1, "coclass members");
+    var text = cls.FindProperty("Text")!;
+    Assert(text.IsIndexed && text.Index.Count == 2 &&
+           text.Index[1].HasDefault &&
+           Equals(text.Index[1].DefaultValue, 1),
+        "indexed property + default");
+    Assert(cls.FindProperty("BackColor")!.Type.IsColor,
+        "OLE_COLOR survives");
+    Assert(cls.Meths[0].Params[1].Type.ByRef, "ByRef survives");
+    Assert(cls.Evts[0].Params[1].Type.ByRef, "event ByRef survives");
+});
+
+Check("ocx: helper protocol errors are clean, never throw", () =>
+{
+    Assert(!AxTypeLibraryJson.TryParseResult(
+        AxTypeLibraryJson.SerializeError("boom"),
+        out var lib, out var err) && lib is null && err == "boom",
+        "ok:false envelope");
+    Assert(!AxTypeLibraryJson.TryParseResult("",
+        out _, out err) && err is not null, "empty output");
+    Assert(!AxTypeLibraryJson.TryParseResult("not json {",
+        out _, out err) && err is not null, "malformed JSON");
+    Assert(!AxTypeLibraryJson.TryParseResult(
+        "{\"ok\":true}", out _, out err) && err is not null,
+        "missing library");
+    Assert(!AxTypeLibraryJson.TryParseResult(
+        "{\"ok\":true,\"library\":{\"classes\":[42]}}",
+        out _, out err) && err is not null, "malformed model");
+});
+
+Check("ocx: x86 IDE relaunch plan matrix", () =>
+{
+    var x64Ide = @"C:\VB7\win-x64";
+    bool SiblingExists(string path) =>
+        path.Replace('\\', '/').EndsWith(
+            "win-x86/VB7.IDE.exe", StringComparison.Ordinal);
+    // 32-bit OCX in x64 IDE + sibling x86 build -> relaunch.
+    var plan = OcxIdeRelaunch.Plan(
+        new[] { AxBitness.X86 }, AxBitness.X64, x64Ide,
+        SiblingExists, _ => null);
+    Assert(plan.Action == OcxRelaunchAction.Relaunch &&
+           plan.IdeExePath is not null &&
+           plan.IdeExePath.Contains("win-x86"),
+        "32-bit OCX + sibling -> relaunch x86 IDE");
+    // Already x86: nothing to do.
+    Assert(OcxIdeRelaunch.Plan(new[] { AxBitness.X86 },
+        AxBitness.X86, @"C:\VB7\win-x86",
+        SiblingExists, _ => null).Action == OcxRelaunchAction.None,
+        "x86 IDE + 32-bit OCX -> none");
+    // No OCX / unknown only: no nagging.
+    Assert(OcxIdeRelaunch.Plan(Array.Empty<AxBitness>(),
+        AxBitness.X64, x64Ide, SiblingExists, _ => null).Action ==
+        OcxRelaunchAction.None, "no OCX -> none");
+    Assert(OcxIdeRelaunch.Plan(new[] { AxBitness.Unknown },
+        AxBitness.X64, x64Ide, SiblingExists, _ => null).Action ==
+        OcxRelaunchAction.None, "unknown bitness -> none");
+    // Source tree present, no sibling: publish then relaunch.
+    bool SourceExists(string path) =>
+        path.Replace('\\', '/').EndsWith(
+            "src/VB7.IDE/VB7.IDE.csproj", StringComparison.Ordinal);
+    plan = OcxIdeRelaunch.Plan(new[] { AxBitness.X86 },
+        AxBitness.X64, @"C:\src\compiler\src\VB7.IDE\bin\Release",
+        SourceExists, _ => null);
+    Assert(plan.Action == OcxRelaunchAction.PublishThenRelaunch &&
+           plan.PublishCommand is not null &&
+           plan.PublishCommand.Contains("-r win-x86"),
+        "source tree -> publish win-x86 then relaunch");
+    // Neither: instructions with the publish command.
+    plan = OcxIdeRelaunch.Plan(new[] { AxBitness.X86 },
+        AxBitness.X64, x64Ide, _ => false, _ => null);
+    Assert(plan.Action == OcxRelaunchAction.ShowInstructions &&
+           plan.Message.Contains("win-x86"),
+        "no sibling/source -> instructions");
+    // Env override wins.
+    plan = OcxIdeRelaunch.Plan(new[] { AxBitness.X86 },
+        AxBitness.X64, x64Ide,
+        p => p == @"D:\ide86\VB7.IDE.exe",
+        name => name == "VB7_IDE_X86" ? @"D:\ide86\VB7.IDE.exe" : null);
+    Assert(plan.Action == OcxRelaunchAction.Relaunch &&
+           plan.IdeExePath == @"D:\ide86\VB7.IDE.exe",
+        "VB7_IDE_X86 override");
+});
+
+Check("ocx: made-exe RID for 32-bit OCX project is win-x86", () =>
+{
+    var decision = AxProjectBitness.Decide(new[]
+        { ("FPSpreadADO", AxBitness.X86) });
+    Assert(decision.RuntimeId == "win-x86" &&
+           decision.Bitness == AxBitness.X86,
+        "32-bit OCX -> win-x86 exe");
+    Assert(AxProjectBitness.Decide(new[]
+        { ("X", AxBitness.X64) }).RuntimeId == "win-x64",
+        "64-bit OCX -> win-x64 exe");
+});
+
+
+Check("references dialog: installed list loads on open, no tab switch", () =>
+{
+    // The dialog starts enumeration in its constructor; the
+    // loader state machine must go loading -> loaded with rows
+    // available from Shown() immediately, and a second start
+    // (OnLoad) must be a no-op that keeps the rows.
+    var gate = new ManualResetEventSlim(false);
+    var source = new FixtureComSource(() => new RegisteredComSnapshot(
+        new RawClsidEntry[]
+        {
+            new("{FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF}",
+                "Farpoint Spread 8.0 (OLEDB)", "FPSpreadADO.fpSpread",
+                @"C:\Windows\SysWOW64\SPR32X80.OCX",
+                null, "8.0", true, Array.Empty<string>(), true),
+        },
+        Array.Empty<RawTypeLibEntry>()), gate: gate);
+    var loader = new RegisteredComLoader();
+    var loadTask = loader.LoadAsync(source);
+    Assert(loader.IsLoading && loader.Catalog is null,
+        "loading state visible immediately on open");
+    Assert(loader.Shown("", controlsOnly: true).Count == 0,
+        "no rows while loading (progress shown instead)");
+    gate.Set();
+    Assert(loadTask.GetAwaiter().GetResult() && !loader.IsLoading,
+        "load completes");
+    var shown = loader.Shown("", controlsOnly: true);
+    Assert(shown.Count == 1 &&
+           shown[0].Name.Contains("Farpoint") && shown[0].Is32Bit,
+        "installed OCX row available without tab switching");
+    Assert(!loader.LoadAsync(source).GetAwaiter().GetResult() &&
+           loader.Shown("", true).Count == 1,
+        "second start (OnLoad) is a no-op, rows stay");
+});
+
+
+Check("ado: connection string translation (SQLOLEDB -> SqlClient)", () =>
+{
+    var t = VB7.Ado.AdoRuntime.TranslateConnectionString(
+        "Provider=SQLOLEDB;Data Source=.\\SQLEXPRESS;Initial Catalog=pubs;Integrated Security=SSPI");
+    Assert(t.Contains("Server=.\\SQLEXPRESS") &&
+           t.Contains("Database=pubs") &&
+           t.Contains("Integrated Security=true") &&
+           t.Contains("Encrypt=False") &&
+           !t.Contains("Provider"), "SSPI form: " + t);
+    var t2 = VB7.Ado.AdoRuntime.TranslateConnectionString(
+        "Provider=MSOLEDBSQL;Server=db1;Database=Northwind;User ID=sa;Password=\"p;w\"");
+    Assert(t2.Contains("Server=db1") && t2.Contains("User Id=sa") &&
+           t2.Contains("Password=\"p;w\""), "sql auth form: " + t2);
+    var t3 = VB7.Ado.AdoRuntime.TranslateConnectionString(
+        "Data Source=db1;Initial Catalog=x;Encrypt=True");
+    Assert(t3.Contains("Encrypt=True") && !t3.Contains("Encrypt=False"),
+        "explicit Encrypt kept: " + t3);
+    var threw = false;
+    try
+    {
+        VB7.Ado.AdoRuntime.TranslateConnectionString(
+            "Provider=Microsoft.Jet.OLEDB.4.0;Data Source=x.mdb");
+    }
+    catch (VB7.VBRuntimeException ex)
+    {
+        threw = ex.Number == -2146824582;
+    }
+    Assert(threw, "non-SQL provider rejected with ADO error number");
+});
+
+Check("ado: SqlClient package only when ADODB used", () =>
+{
+    var plain = DeploymentPublish.ProjectXml("App", "r.dll", "w.dll");
+    Assert(!plain.Contains("SqlClient"),
+        "non-DB publish project has no SqlClient package");
+    var ado = DeploymentPublish.ProjectXml("App", "r.dll", "w.dll",
+        usesAdo: true);
+    Assert(ado.Contains(
+        "<PackageReference Include=\"Microsoft.Data.SqlClient\""),
+        "ADO publish project adds SqlClient package");
+    var args = DeploymentPublish.PublishArguments(
+        DeploymentMode.FrameworkDependent, "p.csproj", "out",
+        usesAdo: true);
+    Assert(args.Contains("--self-contained") && args.Contains("false"),
+        "framework+ADO publishes framework-dependent");
+    var threw = false;
+    try
+    {
+        DeploymentPublish.PublishArguments(
+            DeploymentMode.FrameworkDependent, "p.csproj", "out");
+    }
+    catch (CompileException) { threw = true; }
+    Assert(threw, "framework without ADO still skips publish");
+});
 
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;

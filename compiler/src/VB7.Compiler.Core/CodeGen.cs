@@ -111,6 +111,22 @@ public sealed partial class CodeGen
         ["vbDefaultButton1"] = "0", ["vbDefaultButton2"] = "256",
         ["vbDefaultButton3"] = "512", ["vbDefaultButton4"] = "768",
         ["vbApplicationModal"] = "0", ["vbSystemModal"] = "4096",
+        // ADO (ADODB) constants, built in like the vb* ones.
+        ["adOpenForwardOnly"] = "0", ["adOpenKeyset"] = "1",
+        ["adOpenDynamic"] = "2", ["adOpenStatic"] = "3",
+        ["adLockReadOnly"] = "1", ["adLockPessimistic"] = "2",
+        ["adLockOptimistic"] = "3", ["adLockBatchOptimistic"] = "4",
+        ["adCmdText"] = "1", ["adCmdTable"] = "2",
+        ["adCmdStoredProc"] = "4", ["adCmdUnknown"] = "8",
+        ["adParamInput"] = "1", ["adParamOutput"] = "2",
+        ["adParamInputOutput"] = "3", ["adParamReturnValue"] = "4",
+        ["adStateClosed"] = "0", ["adStateOpen"] = "1",
+        ["adUseServer"] = "2", ["adUseClient"] = "3",
+        ["adVarChar"] = "200", ["adVarWChar"] = "202",
+        ["adInteger"] = "3", ["adBigInt"] = "20",
+        ["adDouble"] = "5", ["adBoolean"] = "11",
+        ["adDate"] = "7", ["adDBTimeStamp"] = "135",
+        ["adDecimal"] = "14", ["adCurrency"] = "6",
     };
 
     public CodeGen(List<ModuleAst> modules, CodeGenOptions? options = null)
@@ -136,12 +152,34 @@ public sealed partial class CodeGen
     private bool IsClassType(string? name) => name is not null && _classes.ContainsKey(name);
     private bool IsFormType(string? name) => name is not null && _forms.ContainsKey(name);
 
+    // ADODB.* built-in types (no reference needed in VB6 code):
+    // mapped to VB7.Ado.* in VB7.Runtime. UsesAdo tells vb7c to add
+    // the Microsoft.Data.SqlClient package to the publish project.
+    private static readonly Dictionary<string, string> AdoTypes =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ADODB.Connection"] = "VB7.Ado.Connection",
+            ["ADODB.Recordset"] = "VB7.Ado.Recordset",
+            ["ADODB.Command"] = "VB7.Ado.Command",
+            ["ADODB.Parameter"] = "VB7.Ado.Parameter",
+            ["ADODB.Parameters"] = "VB7.Ado.Parameters",
+            ["ADODB.Field"] = "VB7.Ado.Field",
+            ["ADODB.Fields"] = "VB7.Ado.Fields",
+            ["ADODB.Error"] = "VB7.Ado.Error",
+            ["ADODB.Errors"] = "VB7.Ado.Errors",
+        };
+    private static bool IsAdoType(string? name) =>
+        name is not null && AdoTypes.ContainsKey(name);
+    private static string AdoCsName(string name) => AdoTypes[name];
+    public bool UsesAdo { get; private set; }
+
     private void ValidateTypes()
     {
         void Check(VbType t, ModuleAst owner)
         {
             if (t.Kind == VbTypeKind.UserType && t.Name is not null &&
                 !IsClassType(t.Name) && !IsFormType(t.Name) &&
+                !IsAdoType(t.Name) &&
                 !_modules.Any(m => m.Types.Any(x =>
                     string.Equals(x.Name, t.Name, StringComparison.OrdinalIgnoreCase))) &&
                 !_modules.Any(m => m.Enums.Any(x =>
@@ -185,7 +223,8 @@ public sealed partial class CodeGen
             // generated interface, so interface-typed variables accept
             // implementing instances (VB6 Implements dispatch).
             VbTypeKind.UserType or VbTypeKind.EnumType =>
-                t.Name is not null && _implemented.Contains(t.Name) ? "I" + t.Name : t.Name!,
+                IsAdoType(t.Name) ? AdoCsName(t.Name!)
+                : t.Name is not null && _implemented.Contains(t.Name) ? "I" + t.Name : t.Name!,
             VbTypeKind.Void => "void",
             _ => "object",
         };
@@ -205,7 +244,8 @@ public sealed partial class CodeGen
         VbTypeKind.Date => "VB7.VB.ZeroDate",
         VbTypeKind.Variant => "VB7.VB.Empty",
         VbTypeKind.Object => "null",
-        VbTypeKind.UserType => IsClassType(t.Name) || IsFormType(t.Name)
+        VbTypeKind.UserType => IsClassType(t.Name) || IsFormType(t.Name) ||
+                               IsAdoType(t.Name)
             ? "null"
             : $"new {t.Name}()",
         _ => "0",
@@ -304,7 +344,9 @@ public sealed partial class CodeGen
         // Generated ActiveX wrappers (WinFormsCodeGen.cs) come last;
         // also decides the made-exe RID from hosted OCX bitness.
         GenActiveXWrappers(sb);
-        return sb.ToString();
+        var generated = sb.ToString();
+        UsesAdo = generated.Contains("VB7.Ado.");
+        return generated;
     }
 
     private Ctx EmptyCtx(ModuleAst module) => new()
@@ -802,10 +844,13 @@ public sealed partial class CodeGen
         if (dims > 0)
             init = NewArray(f.Type, f.Bounds ?? new List<(Expr?, Expr)>(), ctx);
         else if (f.AsNew)
-            init = $"new {f.Type.Name}()";
+            init = IsAdoType(f.Type.Name)
+                ? $"new {AdoCsName(f.Type.Name!)}()"
+                : $"new {f.Type.Name}()";
         else
             init = DefaultValue(f.Type);
-        var nullable = dims == 0 && (IsClassType(f.Type.Name) || IsFormType(f.Type.Name)) && !f.AsNew;
+        var nullable = dims == 0 && (IsClassType(f.Type.Name) || IsFormType(f.Type.Name) ||
+                                     IsAdoType(f.Type.Name)) && !f.AsNew;
         sb.AppendLine($"    {access} {staticKw}{csType}{(nullable ? "?" : "")} {f.Name} = {init};");
     }
 
@@ -1008,7 +1053,8 @@ public sealed partial class CodeGen
     }
 
     private string? RefTypeOf(VbType t) =>
-        t.Name is not null && (IsClassType(t.Name) || IsFormType(t.Name)) ? t.Name : null;
+        IsAdoType(t.Name) ? "dotnet:" + AdoCsName(t.Name!)
+        : t.Name is not null && (IsClassType(t.Name) || IsFormType(t.Name)) ? t.Name : null;
 
     private void CollectLocals(List<Stmt> body, Ctx ctx)
     {
@@ -1077,6 +1123,8 @@ public sealed partial class CodeGen
             {
                 var refType = value switch
                 {
+                    NewExpr n when IsAdoType(n.TypeName) =>
+                        "dotnet:" + AdoCsName(n.TypeName),
                     NewExpr n => n.TypeName,
                     CallExpr c when IsDotNetCall(c, "New") &&
                                     LiteralString(c.Args.ElementAtOrDefault(0)?.Value) is { } tn
@@ -1178,7 +1226,9 @@ public sealed partial class CodeGen
                 : decl is not null && DimsOf(decl.Bounds, decl.Type) > 0
                 ? NewArray(decl.Type, decl.Bounds ?? new List<(Expr?, Expr)>(), ctx)
                 : decl is { AsNew: true }
-                    ? $"new {decl.Type.Name}()"
+                    ? IsAdoType(decl.Type.Name)
+                        ? $"new {AdoCsName(decl.Type.Name!)}()"
+                        : $"new {decl.Type.Name}()"
                     : DefaultValue(sym.Type);
             var nullable = sym.Dims == 0 && sym.RefType is not null &&
                            decl is not { AsNew: true };
@@ -1449,7 +1499,9 @@ public sealed partial class CodeGen
                     if (dims > 0)
                         sb.AppendLine($"{pad}{d.Name} = {NewArray(d.Type, d.Bounds ?? new List<(Expr?, Expr)>(), ctx)};");
                     else if (d.AsNew)
-                        sb.AppendLine($"{pad}{d.Name} = new {d.Type.Name}();");
+                        sb.AppendLine(IsAdoType(d.Type.Name)
+                            ? $"{pad}{d.Name} = new {AdoCsName(d.Type.Name!)}();"
+                            : $"{pad}{d.Name} = new {d.Type.Name}();");
                 }
                 break;
             case ConstStmt c:
@@ -2213,6 +2265,20 @@ public sealed partial class CodeGen
         throw new CompileException($"Undeclared name '{n.Name}'");
     }
 
+    /// <summary>.NET type of an expression when known statically:
+    /// dotnet:-tracked variable or ADODB-typed expression.</summary>
+    private Type? DotNetTypeOfExpr(Expr? e, Ctx ctx)
+    {
+        if (e is null) return null;
+        var sym = SymbolOfExpr(e, ctx);
+        if (sym?.RefType is { } rt && rt.StartsWith("dotnet:"))
+            return ResolveDotNetType(rt["dotnet:".Length..]);
+        var type = Infer(e, ctx);
+        if (type.Kind == VbTypeKind.UserType && IsAdoType(type.Name))
+            return ResolveDotNetType(AdoCsName(type.Name!));
+        return null;
+    }
+
     private VbType InferMember(MemberExpr m, Ctx ctx)
     {
         if (m.Target is NameExpr enumName &&
@@ -2298,9 +2364,27 @@ public sealed partial class CodeGen
         if (targetSym?.RefType is { } refType && refType.StartsWith("dotnet:"))
         {
             var dotNetType = ResolveDotNetType(refType["dotnet:".Length..]);
-            var prop = dotNetType.GetProperty(m.Name);
+            var prop = dotNetType.GetProperties().FirstOrDefault(p =>
+                string.Equals(p.Name, m.Name, StringComparison.OrdinalIgnoreCase));
             if (prop is not null) return MapDotNetType(prop.PropertyType);
             return VbType.Variant;
+        }
+        if (targetType.Kind == VbTypeKind.UserType && IsAdoType(targetType.Name))
+        {
+            var dotNetType = ResolveDotNetType(AdoCsName(targetType.Name!));
+            var prop = dotNetType.GetProperties().FirstOrDefault(p =>
+                string.Equals(p.Name, m.Name, StringComparison.OrdinalIgnoreCase));
+            if (prop is not null) return MapDotNetType(prop.PropertyType);
+            return VbType.Variant;
+        }
+        // Parameterless .NET method used without parentheses
+        // (VB6: Set rs = cmd.Execute, Debug.Print cn.BeginTrans).
+        if (DotNetTypeOfExpr(m.Target, ctx) is { } methodType)
+        {
+            var method = methodType.GetMethods().FirstOrDefault(mi =>
+                string.Equals(mi.Name, m.Name, StringComparison.OrdinalIgnoreCase) &&
+                mi.GetParameters().All(par => par.IsOptional));
+            if (method is not null) return MapDotNetType(method.ReturnType);
         }
         if (targetType.Kind == VbTypeKind.Object || targetType.Kind == VbTypeKind.Variant)
             return VbType.Variant;
@@ -2520,7 +2604,9 @@ public sealed partial class CodeGen
         NameExpr n => GenName(n, ctx),
         MemberExpr m => GenMember(m, ctx),
         CallExpr c => GenCall(c, ctx),
-        NewExpr n => IsClassType(n.TypeName) || IsFormType(n.TypeName)
+        NewExpr n => IsAdoType(n.TypeName)
+            ? $"new {AdoCsName(n.TypeName)}()"
+            : IsClassType(n.TypeName) || IsFormType(n.TypeName)
             ? $"new {n.TypeName}()"
             : throw new CompileException($"New {n.TypeName}: no such class module"),
         UnaryExpr u => GenUnary(u, ctx),
@@ -2639,6 +2725,15 @@ public sealed partial class CodeGen
                                 StringComparison.OrdinalIgnoreCase)))
                         return $"((I{impl}){GenExpr(m.Target, ctx)}).{m.Name}";
         }
+        // Parameterless .NET method without parentheses (VB6 allows
+        // Set rs = cmd.Execute): emit the call, not a property get.
+        if (DotNetTypeOfExpr(m.Target, ctx) is { } dotNetType &&
+            dotNetType.GetProperties().All(p =>
+                !string.Equals(p.Name, m.Name, StringComparison.OrdinalIgnoreCase)) &&
+            dotNetType.GetMethods().FirstOrDefault(mi =>
+                string.Equals(mi.Name, m.Name, StringComparison.OrdinalIgnoreCase) &&
+                mi.GetParameters().All(par => par.IsOptional)) is { } method)
+            return $"{DotNetCastCode(m.Target, ctx)}.{method.Name}()";
         return $"{DotNetCastCode(m.Target, ctx)}.{m.Name}";
     }
 
@@ -2870,6 +2965,12 @@ public sealed partial class CodeGen
         if (targetSym?.RefType is { } refType && refType.StartsWith("dotnet:"))
         {
             var dotNetType = ResolveDotNetType(refType["dotnet:".Length..]);
+            return GenDirectDotNetCall(dotNetType, targetCode, m.Name, c.Args, ctx,
+                isStatic: false, genericTypeArgs: null);
+        }
+        if (targetType.Kind == VbTypeKind.UserType && IsAdoType(targetType.Name))
+        {
+            var dotNetType = ResolveDotNetType(AdoCsName(targetType.Name!));
             return GenDirectDotNetCall(dotNetType, targetCode, m.Name, c.Args, ctx,
                 isStatic: false, genericTypeArgs: null);
         }
@@ -3288,6 +3389,18 @@ public sealed partial class CodeGen
             return $"({targetCode}.{propName} = {value})";
         }
         var method = SelectDotNetMethod(type, member, args, ctx, isStatic, genericTypeArgs);
+        if (method is null && !isStatic && args.Count > 0)
+        {
+            // Collection property called like VB6: rs.Fields("Name"),
+            // cn.Errors(0), cmd.Parameters("x") -> .Fields.Item("Name").
+            var collProp = type.GetProperties().FirstOrDefault(p =>
+                string.Equals(p.Name, member, StringComparison.OrdinalIgnoreCase));
+            if (collProp is not null &&
+                collProp.PropertyType.GetMethods().Any(mi =>
+                    string.Equals(mi.Name, "Item", StringComparison.OrdinalIgnoreCase)))
+                return $"{targetCode}.{collProp.Name}.Item({GenPlainArgs(
+                    new CallExpr(new NameExpr(member), args), ctx)})";
+        }
         if (method is null)
         {
             // Static/instance property get: DotNet.Call("System.Environment", "TickCount")
@@ -3513,6 +3626,10 @@ public sealed partial class CodeGen
         if (type.FullName is not null &&
             type.FullName.StartsWith("System.", StringComparison.Ordinal))
             return true;
+        // Built-in ADODB types live in VB7.Runtime.
+        if (type.FullName is not null &&
+            type.FullName.StartsWith("VB7.Ado.", StringComparison.Ordinal))
+            return true;
         // The project explicitly referenced this assembly: its types
         // are allowed, exactly like a VB6/Delphi reference.
         return ReferenceAssembliesLoaded().Any(a =>
@@ -3534,6 +3651,8 @@ public sealed partial class CodeGen
         }
         var direct = Type.GetType(name);
         if (direct is not null) return direct;
+        var runtimeType = typeof(VB7.VB).Assembly.GetType(name);
+        if (runtimeType is not null) return runtimeType;
         foreach (var assembly in ReferenceAssembliesLoaded())
         {
             try
@@ -3794,6 +3913,10 @@ public sealed partial class CodeGen
         if (t == typeof(float)) return VbType.Single;
         if (t == typeof(DateTime)) return VbType.Date;
         if (t == typeof(void)) return VbType.Void;
+        if (t.FullName is not null &&
+            t.FullName.StartsWith("VB7.Ado.", StringComparison.Ordinal))
+            return new VbType(VbTypeKind.UserType,
+                "ADODB." + t.Name);
         return VbType.Object;
     }
 

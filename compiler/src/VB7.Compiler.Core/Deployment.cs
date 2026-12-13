@@ -123,7 +123,11 @@ public static class DeploymentPublish
         // the same VB7.ProjectIcon/FormIcon resources the Roslyn
         // compile did, or form icons vanish in publish modes.
         IReadOnlyList<(string LogicalName, string FileName)>?
-            embeddedResources = null)
+            embeddedResources = null,
+        // ADODB project: add Microsoft.Data.SqlClient so publish
+        // copies it (and its dependencies) into bin/. Only then —
+        // non-database programs never carry it (~7.8MB measured).
+        bool usesAdo = false)
     {
         var extraReferences = string.Concat(
             (referenceAssemblyPaths ?? Array.Empty<string>()).Select(path =>
@@ -131,6 +135,9 @@ public static class DeploymentPublish
                 Escape(Path.GetFileNameWithoutExtension(path)) + "\">\n" +
                 "              <HintPath>" + Escape(path) + "</HintPath>\n" +
                 "            </Reference>"));
+        var adoPackage = usesAdo
+            ? "\n            <PackageReference Include=\"Microsoft.Data.SqlClient\" Version=\"6.1.0\" />"
+            : "";
         var extraResources = string.Concat(
             (embeddedResources ??
              Array.Empty<(string, string)>()).Select(resource =>
@@ -163,7 +170,7 @@ public static class DeploymentPublish
             </Reference>
             <Reference Include="VB7.WinForms">
               <HintPath>{Escape(winFormsDllPath)}</HintPath>
-            </Reference>{extraReferences}{extraResources}
+            </Reference>{extraReferences}{extraResources}{adoPackage}
           </ItemGroup>
         </Project>
         """;
@@ -177,7 +184,7 @@ public static class DeploymentPublish
     /// directly), so it is rejected here.</summary>
     public static IReadOnlyList<string> PublishArguments(
         DeploymentMode mode, string projectPath, string outputDirectory,
-        string runtimeId = "win-x64")
+        string runtimeId = "win-x64", bool usesAdo = false)
     {
         var args = new List<string>
         {
@@ -208,6 +215,12 @@ public static class DeploymentPublish
                 args.Add("true");
                 args.Add("-p:PublishSingleFile=true");
                 args.Add("-p:EnableCompressionInSingleFile=true");
+                break;
+            case DeploymentMode.FrameworkDependent when usesAdo:
+                // ADODB framework build: publish (framework-dependent)
+                // so the SqlClient package lands in bin/.
+                args.Add("--self-contained");
+                args.Add("false");
                 break;
             default:
                 throw new CompileException(

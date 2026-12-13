@@ -207,7 +207,8 @@ try
     if (!keepGenerated)
         BuildOutputLayout.RemoveStaleGeneratedSource(
             outDir, project.AssemblyName);
-    if (deploy != DeploymentMode.FrameworkDependent)
+    if (deploy != DeploymentMode.FrameworkDependent ||
+        (result.UsesAdo && winForms))
     {
         if (!winForms)
             throw new CompileException(
@@ -215,10 +216,13 @@ try
                 "(headless/.bas/.cls output is a plain dll).");
         await File.WriteAllTextAsync(csPath, result.GeneratedCSharp);
         Console.WriteLine($"generated: {csPath}");
+        if (result.UsesAdo)
+            Console.WriteLine("ado:       ADODB used; Microsoft.Data.SqlClient " +
+                              "package added to the publish project");
         await PublishDeployment(deploy, inputPath, project.AssemblyName,
             result.GeneratedCSharp, outDir, project.ReferenceAssemblies,
             effectiveVersion, exeFileName, exeIcon,
-            result.IconResources, runtimeId);
+            result.IconResources, runtimeId, result.UsesAdo);
         Console.WriteLine($"icon:      {exeIconSource}");
         await PersistIncrementedVersion(inputPath, project, version);
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
@@ -281,6 +285,9 @@ try
     {
         Console.WriteLine($"compiled:  {dllPath}  {dllBytes.Length:N0} bytes");
         Console.WriteLine($"runtime:   {runtimeDest}  {new FileInfo(runtimeDest).Length:N0} bytes");
+        if (result.UsesAdo)
+            Console.WriteLine("ado:       ADODB used; Microsoft.Data.SqlClient.dll " +
+                              "(+ dependencies) must sit beside the program");
         Console.WriteLine($"run:       dotnet {dllPath}");
     }
     await PersistIncrementedVersion(inputPath, project, version);
@@ -562,7 +569,7 @@ static async Task PublishDeployment(DeploymentMode deploy,
     string outDir, IReadOnlyList<string> referenceAssemblies,
     VersionInfo version, string exeFileName, byte[]? exeIcon,
     IReadOnlyDictionary<string, byte[]>? iconResources,
-    string runtimeId = "win-x64")
+    string runtimeId = "win-x64", bool usesAdo = false)
 {
     var dotnet = FindDotnet()
         ?? throw new CompileException(
@@ -598,7 +605,7 @@ static async Task PublishDeployment(DeploymentMode deploy,
         await File.WriteAllTextAsync(projectPath,
             DeploymentPublish.ProjectXml(
                 assemblyName, runtimeDll, winFormsDll,
-                referenceAssemblies, runtimeId, embedded));
+                referenceAssemblies, runtimeId, embedded, usesAdo));
 
         var start = new ProcessStartInfo(dotnet)
         {
@@ -608,7 +615,7 @@ static async Task PublishDeployment(DeploymentMode deploy,
             CreateNoWindow = true,
         };
         foreach (var argument in DeploymentPublish.PublishArguments(
-                     deploy, projectPath, publishDir, runtimeId))
+                     deploy, projectPath, publishDir, runtimeId, usesAdo))
             start.ArgumentList.Add(argument);
         using var process = Process.Start(start)
             ?? throw new CompileException($"Could not start {dotnet}");

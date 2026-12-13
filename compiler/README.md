@@ -32,6 +32,8 @@ src/VB7.Compiler.Core/  파서(기존 ANTLR 재사용) → AST → 의미 분석
                           IDE/디자이너 ApplicationIcon용 .ico를
                           중간 폴더에 생성)
 src/vb7c/               커맨드 라인 도구 (.bas/.cls/.frm/.vbp)
+src/VB7.TypeLibHelper/  OCX 타입 라이브러리 리더 자식 프로세스
+                        (OCX 비트수로 실행, 모델 JSON 반환)
 src/VB7.Designer.Core/  디자이너 코어 (헤드리스, WinForms 의존 없음:
                         세션/선택/팔레트/스냅/속성 편집/핸들러 스텁/
                         vb7c 컴파일 명령 구성, Linux에서 테스트 가능)
@@ -110,13 +112,64 @@ dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculato
 `InitializeComponent`는 .frm 값을 그대로 대입한다 (좌표는
 twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
 
+## ADO 데이터베이스 (ADODB, MS-SQL)
+
+참조 추가 없이 VB6식 ADO를 그대로 쓴다 (`adOpenStatic` 등 ADO
+상수도 내장):
+
+```vb
+Dim cn As New ADODB.Connection
+cn.Open "Provider=SQLOLEDB;Data Source=.;Initial Catalog=pubs;" & _
+        "Integrated Security=SSPI"
+Dim rs As New ADODB.Recordset
+rs.Open "SELECT * FROM authors", cn, adOpenStatic, adLockOptimistic
+Do While Not rs.EOF
+    Debug.Print rs.Fields("au_lname").Value
+    rs.MoveNext
+Loop
+rs.AddNew
+rs.Fields("au_lname").Value = "Newman"
+rs.Update
+Set DataGrid1.DataSource = rs
+```
+
+- Connection: `Open`(연결 문자열 번역: Provider=SQLOLEDB 제거,
+  Data Source→Server, Initial Catalog→Database, SSPI→통합 인증,
+  ADO 기본값대로 Encrypt=False), `Execute`→Recordset, `Close`,
+  `State`, `BeginTrans`/`CommitTrans`/`RollbackTrans`, `Errors`.
+- Recordset: `Open(sql, cn, cursorType, lockType)`, `EOF`/`BOF`,
+  `MoveNext`/`MovePrevious`/`MoveFirst`/`MoveLast`/`Move`,
+  `Fields(이름/번호).Value`, `RecordCount`, `AbsolutePosition`,
+  `AddNew`/`Update`/`CancelUpdate`/`Delete`, `Requery`, `Close`,
+  `GetString`. 결과 전체를 메모리에 올리는 클라이언트 커서라
+  커서 종류와 무관하게 뒤로 이동/개수가 정확하다. 편집은
+  SELECT의 FROM 테이블로 INSERT/UPDATE/DELETE를 생성한다
+  (조인/서브쿼리는 수정 불가 오류; UPDATE/DELETE의 WHERE는
+  원래 행 전체 값 비교 — 낙관적 동시성).
+- Command/Parameters: `CommandText`, `CreateParameter`,
+  `Parameters.Append`, `?` 자리표시자, `adCmdStoredProc`
+  (프로시저 이름 + 이름 바인딩), `Execute`.
+- 백엔드는 Microsoft.Data.SqlClient. VB7.Runtime에는 컴파일
+  참조가 없고 실행 시 bin 폴더에서 로드한다. ADODB를 쓴
+  프로젝트만 Make가 생성 publish 프로젝트에 SqlClient NuGet
+  패키지를 추가해 bin에 함께 넣는다 (프레임워크 모드 포함;
+  측정 +약 6.2MB/30파일, `DEPLOYMENT.md`). DB를 안 쓰는
+  프로그램은 크기가 변하지 않는다.
+- 오류는 ADO 번호로 `Err.Number`에 온다 (SQL 오류
+  -2147217900, 필드 없음 -2146825023 등), `cn.Errors`에도 쌓인다.
+- 한계: `Execute`의 RecordsAffected ByRef 인자, 비동기,
+  `Filter`/`Sort`, DataGrid 편집의 Recordset 반영(스냅샷 바인딩),
+  ODBC DSN/Access 등 MS-SQL 외 공급자는 미지원.
+- 샘플: `samples/11-Database` (pubs authors). 실제 MS-SQL
+  검증은 `WINDOWS-CHECKLIST.md` 항목.
+
 ## 합격 검사
 
 ```bash
 ./run-conformance.sh
 ```
 
-- 적합성 254/254 (언어 코어 + 오류 처리/파일/클래스/DotNet +
+- 적합성 263/263 (언어 코어 + 오류 처리/파일/클래스/DotNet + ADO 9케이스 +
   인터프리터 스펙 이식 1차 Phase3 58케이스(Operator 99행 +
   BuiltInFunctions 110행 묶음) + 2차 Phase4 88케이스(언어·.NET
   나머지 행 + Null 산술 전파/오류 94)). 스펙 522행 대비 커버리지는
@@ -129,7 +182,7 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   VB7.WinForms에 대해 컴파일, 타입 있는 속성/메서드/이벤트 연결,
   .frx 속성 가방/OleObjectBlob, PE 비트수 + win-x86/win-x64 결정,
   혼합 비트수 오류, 모델 없을 때 플레이스홀더+경고).
-- DesignerCheck 44/44: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+- DesignerCheck 45/45: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
@@ -153,7 +206,7 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다.
-- IdeCheck 57/57: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+- IdeCheck 72/72: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
@@ -512,7 +565,14 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   허용 목록은 `System.*` + 명시적으로 참조한 어셈블리의 타입이다.
   Make 시 참조 dll이 `bin/`에 함께 복사된다.
 - OCX/COM **실제 ActiveX 호스팅** (2026-12-13): 참조한 .ocx의
-  타입 라이브러리를 Windows에서 COM ITypeLib API로 직접 읽어
+  타입 라이브러리는 **절대 IDE 프로세스 안에서 읽지 않는다**.
+  32비트 Farpoint Spread 8.0 (OLEDB) OCX를 64비트 IDE에서
+  선택하자 회복 불가능한 `ExecutionEngineException`으로 IDE가
+  죽은 사고(2026-12-13) 이후, PE 헤더로 비트수를 먼저 확인하고
+  타입 라이브러리는 OCX와 같은 비트수로 실행되는
+  `VB7.TypeLibHelper` 자식 프로세스가 COM ITypeLib API로 읽어
+  모델을 JSON으로 돌려준다. 헬퍼가 죽어도 IDE는 이유를 표시하고
+  살아남는다(플레이스홀더). 인프로세스 폴백은 없다. 그 모델로
   (AxImp/tlbimp 상호운용 어셈블리 없음) coclass/기본 인터페이스
   속성·메서드/이벤트 인터페이스를 모델로 만들고, 컨트롤마다
   `Ax<이름>` 래퍼 C#를 생성해 obj/의 생성 코드에 함께 넣는다
@@ -542,10 +602,16 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   32+64 혼합은 명확한 컴파일 오류다. 비트수를 알 수 없으면
   32비트로 가정하고 그 사실을 빌드 출력에 적는다. 디자이너는
   IDE 프로세스 비트수가 OCX와 맞을 때만 실제 컨트롤을 그리고,
-  아니면 이유와 안내 배너가 있는 플레이스홀더를 그린다
-  (32비트 OCX 작업에는 IDE를 win-x86으로 퍼블리시/실행 권장.
-  64비트 커스텀 .NET 컨트롤은 64비트 IDE에서 그대로 동작한다.
-  VB7이 IDE 비트수를 몰래 바꾸지 않는다). framework Make에
+  아니면 이유와 안내 배너가 있는 플레이스홀더를 그린다.
+  **32비트 OCX 사용법 (대부분의 OCX가 32비트다)**: 릴리스
+  패키지는 `win-x64/`와 `win-x86/` IDE를 둘 다 담는다. 32비트
+  OCX 프로젝트를 x64 IDE에서 열면 같은 프로젝트를 **win-x86
+  IDE로 다시 열지** 한 번 물어보고(Project 메뉴에서도 수동
+  실행 가능), 소스 트리에서는 x86 IDE를 먼저 publish한 뒤
+  다시 연다. 만든 exe는 win-x86이고, 대상 PC에는 32비트
+  .NET 10 Desktop Runtime + OCX 등록(regsvr32, 32비트 OCX는
+  SysWOW64의 regsvr32)이 필요하다. 64비트 커스텀 .NET 컨트롤은
+  64비트 IDE에서 그대로 동작한다. framework Make에
   win-x86 apphost 팩이 없으면 `dotnet publish -r win-x86`을 한 번
   돌려 NuGet 캐시에 받으라는 명확한 오류가 난다
   (`VB7_APPHOST_X86`로 템플릿 직접 지정도 가능).
