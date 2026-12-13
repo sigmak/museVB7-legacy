@@ -704,6 +704,10 @@ public sealed class DesignCanvas : Panel
                 .BeginInit();
             // Design mode ambient: the OCX must know it is being
             // designed (UserMode = False), like VB6.
+            // Unknown/extender design-time properties are logged
+            // and skipped by the host, never activation failures.
+            host.OcxDiagnostic += line =>
+                LogOcxOnce(control.Name + "\n" + line, line);
             host.AmbientUserMode = false;
             host.AmbientDisplayName = control.Name;
             // Do NOT force creation here: the host is not sited yet
@@ -826,32 +830,39 @@ public sealed class DesignCanvas : Panel
                 property.Value is FrmValue.FrxReference)
                 continue;
             var descriptor = model.CoClass.FindProperty(property.Name);
-            if (descriptor is null)
+            var writable = descriptor is { IsIndexed: false } &&
+                (descriptor.CanPut || descriptor.CanPutRef);
+            // Extender properties (Height/Width/Left/Top/Visible/
+            // TabIndex/Tag/Name/Container/...) belong to the
+            // container, not the OCX: bounds come from the model
+            // (GetBounds), the rest is inspector/model state.
+            // Forwarding them via IDispatch made fpSpread fail
+            // activation with DISP_E_UNKNOWNNAME (2026-12-14) —
+            // VB6/VS never send them to the control.
+            switch (AxExtender.Route(property.Name, writable))
             {
-                // Not in the model: apply late-bound by name.
-                object? raw = property.Value switch
-                {
-                    FrmValue.String text => text.Value,
-                    FrmValue.Number number => number.Value,
-                    _ => null,
-                };
-                if (raw is not null)
-                    try { host.SetMember(property.Name, raw); }
-                    catch (Exception ex) when (
-                        ex is InvalidOperationException or
-                        System.Runtime.InteropServices.COMException)
-                    {
-                    }
-                continue;
+                case AxPropertyRoute.Host:
+                case AxPropertyRoute.Skip:
+                    continue;
+                case AxPropertyRoute.HostAndOcxTry:
+                    // BackColor/ForeColor applied after the loop
+                    // through the host (which forwards if present);
+                    // Caption/MousePointer try-forward here.
+                    if (property.Name.Equals("Caption",
+                            StringComparison.OrdinalIgnoreCase))
+                        host.Caption =
+                            control.GetString("Caption") ?? "";
+                    else if (property.Name.Equals("MousePointer",
+                                 StringComparison.OrdinalIgnoreCase) &&
+                             control.GetInt("MousePointer") is { } mp)
+                        host.MousePointer = mp;
+                    continue;
             }
-            if (descriptor.IsIndexed ||
-                !(descriptor.CanPut || descriptor.CanPutRef))
-                continue;
             object? value = property.Value switch
             {
                 FrmValue.String text => text.Value,
-                FrmValue.Number number => descriptor.Type.Kind ==
-                    AxVarType.Boolean
+                FrmValue.Number number => descriptor is not null &&
+                    descriptor.Type.Kind == AxVarType.Boolean
                     ? number.Value != 0
                     : number.Value,
                 _ => null,
@@ -859,16 +870,23 @@ public sealed class DesignCanvas : Panel
             if (value is null) continue;
             try
             {
-                host.SetOcxProperty(descriptor.Name,
-                    descriptor.DispId, value,
-                    (int)descriptor.Type.Kind);
+                if (writable)
+                    host.SetOcxProperty(descriptor!.Name,
+                        descriptor.DispId, value,
+                        (int)descriptor.Type.Kind);
+                else
+                    // Unknown to the type library: late-bound try;
+                    // a missing member is logged + skipped by the
+                    // host, never an activation failure.
+                    host.TrySetMember(property.Name, value);
             }
             catch (Exception ex) when (ex is InvalidOperationException
                                            or System.Runtime
                                                .InteropServices
                                                .COMException)
             {
-                // Design-time only.
+                // Design-time only; queued sets are guarded in
+                // VbAxHost.FlushQueue the same way.
             }
         }
         if (control.GetInt("BackColor") is { } back)

@@ -1539,7 +1539,7 @@ public sealed partial class CodeGen
                             $"{StrLit(control.GetString(name) ?? "")};");
                     else
                         sb.AppendLine(pad +
-                            $"{target}.SetMember(\"Text\", " +
+                            $"{target}.TrySetMember(\"Text\", " +
                             $"{StrLit(control.GetString(name) ?? "")}); " +
                             "// late-bound (not in type library)");
                     break;
@@ -1555,10 +1555,37 @@ public sealed partial class CodeGen
                 case "index":
                 case "vb7dock": case "vb7anchors": case "dock":
                     break; // Dock/Anchor emitted after the loop
+                case "name":
+                    sb.AppendLine(pad + $"{target}.Name = " +
+                        $"{StrLit(control.GetString(name) ?? control.Name)};");
+                    break;
+                case "helpcontextid":
+                    sb.AppendLine(pad +
+                        $"{target}.HelpContextID = {control.GetInt(name)};");
+                    break;
+                case "dragmode":
+                    sb.AppendLine(pad +
+                        $"{target}.DragMode = {control.GetInt(name)};");
+                    break;
+                case "whatsthishelpid":
+                    sb.AppendLine(pad + $"{target}.WhatsThisHelpID = " +
+                        $"{BoolLit(control.GetBool(name))};");
+                    break;
+                case "container": case "parent":
+                    // Container extender: parenting comes from the
+                    // .frm nesting, never dispatched to the OCX.
+                    break;
                 default:
                 {
                     var descriptor = model?.CoClass.FindProperty(name);
-                    if (descriptor is { CanPut: true } or
+                    if (AxExtender.IsHostOnly(name))
+                    {
+                        sb.AppendLine(pad +
+                            $"{target}.TrySetMember({StrLit(name)}, " +
+                            $"{FrmValueLiteral(property)}); " +
+                            "// extender: host, never dispatched");
+                    }
+                    else if (descriptor is { CanPut: true } or
                         { CanPutRef: true } &&
                         !descriptor.IsIndexed &&
                         OcxLiteral(model!.Value.Library, descriptor,
@@ -1573,9 +1600,9 @@ public sealed partial class CodeGen
                         // the model (or value kind untyped): set it
                         // late-bound by name — never dropped.
                         sb.AppendLine(pad +
-                            $"{target}.SetMember({StrLit(name)}, " +
+                            $"{target}.TrySetMember({StrLit(name)}, " +
                             $"{FrmValueLiteral(property)}); " +
-                            "// late-bound");
+                            "// late-bound; missing member logged+skipped");
                     }
                     else
                         Unmapped(sb, pad, control, property);
@@ -1612,12 +1639,21 @@ public sealed partial class CodeGen
                 foreach (var (entryName, entryValue) in bag.Entries)
                 {
                     var descriptor = coclass.FindProperty(entryName);
+                    if (AxExtender.Route(entryName,
+                            descriptor is not null) !=
+                        AxPropertyRoute.Ocx)
+                    {
+                        if (BagRawLiteral(entryValue) is { } raw0)
+                            sb.AppendLine(pad +
+                                $"{target}.TrySetMember({StrLit(entryName)}, {raw0}); // .frx property bag, extender/unknown");
+                        continue;
+                    }
                     if (descriptor is null || descriptor.IsIndexed ||
                         !(descriptor.CanPut || descriptor.CanPutRef))
                     {
                         if (BagRawLiteral(entryValue) is { } raw)
                             sb.AppendLine(pad +
-                                $"{target}.SetMember({StrLit(entryName)}, {raw}); // .frx property bag, late-bound");
+                                $"{target}.TrySetMember({StrLit(entryName)}, {raw}); // .frx property bag, late-bound");
                         continue;
                     }
                     if (BagLiteral(descriptor, entryValue) is { } literal)
@@ -1625,7 +1661,7 @@ public sealed partial class CodeGen
                             $"{target}.{AxWrapperGenerator.SanitizeIdentifier(descriptor.Name)} = {literal}; // .frx property bag");
                     else if (BagRawLiteral(entryValue) is { } raw2)
                         sb.AppendLine(pad +
-                            $"{target}.SetMember({StrLit(entryName)}, {raw2}); // .frx property bag, late-bound");
+                            $"{target}.TrySetMember({StrLit(entryName)}, {raw2}); // .frx property bag, late-bound");
                 }
             }
             else if (property.Name.Equals("OleObjectBlob",

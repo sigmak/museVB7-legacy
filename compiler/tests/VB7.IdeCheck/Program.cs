@@ -4667,6 +4667,88 @@ Check("ComBuffers: name/dispid/pointer/byte buffer round-trips", () =>
     }
 });
 
+// 2026-12-14 user test: fpSpread hosted for real in the x86 IDE,
+// then activation "failed" — Height was forwarded to the OCX via
+// IDispatch and DISP_E_UNKNOWNNAME was treated as fatal. Height &
+// friends are container extender properties (VB6/VS provide them;
+// the OCX has no such member). Routing table + unknown-member
+// classification are pure logic, headless-tested here; designer/
+// codegen/host all consult AxExtender.
+Check("ocx extender: routing table + unknown-member skip", () =>
+{
+    foreach (var name in new[]
+             {
+                 "Height", "Width", "Left", "Top", "Visible",
+                 "Enabled", "TabIndex", "TabStop", "Tag", "Name",
+                 "Index", "Container", "Parent", "ToolTipText",
+                 "HelpContextID", "WhatsThisHelpID", "DragMode",
+                 "Dock", "Anchor",
+             })
+    {
+        // Extender wins even when the type library declares a
+        // stock property of the same name (fpSpread Height).
+        Assert(AxExtender.Route(name, inTypeLib: true) ==
+               AxPropertyRoute.Host, name + " routes to host");
+        Assert(AxExtender.Route(name, inTypeLib: false) ==
+               AxPropertyRoute.Host, name + " routes to host (no TL)");
+        Assert(AxWrapperGenerator.IsExtenderMember(name),
+            name + " not regenerated as dispatch member");
+    }
+    foreach (var name in new[]
+             { "BackColor", "ForeColor", "MousePointer", "Caption" })
+        Assert(AxExtender.Route(name, inTypeLib: false) ==
+               AxPropertyRoute.HostAndOcxTry,
+            name + " host + try-forward");
+    Assert(AxExtender.Route("MaxCols", inTypeLib: true) ==
+           AxPropertyRoute.Ocx, "real TL member dispatches");
+    Assert(AxExtender.Route("FutureProperty", inTypeLib: false) ==
+           AxPropertyRoute.LateBoundTry,
+        "unknown property is late-bound try, log+skip on missing");
+    foreach (var name in new[]
+             { "_ExtentX", "_ExtentY", "_Version", "_StockProps",
+               "VB7Dock", "VB7Anchors" })
+        Assert(AxExtender.Route(name, inTypeLib: false) ==
+               AxPropertyRoute.Skip, name + " persistence skipped");
+    // Unknown-member failures are skippable, others are not.
+    Assert(AxExtender.IsUnknownMemberFailure(
+        unchecked((int)0x80020006), null), "DISP_E_UNKNOWNNAME");
+    Assert(AxExtender.IsUnknownMemberFailure(
+        unchecked((int)0x80020003), null), "DISP_E_MEMBERNOTFOUND");
+    Assert(AxExtender.IsUnknownMemberFailure(null,
+        "FPUSpreadADO.fpSpread has no member 'Height' " +
+        "(GetIDsOfNames HRESULT 0x80020006; VB6 error 438)"),
+        "fpSpread Height message classified skippable");
+    Assert(!AxExtender.IsUnknownMemberFailure(
+        unchecked((int)0x80040112), "CLASS_E_NOTLICENSED"),
+        "license failure is NOT skipped");
+    Assert(!AxExtender.IsUnknownMemberFailure(null,
+        "some other failure"), "generic failure not skipped");
+    // A type library that declares stock Height/Container still
+    // gets no dispatch facade for them; MaxCols does.
+    var library = new AxTypeLibrary(
+        "FPSpreadADO", Guid.NewGuid(), "8.0", "FPSPRU80.ocx",
+        AxBitness.X86,
+        new[]
+        {
+            new AxCoClass("fpSpread", Guid.NewGuid(),
+                ProgId: "FPSpreadADO.fpSpread",
+                Properties: new[]
+                {
+                    new AxProperty("Height", -1, AxType.Long),
+                    new AxProperty("Container", -2,
+                        new AxType(AxVarType.Dispatch, "Container")),
+                    new AxProperty("MaxCols", 1, AxType.Long),
+                }),
+        });
+    var wrapper = AxWrapperGenerator.Generate(
+        library, library.Classes[0]);
+    Assert(wrapper.Contains("public int MaxCols"),
+        "real member generated");
+    Assert(!wrapper.Contains("\"Height\"") &&
+           !wrapper.Contains("\"Container\""),
+        "extender members never dispatched in facade");
+});
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;
 

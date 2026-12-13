@@ -266,6 +266,18 @@ SysWOW64의 regsvr32). 32비트 .NET 10 Desktop Runtime을
       같은 방식으로 교체). x86 IDE에서 fpSpread가 있는
       프로젝트를 열면 죽지 않고 실제 Spread가 그려지며,
       큐에 쌓인 디자인 타임 속성(위치/크기 등)이 적용된다
+- [ ] **fpSpread extender 속성** (2026-12-14 재확인: 실제
+      호스팅은 시작됐지만 "FPUSpreadADO.fpSpread has no member
+      'Height' (0x80020006)"로 활성화 실패 처리되던 문제 수정 —
+      Height/Width/Left/Top/Visible/TabIndex/Tag/Name/Container
+      등은 컨테이너가 제공하는 extender 속성이라 OCX에
+      IDispatch로 보내면 안 된다. VB6/VS도 컨테이너에서
+      처리한다). x86 IDE에서 fpSpread 폼을 열면 실제 Spread가
+      .frm의 위치/크기대로 그려지고, 코드에서
+      `fpSpread1.Height = 2400`, `fpSpread1.Visible = False`가
+      호스트 bounds(twips)/Visible로 동작한다. 타입 라이브러리에
+      없는 .frm 속성은 Output에 "has no member … skipped" 로그만
+      남고 활성화는 실패하지 않는다
 - [ ] Object Inspector에 타입 라이브러리의 속성(Rows/Cols 등)이
       OCX 카테고리로 뜨고, Rows를 바꾸면 캔버스의 실제 그리드
       행 수가 바뀐다. BackColor는 색상 선택, Font는 폰트

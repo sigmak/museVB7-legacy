@@ -865,6 +865,9 @@ Check("full-feature: OCX enum/constants/hidden/com-class/late-bound", () =>
               Left = 120
               Top = 120
               Width = 4000
+              TabIndex = 3
+              Visible = -1
+              Tag = "grid"
               MaxCols = 10
               ScrollBars = 3
               FutureProperty = 42
@@ -877,6 +880,10 @@ Check("full-feature: OCX enum/constants/hidden/com-class/late-bound", () =>
             spr.Text = "hello"
             spr.SecretMode = 1
             spr.SetText 1, 1
+            spr.Height = 2400
+            spr.Width = spr.Width + 120
+            spr.Visible = False
+            Debug.Print spr.Height
             Debug.Print SpreadMaxCols
             Debug.Print ScrollBarsBoth
             Debug.Print SpreadLib.ScrollBarsVertical
@@ -899,7 +906,16 @@ Check("full-feature: OCX enum/constants/hidden/com-class/late-bound", () =>
         "ScrollBarsBoth = 3",
         "spr.MaxCols = 10;",
         "ScrollBarsSettings.ScrollBarsBoth",
-        "spr.SetMember(\"FutureProperty\", 42)",
+        // Extender .frm properties go to the host (twips), never
+        // dispatched; unknown ones are log-and-skip TrySetMember.
+        "spr.Height = 2000;",
+        "spr.Width = 4000;",
+        "spr.TabIndex = 3;",
+        "spr.Visible = true;",
+        "spr.Tag = \"grid\";",
+        "spr.TrySetMember(\"FutureProperty\", 42)",
+        // Code access to extender members uses host bounds.
+        "spr.Height =",
         "SecretMode",
         "Constants.SpreadMaxCols",
         "Constants.ScrollBarsBoth",
@@ -911,6 +927,12 @@ Check("full-feature: OCX enum/constants/hidden/com-class/late-bound", () =>
             $"generated C# should contain: {text}");
     Assert(!cs.Contains("(not mapped)"),
         "no not-mapped comments for reference control members");
+    Assert(cs.Split("spr.Height =").Length >= 3,
+        ".frm Height and code spr.Height both assign host bounds");
+    Assert(!cs.Contains("SetMember(\"Height\"") &&
+           !cs.Contains("TrySetMember(\"Height\"") &&
+           !cs.Contains("SetOcxProperty(\"Height\""),
+        "Height is never dispatched to the OCX");
 });
 
 Console.WriteLine(failures == 0
