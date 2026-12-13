@@ -477,6 +477,7 @@ internal sealed class MainForm : Form
                 if (SelectedDocument() is { } doc) SetAsStartup(doc);
             }),
             new ToolStripSeparator(),
+            Item("Add Reference…", (_, _) => AddReference()),
             Item("Project Properties…", (_, _) => ProjectProperties()),
         });
 
@@ -821,6 +822,18 @@ internal sealed class MainForm : Form
             SetStatus("Open a form in Design view to add controls.");
     }
 
+    private void AddReference()
+    {
+        if (_project is null)
+        {
+            SetStatus("Open or create a project first.");
+            return;
+        }
+        using var dialog = new AddReferenceDialog(_project);
+        dialog.ShowDialog(this);
+        RefreshAll();
+    }
+
     private void FlushAllViews()
     {
         foreach (var view in _views.Values) view.FlushCode();
@@ -843,6 +856,10 @@ internal sealed class MainForm : Form
         }
         var signature = _project.Project.Name + "|" +
             _project.Project.Startup + "|" +
+            string.Join("|", _project.Project.References.Select(r =>
+                r.Identity)) + "|" +
+            string.Join("|", _project.Project.ToolboxControls.Select(e =>
+                e.AssemblyPath + ";" + e.FullTypeName)) + "|" +
             string.Join("|", _project.Documents.Select(d =>
                 $"{d.Item.Kind}:{d.Item.Name}:" +
                 $"{(d.IsDirty || ViewDirty(d) ? "*" : "")}:" +
@@ -898,6 +915,25 @@ internal sealed class MainForm : Form
                 }
                 root.Nodes.Add(group);
             }
+            var referencesNode = new TreeNode("References")
+            {
+                Tag = "references",
+            };
+            foreach (var reference in _project.Project.References)
+            {
+                var exists = reference.FileExists(
+                    _project.ProjectDirectory);
+                referencesNode.Nodes.Add(new TreeNode(
+                    reference.Name +
+                    (exists ? "" : "  (missing)"))
+                {
+                    Tag = reference,
+                    ToolTipText = $"{reference.Kind}: {reference.Path}" +
+                        (reference.Guid is null
+                            ? "" : $"\n{reference.Guid} {reference.Version}"),
+                });
+            }
+            root.Nodes.Add(referencesNode);
             _explorer.ExpandAll();
         }
         finally
@@ -972,6 +1008,19 @@ internal sealed class MainForm : Form
                 _explorerMenu.Items.Add(Item($"Add {kind}…",
                     (_, _) => AddItem(kind)));
                 break;
+            case ProjectReference reference:
+                _explorerMenu.Items.Add(Item("Remove Reference",
+                    (_, _) =>
+                    {
+                        _project?.RemoveReference(reference);
+                    }));
+                _explorerMenu.Items.Add(Item("Add Reference…",
+                    (_, _) => AddReference()));
+                break;
+            case "references":
+                _explorerMenu.Items.Add(Item("Add Reference…",
+                    (_, _) => AddReference()));
+                break;
             default:
                 _explorerMenu.Items.Add(Item("Add Form…",
                     (_, _) => AddItem(ProjectItemKind.Form)));
@@ -980,6 +1029,8 @@ internal sealed class MainForm : Form
                 _explorerMenu.Items.Add(Item("Add Class…",
                     (_, _) => AddItem(ProjectItemKind.Class)));
                 _explorerMenu.Items.Add(new ToolStripSeparator());
+                _explorerMenu.Items.Add(Item("Add Reference…",
+                    (_, _) => AddReference()));
                 _explorerMenu.Items.Add(Item("Project Properties…",
                     (_, _) => ProjectProperties()));
                 break;
@@ -1623,6 +1674,8 @@ internal sealed class MainForm : Form
                 CloseView(view);
         }
         foreach (var view in _views.Values) view.RefreshTitle();
+        _palette.SetCustomItems(_project?.CustomPaletteItems() ??
+                                Array.Empty<PaletteItem>());
         RefreshExplorer();
         Text = _project is null
             ? "VB7 IDE"

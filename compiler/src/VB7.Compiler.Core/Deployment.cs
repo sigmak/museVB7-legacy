@@ -113,7 +113,16 @@ public static class DeploymentPublish
     /// VB6 variables etc.) must not reach the IDE error list.
     /// </summary>
     public static string ProjectXml(string assemblyName,
-        string runtimeDllPath, string winFormsDllPath) => $"""
+        string runtimeDllPath, string winFormsDllPath,
+        IReadOnlyList<string>? referenceAssemblyPaths = null)
+    {
+        var extraReferences = string.Concat(
+            (referenceAssemblyPaths ?? Array.Empty<string>()).Select(path =>
+                "\n            <Reference Include=\"" +
+                Escape(Path.GetFileNameWithoutExtension(path)) + "\">\n" +
+                "              <HintPath>" + Escape(path) + "</HintPath>\n" +
+                "            </Reference>"));
+        return $"""
         <Project Sdk="Microsoft.NET.Sdk">
           <PropertyGroup>
             <OutputType>WinExe</OutputType>
@@ -138,10 +147,11 @@ public static class DeploymentPublish
             </Reference>
             <Reference Include="VB7.WinForms">
               <HintPath>{Escape(winFormsDllPath)}</HintPath>
-            </Reference>
+            </Reference>{extraReferences}
           </ItemGroup>
         </Project>
         """;
+    }
 
     private static string Escape(string value) => value
         .Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");

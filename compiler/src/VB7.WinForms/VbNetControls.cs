@@ -456,3 +456,55 @@ public class VbFontDialog
         remove => _dialog.HelpRequest -= value;
     }
 }
+
+/// <summary>
+/// Placeholder for an OCX/COM control (external references,
+/// 2026-12-13). VB7 does not host real ActiveX controls yet — that
+/// needs Windows, a registered OCX, and AxHost interop generation
+/// (AxImp/tlbimp). Until then an OCX control on a form compiles and
+/// renders as this clearly-labeled placeholder: geometry/Caption/
+/// common properties work in VB6 units (twips/OLE), common events
+/// (Click etc.) fire, and OCX-specific properties/events are
+/// reported as not-mapped comments in the generated code instead of
+/// silently pretending to work.
+/// </summary>
+public class VbOcxPlaceholder : Panel, IVbControl
+{
+    public VbOcxPlaceholder()
+    {
+        BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
+        base.BackColor = SystemColors.ControlLight;
+    }
+
+    public int Index { get; set; } = -1;
+
+    /// <summary>Original OCX type name, e.g.
+    /// "MSFlexGridLib.MSFlexGrid" (set by generated code).</summary>
+    public string OcxTypeName { get; set; } = "";
+
+    public string Caption { get => Text ?? ""; set => Text = value; }
+    public new int Left { get => VbConvert.PxToTwips(base.Left); set => base.Left = VbConvert.TwipsToPx(value); }
+    public new int Top { get => VbConvert.PxToTwips(base.Top); set => base.Top = VbConvert.TwipsToPx(value); }
+    public new int Width { get => VbConvert.PxToTwips(base.Width); set => base.Width = VbConvert.TwipsToPx(value); }
+    public new int Height { get => VbConvert.PxToTwips(base.Height); set => base.Height = VbConvert.TwipsToPx(value); }
+    public new int BackColor { get => VbConvert.ToOle(base.BackColor); set => base.BackColor = VbConvert.FromOle(value); }
+    public new int ForeColor { get => VbConvert.ToOle(base.ForeColor); set => base.ForeColor = VbConvert.FromOle(value); }
+    private int __mousePointer;
+    public int MousePointer { get => __mousePointer; set { __mousePointer = value; Cursor = VbConvert.MousePointerToCursor(value); } }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var label = (Name.Length > 0 ? Name + "\n" : "") +
+                    (OcxTypeName.Length > 0 ? OcxTypeName : "OCX") +
+                    "\n(OCX placeholder)";
+        TextRenderer.DrawText(e.Graphics, label, Font, ClientRectangle,
+            SystemColors.GrayText,
+            TextFormatFlags.HorizontalCenter |
+            TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+    }
+
+    public void SetFocus() => Focus();
+    public new void Move(params object?[] args) => VbMove.Apply(this, args);
+    public void ZOrder(params object?[] args) => VbMove.ZOrder(this, args);
+}

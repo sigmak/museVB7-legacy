@@ -419,7 +419,9 @@ public sealed class ObjectInspector : Panel
             _session?.PrimarySelection is not { } control ||
             _propertyGrid.Rows[e.RowIndex].Tag is not string name)
             return;
-        var descriptor = ControlCatalog.FindProperty(control.ShortType, name);
+        var descriptor = _session.PropertyDescriptorsFor(control)
+            .FirstOrDefault(d => d.Name.Equals(name,
+                StringComparison.OrdinalIgnoreCase));
         if (descriptor?.Kind != PropertyKind.Color ||
             control.GetInt(name) is not { } ole)
             return;
@@ -471,7 +473,9 @@ public sealed class ObjectInspector : Panel
         if (control is null) return;
         var row = _propertyGrid.Rows[e.RowIndex];
         if (row.Tag is not string name) return;
-        var descriptor = ControlCatalog.FindProperty(control.ShortType, name);
+        var descriptor = _session.PropertyDescriptorsFor(control)
+            .FirstOrDefault(d => d.Name.Equals(name,
+                StringComparison.OrdinalIgnoreCase));
         if (descriptor?.Kind == PropertyKind.Color)
         {
             using var dialog = new ColorDialog { FullOpen = true };

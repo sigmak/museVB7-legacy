@@ -155,6 +155,7 @@ public sealed class ProjectSession
                 missing[0].path);
         foreach (var item in project.Items)
             session._documents.Add(session.LoadDocument(item));
+        session.SyncCustomControls();
         // Syncing a form's real name into Item.Name (LoadDocument)
         // must not dirty the project: the .vbp stores only the file.
         session._savedProjectText = project.Serialize();
@@ -444,6 +445,180 @@ public sealed class ProjectSession
         if (!Project.AutoIncrementVersion) return;
         Project.IncrementRevision();
         SaveProject();
+    }
+
+    // ---- external references (DLL/OCX, 2026-12-13) ---------------------------
+
+    /// <summary>Add a reference. Duplicate identity is ignored
+    /// (returns the existing entry). The .vbp entry is in memory
+    /// until SaveProject/SaveAll, like Add* items.</summary>
+    public ProjectReference AddReference(ProjectReference reference)
+    {
+        var existing = Project.References.FirstOrDefault(r =>
+            r.Identity == reference.Identity);
+        if (existing is not null) return existing;
+        Project.References.Add(reference);
+        SyncCustomControls();
+        RaiseChanged();
+        return reference;
+    }
+
+    /// <summary>Add a .NET assembly reference by file path. The path
+    /// is stored relative to the project directory when it lives
+    /// under it. Throws InvalidDataException for a native dll/ocx
+    /// (metadata check) so the dialog can point at the COM tab.</summary>
+    public ProjectReference AddDotNetReference(string assemblyPath)
+    {
+        var catalog = AssemblyCatalog.Read(assemblyPath);
+        var stored = MakeRelative(assemblyPath);
+        return AddReference(new ProjectReference(
+            ReferenceKind.DotNetAssembly, catalog.AssemblyName, stored)
+        {
+            Version = catalog.Version,
+        });
+    }
+
+    /// <summary>Add an OCX control library reference. The control
+    /// name becomes its toolbox entry (placeholder rendering; real
+    /// AxHost hosting is not implemented yet).</summary>
+    public ProjectReference AddOcxReference(string ocxPath, string name)
+    {
+        var reference = AddReference(new ProjectReference(
+            ReferenceKind.OcxControl,
+            string.IsNullOrWhiteSpace(name)
+                ? ProjectReference.FileStem(ocxPath) : name.Trim(),
+            MakeRelative(ocxPath)));
+        SyncCustomControls();
+        RaiseChanged();
+        return reference;
+    }
+
+    public bool RemoveReference(ProjectReference reference)
+    {
+        if (!Project.References.Remove(reference)) return false;
+        // Toolbox entries from a removed .NET assembly go with it.
+        if (reference.Kind == ReferenceKind.DotNetAssembly)
+            Project.ToolboxControls.RemoveAll(entry =>
+                entry.AssemblyName.Equals(reference.Name,
+                    StringComparison.OrdinalIgnoreCase));
+        SyncCustomControls();
+        RaiseChanged();
+        return true;
+    }
+
+    /// <summary>Choose/unchoose a custom control for the toolbox
+    /// Custom group (VB7Toolbox= in the .vbp).</summary>
+    public void SetToolboxControl(ToolboxControlEntry entry, bool chosen)
+    {
+        var existing = Project.ToolboxControls.FirstOrDefault(e =>
+            e.AssemblyPath.Equals(entry.AssemblyPath,
+                StringComparison.OrdinalIgnoreCase) &&
+            e.FullTypeName.Equals(entry.FullTypeName,
+                StringComparison.OrdinalIgnoreCase));
+        if (chosen && existing is null)
+            Project.ToolboxControls.Add(entry);
+        else if (!chosen && existing is not null)
+            Project.ToolboxControls.Remove(existing);
+        else
+            return;
+        SyncCustomControls();
+        RaiseChanged();
+    }
+
+    public bool IsToolboxControlChosen(string assemblyPath,
+        string fullTypeName) =>
+        Project.ToolboxControls.Any(e =>
+            e.FullTypeName.Equals(fullTypeName,
+                StringComparison.OrdinalIgnoreCase) &&
+            (e.AssemblyPath.Equals(assemblyPath,
+                 StringComparison.OrdinalIgnoreCase) ||
+             e.AssemblyName.Equals(
+                 ProjectReference.FileStem(assemblyPath),
+                 StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>Resolved .NET reference assembly paths that exist.</summary>
+    public IReadOnlyList<string> ResolvedDotNetReferences() =>
+        Project.References
+            .Where(r => r.Kind == ReferenceKind.DotNetAssembly)
+            .Select(r => r.ResolvePath(ProjectDirectory))
+            .Where(p => p is not null && File.Exists(p))
+            .Cast<string>().ToList();
+
+    /// <summary>Catalog of a referenced .NET assembly, or null when
+    /// the file is missing/not a .NET assembly (the reference stays
+    /// listed; the UI shows it as broken, never crashes).</summary>
+    public AssemblyCatalogInfo? CatalogFor(ProjectReference reference)
+    {
+        if (reference.Kind != ReferenceKind.DotNetAssembly) return null;
+        var path = reference.ResolvePath(ProjectDirectory);
+        if (path is null || !File.Exists(path)) return null;
+        try { return AssemblyCatalog.Read(path); }
+        catch (InvalidDataException) { return null; }
+    }
+
+    /// <summary>Custom-control descriptors from all referenced .NET
+    /// assemblies (metadata only).</summary>
+    public IReadOnlyList<CustomControlInfo> CustomControlInfos()
+    {
+        var result = new List<CustomControlInfo>();
+        foreach (var reference in Project.References.Where(r =>
+                     r.Kind == ReferenceKind.DotNetAssembly))
+        {
+            if (CatalogFor(reference) is not { } catalog) continue;
+            foreach (var type in catalog.ControlTypes)
+                result.Add(catalog.ToCustomControlInfo(type.FullName)!);
+        }
+        return result;
+    }
+
+    /// <summary>Toolbox Custom-group entries: chosen .NET controls
+    /// plus one entry per OCX reference. A chosen control whose
+    /// assembly is missing still appears (placing it yields a
+    /// placeholder with a clear message, not a crash).</summary>
+    public IReadOnlyList<PaletteItem> CustomPaletteItems()
+    {
+        var infos = CustomControlInfos();
+        var items = new List<PaletteItem>();
+        foreach (var entry in Project.ToolboxControls)
+        {
+            var info = infos.FirstOrDefault(i =>
+                i.AssemblyName.Equals(entry.AssemblyName,
+                    StringComparison.OrdinalIgnoreCase) &&
+                i.FullTypeName.Equals(entry.FullTypeName,
+                    StringComparison.OrdinalIgnoreCase));
+            items.Add(info is not null
+                ? PaletteItem.ForCustom(info)
+                : new PaletteItem(entry.FrmTypeName, entry.ShortTypeName,
+                    ControlCatalog.CustomGroup, entry.ShortTypeName,
+                    2415, 1215, entry.AssemblyName, entry.FullTypeName,
+                    entry.AssemblyPath));
+        }
+        foreach (var reference in Project.References.Where(r =>
+                     r.Kind == ReferenceKind.OcxControl))
+            items.Add(PaletteItem.ForOcx(reference.Name));
+        return items;
+    }
+
+    /// <summary>Push current custom-control descriptors into every
+    /// open form's designer session.</summary>
+    public void SyncCustomControls()
+    {
+        var infos = CustomControlInfos();
+        foreach (var document in _documents)
+            if (document.Designer is { } designer)
+                designer.CustomControls = infos;
+    }
+
+    private string MakeRelative(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var relative = Path.GetRelativePath(ProjectDirectory, full);
+        // Keep the stored path portable when the file is in/near the
+        // project tree; absolute otherwise.
+        return relative.StartsWith(".." + Path.DirectorySeparatorChar +
+                                   ".." + Path.DirectorySeparatorChar)
+            ? full
+            : relative.Replace(Path.DirectorySeparatorChar, '\\');
     }
 
     // ---- saving -------------------------------------------------------------

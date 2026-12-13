@@ -1,4 +1,4 @@
-# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1 + .NET 도구상자/Object Inspector 현대화)
+# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1 + .NET 도구상자/Object Inspector 현대화 + 외부 DLL/OCX 참조·커스텀 컨트롤)
 
 VB6 소스를 C#으로 생성하고 Roslyn으로 컴파일해, 프레임워크 종속
 작은 exe/dll을 만드는 커맨드 라인 컴파일러다. 전체 계획은
@@ -113,7 +113,7 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
 - WinFormsCheck 26/26: 샘플 .frm 11개 + 합성 폼의 파싱→직렬화→재파싱
   왕복 (디자이너 구간 바이트 수준 일치), 샘플 10/10 WinForms 컴파일,
   전 컨트롤 합성 폼 컴파일, apphost 패치 검증.
-- DesignerCheck 26/26: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+- DesignerCheck 33/33: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
@@ -127,7 +127,7 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다.
-- IdeCheck 32/32: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+- IdeCheck 37/37: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
@@ -138,7 +138,7 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   시작 취소(빈 IDE)/기존 프로젝트 열기·누락 파일 메시지/덮어쓰기
   결정, 출력 배치(obj/ 중간 산출물, bin/ 실행 파일만, 실제 vb7c
   Make 실행으로 확인), Git 상태 파싱/.gitignore/명령 구성/임시
-  저장소 초기화·상태·커밋.
+  저장소 초기화·상태·커밋, 외부 참조(아래) 왕복/카탈로그/컴파일.
 - IDE 크기 (win-x64 프레임워크 종속 퍼블리시): 폴더 전체
   11,224,979 bytes/16개 파일, 대부분 Roslyn(9,727,568 bytes).
   5단계에서 Release PDB를 제거했다 (11,600,519/23개에서 감소).
@@ -361,6 +361,59 @@ Object Inspector를 빌려 왔다.
   `Option Compare`, `Randomize`, `GoTo`, `Attribute` 무시,
   모듈 수준 `Public/Private` 변수, 컨트롤 배열(헤드리스 포함).
 
+## 외부 DLL/OCX 참조 + 도구상자 커스텀 컨트롤 (2026-12-13)
+
+VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
+.NET 어셈블리의 WinForms 컨트롤을 도구상자에 올려 쓸 수 있다.
+
+- 프로젝트 탐색기의 **References** 노드, Project ▸ Add Reference…,
+  탐색기 우클릭에서 참조를 관리한다. 대화상자 탭:
+  **.NET** (dll 찾아보기 → 어셈블리 이름/버전/타입 수 표시,
+  WinForms 컨트롤 체크 → 도구상자 Custom 그룹), **COM / OCX**
+  (.ocx/.dll/.tlb 등록), **Current** (현재 참조 목록/제거).
+- .vbp 저장: VB6의 `Reference=*\G{GUID}#버전#...#경로#설명`과
+  `Object={GUID}#버전#...; 파일.ocx` 줄을 파싱·보존한다 (VB6
+  프로젝트를 열면 References에 그대로 보인다). VB7 확장은
+  `VB7Reference=libs\MyControls.dll` (.NET 어셈블리),
+  `VB7Ocx=libs\MSFLXGRD.OCX;MSFlexGrid` (OCX 등록),
+  `VB7Toolbox=libs\MyControls.dll;Acme.Controls.Gauge`
+  (도구상자에 올린 컨트롤)이다.
+- .NET 커스텀 컨트롤: 도구상자 Custom 그룹에서 폼에 올리면
+  디자이너에 실제 컨트롤이 그려지고(수집 가능
+  AssemblyLoadContext에 바이트로 로드, 파일 잠금 없음),
+  Object Inspector에 타입의 속성/이벤트가 뜬다. .frm에는
+  `Begin VB7Ext.AcmeControls.Acme.Controls.Gauge Gauge1`처럼
+  어셈블리+타입 이름으로 저장되고, 코드 생성은 실제 타입 필드 +
+  속성 적용(문자열/숫자/bool/enum/Color) + 이벤트 연결까지 한다.
+  어셈블리가 없으면 이름이 적힌 플레이스홀더로 보이고 죽지 않는다.
+  코드에서는 실제 멤버를 그대로 쓴다 (`Gauge1.Value = 5`).
+  단, `Caption`은 타입에 없으면 컴파일 오류다 (`Text` 사용).
+- 참조한 .NET 타입은 코드에서도 쓸 수 있다. 컴파일 시 참조가
+  추가되고 직접 호출로 낮춰진다 (리플렉션 아님):
+
+  ```vb
+  Debug.Print DotNet.Call("Acme.Controls.Calculator", "Add", 20, 22)
+  Dim calc As Object
+  Set calc = DotNet.New("Acme.Controls.Calculator")
+  Debug.Print calc.Multiply(6, 7)
+  ```
+
+  허용 목록은 `System.*` + 명시적으로 참조한 어셈블리의 타입이다.
+  Make 시 참조 dll이 `bin/`에 함께 복사된다.
+- OCX/COM: **실제 ActiveX 호스팅(AxHost)은 아직 없다.** 등록 +
+  도구상자 항목 + 이름이 적힌 플레이스홀더 렌더링/컴파일까지다.
+  공통 속성(Caption/Enabled/Visible/위치·크기 twips)과 공통
+  이벤트(Click 등)는 동작하고, OCX 전용 속성/이벤트는 생성 코드
+  주석으로 "not mapped/not wired"가 남는다 (조용히 버리지 않는다).
+  VB6 폼의 `Begin MSFlexGridLib.MSFlexGrid ...` 같은 기존 OCX
+  블록도 같은 플레이스홀더로 컴파일된다. 실제 호스팅에는 Windows에서
+  등록된 OCX + AxImp/tlbimp 상호운용 어셈블리 생성 + AxHost
+  호스팅 + 타입 라이브러리 파싱(실제 컨트롤/속성/이벤트 목록)이
+  남아 있다.
+- 어셈블리 탐색은 메타데이터만 읽는다 (로드/실행 없음). 그래서
+  네이티브 dll/ocx를 .NET 탭에서 고르면 명확한 오류가 나고,
+  깨진 dll을 둘러보는 것만으로 코드가 실행되지 않는다.
+
 ## 알려진 제한
 
 - Windows 실행 검증이 남아 있다 (샘플 exe 창 표시, 타이머 틱, 메뉴,
@@ -387,4 +440,5 @@ Object Inspector를 빌려 왔다.
 - `Format` 부분집합, `Len` 저장 크기 의미, `CLng` Int32 범위,
   배열 2차원까지, UDT 필드 스칼라만, 이름 있는 인자 미지원.
 - `Class_Terminate` 자동 호출 없음. `Dim As New` 즉시 생성.
+- OCX/COM 실제 호스팅(AxHost) 없음: 플레이스홀더까지다 (위 참조).
 - 범위 밖 문장/컨트롤은 조용히 틀리게 생성하지 않고 컴파일 오류를 낸다.

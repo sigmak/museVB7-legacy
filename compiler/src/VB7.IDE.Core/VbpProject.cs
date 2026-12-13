@@ -67,6 +67,9 @@ public sealed class VbpProject
         public ProjectItem? Item;    // Form=/Module=/Class= line
         public string? ItemOriginalName;
         public string? ItemOriginalPath;
+        public ProjectReference? Reference; // Reference=/Object=/VB7Reference=/VB7Ocx=
+        public string? ReferenceOriginalLine;
+        public ToolboxControlEntry? Toolbox; // VB7Toolbox= line
     }
 
     private readonly List<Line> _lines = new();
@@ -137,6 +140,16 @@ public sealed class VbpProject
     }
 
     public List<ProjectItem> Items { get; } = new();
+
+    /// <summary>External references (2026-12-13): VB6 Reference=/
+    /// Object= lines plus VB7Reference= (.NET assembly) and
+    /// VB7Ocx= lines. Parsed and shown in the IDE References node;
+    /// unmodified lines round-trip verbatim.</summary>
+    public List<ProjectReference> References { get; } = new();
+
+    /// <summary>Controls chosen for the toolbox Custom group
+    /// (VB7Toolbox= lines).</summary>
+    public List<ToolboxControlEntry> ToolboxControls { get; } = new();
 
     public static VbpProject Parse(string text)
     {
@@ -284,6 +297,19 @@ public sealed class VbpProject
                     line.ItemOriginalPath = path;
                     break;
                 }
+                case "reference" or "object" or "vb7reference" or "vb7ocx"
+                    when ProjectReference.TryParseVbpLine(key, value,
+                        out var reference):
+                    project.References.Add(reference);
+                    line.Reference = reference;
+                    line.ReferenceOriginalLine = reference.ToVbpLine();
+                    break;
+                case "vb7toolbox"
+                    when ToolboxControlEntry.TryParseVbpLine(key, value,
+                        out var toolboxEntry):
+                    project.ToolboxControls.Add(toolboxEntry);
+                    line.Toolbox = toolboxEntry;
+                    break;
                 default:
                     line.Raw = raw;
                     break;
@@ -364,6 +390,20 @@ public sealed class VbpProject
                     output.Add(unchanged ? line.Original : line.Item.ToLine());
                 }
                 // Removed item: its line disappears.
+            }
+            else if (line.Reference is not null)
+            {
+                if (References.Contains(line.Reference))
+                    output.Add(line.Reference.ToVbpLine() ==
+                               line.ReferenceOriginalLine
+                        ? line.Original
+                        : line.Reference.ToVbpLine());
+                // Removed reference: its line disappears.
+            }
+            else if (line.Toolbox is not null)
+            {
+                if (ToolboxControls.Contains(line.Toolbox))
+                    output.Add(line.Original);
             }
             else if (line.Key is not null)
             {
@@ -455,6 +495,14 @@ public sealed class VbpProject
             AddVersionKey("VB7ProductVersion",
                 NullIfEmpty(Version.ProductVersion), true);
         }
+
+        // References / toolbox entries added since parsing.
+        foreach (var reference in References.Where(r =>
+                     !_lines.Any(l => l.Reference == r)))
+            output.Add(reference.ToVbpLine());
+        foreach (var entry in ToolboxControls.Where(e =>
+                     !_lines.Any(l => l.Toolbox == e)))
+            output.Add(entry.ToVbpLine());
 
         var text = string.Join(_newline, output);
         if (_trailingNewline && output.Count > 0) text += _newline;

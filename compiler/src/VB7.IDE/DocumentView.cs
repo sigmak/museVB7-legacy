@@ -321,7 +321,7 @@ internal sealed class DocumentView
 
         var control = obj.Control!;
         foreach (var descriptor in
-                 ControlCatalog.EventsFor(control.ShortType))
+                 Document.Designer!.EventDescriptorsFor(control))
         {
             var handler = DesignerSession.HandlerName(
                 control, descriptor.Name);

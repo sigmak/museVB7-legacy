@@ -87,6 +87,31 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
       올라가고 .vbp RevisionVer가 갱신된다. 빌드 실패 시에는
       오르지 않는다
 
+## 외부 DLL/OCX 참조 + 커스텀 컨트롤
+
+- [ ] 탐색기에 References 노드가 보이고, Project ▸ Add
+      Reference… 대화상자가 .NET / COM·OCX / Current 탭으로 뜬다
+- [ ] .NET 탭에서 WinForms 컨트롤이 든 dll을 고르면 어셈블리
+      이름/버전과 컨트롤 목록이 뜨고, 체크해 추가하면 도구상자
+      Custom 그룹에 나타난다
+- [ ] Custom 컨트롤을 폼에 올리면 실제 컨트롤 모양으로 그려지고,
+      Object Inspector에 그 타입의 속성/이벤트가 뜬다. 속성 변경이
+      캔버스에 반영되고, 더블클릭하면 핸들러 스텁이 생긴다
+- [ ] Make → exe 실행 시 커스텀 컨트롤이 동작하고, 참조 dll이
+      bin/에 함께 있다. 다른 폴더로 복사해도 실행된다
+- [ ] 참조 dll을 지우거나 이름을 바꾸면 디자이너에 이름 적힌
+      플레이스홀더가 뜨고 IDE가 죽지 않는다. Make는 참조 없음
+      오류를 명확히 낸다
+- [ ] 코드에서 `DotNet.Call("내.타입", "메서드", ...)`로 참조
+      어셈블리 타입을 호출해 동작한다
+- [ ] COM/OCX 탭에서 .ocx를 등록하면 Custom 그룹에 뜨고, 폼에
+      올리면 이름 적힌 플레이스홀더로 그려진다 (실제 ActiveX
+      호스팅 아님). Make가 되고 공통 이벤트(Click)가 동작한다
+- [ ] VB6 프로젝트(Reference=/Object= 줄 있음)를 열면 References
+      노드에 그대로 보이고, 저장해도 줄이 사라지지 않는다
+- [ ] Current 탭에서 참조를 제거하면 도구상자 Custom 항목도
+      함께 사라진다
+
 ## 소스 코드 버전 관리 (Git)
 
 - [ ] 저장소가 아닌 프로젝트: Source Control ▸ Initialize

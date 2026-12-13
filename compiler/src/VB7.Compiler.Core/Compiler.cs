@@ -20,7 +20,15 @@ public sealed record CompileOptions(
     bool WinForms = false,
     string? StartupForm = null,
     string? WinFormsAssemblyPath = null,
-    VersionInfo? Version = null);
+    VersionInfo? Version = null,
+    // External .NET reference assemblies (full paths): added as
+    // Roslyn metadata references, their types usable via
+    // DotNet.Call/New, their WinForms controls placeable on forms
+    // (VB7Ext.<Assembly>.<Type>). vb7c copies them to bin/.
+    IReadOnlyList<string>? ReferenceAssemblies = null,
+    // Custom-control descriptors; when null they are built from the
+    // reference assemblies' metadata catalogs automatically.
+    IReadOnlyList<CustomControlInfo>? CustomControls = null);
 
 /// <summary>
 /// VB6 source -> AST -> C# -> Roslyn -> framework-dependent dll/exe.
@@ -50,8 +58,19 @@ public static class VbCompiler
         var asts = inputs
             .Select(i => VbParser.ParseModule(i.Source, i.ModuleName, i.KindHint))
             .ToList();
+        var referenceAssemblies = (options.ReferenceAssemblies ??
+            Array.Empty<string>()).ToList();
+        foreach (var reference in referenceAssemblies)
+            if (!File.Exists(reference))
+                throw new CompileException(
+                    $"Referenced assembly not found: {reference}. " +
+                    "Restore the file or remove the reference from " +
+                    "the project (Project > References).");
+        var customControls = options.CustomControls ??
+            BuildCustomControlInfos(referenceAssemblies);
         var csharp = new CodeGen(asts,
-            new CodeGenOptions(options.WinForms, options.StartupForm)).Generate();
+            new CodeGenOptions(options.WinForms, options.StartupForm,
+                referenceAssemblies, customControls)).Generate();
         if (options.Version is { } version)
         {
             // Assembly attributes must follow the using clauses.
@@ -73,6 +92,8 @@ public static class VbCompiler
             .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))
             .ToList();
         references.Add(MetadataReference.CreateFromFile(typeof(VB).Assembly.Location));
+        foreach (var reference in referenceAssemblies)
+            references.Add(MetadataReference.CreateFromFile(reference));
         if (options.WinForms)
         {
             foreach (var reference in WinFormsReferences(options))
@@ -139,7 +160,28 @@ public static class VbCompiler
                 "src/VB7.WinForms or set VB7_WINFORMS_DLL to its path.");
     }
 
-    private static string? FindWindowsDesktopRefDir()
+    /// <summary>Custom-control descriptors for every designable
+    /// control/component type in the reference assemblies, from
+    /// metadata catalogs (assemblies are not loaded).</summary>
+    public static IReadOnlyList<CustomControlInfo> BuildCustomControlInfos(
+        IEnumerable<string> referenceAssemblies)
+    {
+        var result = new List<CustomControlInfo>();
+        foreach (var path in referenceAssemblies)
+        {
+            AssemblyCatalogInfo catalog;
+            try { catalog = AssemblyCatalog.Read(path); }
+            catch (InvalidDataException ex)
+            {
+                throw new CompileException(ex.Message);
+            }
+            foreach (var type in catalog.ControlTypes)
+                result.Add(catalog.ToCustomControlInfo(type.FullName)!);
+        }
+        return result;
+    }
+
+    public static string? FindWindowsDesktopRefDir()
     {
         var env = Environment.GetEnvironmentVariable("VB7_WINDOWSDESKTOP_REF");
         if (!string.IsNullOrEmpty(env) && Directory.Exists(env)) return env;
@@ -328,7 +370,24 @@ public static class VbCompiler
 
     /// <summary>Minimal deps.json for a WinForms exe (app + VB7
     /// libraries are app-local; frameworks come from runtimeconfig).</summary>
-    public static string DepsJson(string assemblyName) => $$"""
+    public static string DepsJson(string assemblyName) =>
+        DepsJson(assemblyName, Array.Empty<string>());
+
+    /// <summary>deps.json including external reference assemblies
+    /// (app-local dlls copied to bin/ by vb7c).</summary>
+    public static string DepsJson(string assemblyName,
+        IReadOnlyList<string> referenceAssemblyFiles)
+    {
+        string Name(string file) => Path.GetFileNameWithoutExtension(file);
+        var extraDeps = string.Concat(referenceAssemblyFiles.Select(f =>
+            ", \"" + Name(f) + "\": \"1.0.0\""));
+        var extraTargets = string.Concat(referenceAssemblyFiles.Select(f =>
+            ",\n              \"" + Name(f) + "/1.0.0\": { \"runtime\": { \"" +
+            Path.GetFileName(f) + "\": {} } }"));
+        var extraLibraries = string.Concat(referenceAssemblyFiles.Select(f =>
+            ",\n            \"" + Name(f) +
+            "/1.0.0\": { \"type\": \"project\", \"serviceable\": false, \"sha512\": \"\" }"));
+        return $$"""
         {
           "runtimeTarget": { "name": ".NETCoreApp,Version=v10.0/win-x64", "signature": "" },
           "compilationOptions": {},
@@ -336,20 +395,21 @@ public static class VbCompiler
             ".NETCoreApp,Version=v10.0/win-x64": {
               "{{assemblyName}}/1.0.0": {
                 "runtime": { "{{assemblyName}}.dll": {} },
-                "dependencies": { "VB7.Runtime": "1.0.0", "VB7.WinForms": "1.0.0" }
+                "dependencies": { "VB7.Runtime": "1.0.0", "VB7.WinForms": "1.0.0"{{extraDeps}} }
               },
               "VB7.Runtime/1.0.0": { "runtime": { "VB7.Runtime.dll": {} } },
               "VB7.WinForms/1.0.0": {
                 "dependencies": { "VB7.Runtime": "1.0.0" },
                 "runtime": { "VB7.WinForms.dll": {} }
-              }
+              }{{extraTargets}}
             }
           },
           "libraries": {
             "{{assemblyName}}/1.0.0": { "type": "project", "serviceable": false, "sha512": "" },
             "VB7.Runtime/1.0.0": { "type": "project", "serviceable": false, "sha512": "" },
-            "VB7.WinForms/1.0.0": { "type": "project", "serviceable": false, "sha512": "" }
+            "VB7.WinForms/1.0.0": { "type": "project", "serviceable": false, "sha512": "" }{{extraLibraries}}
           }
         }
         """;
+    }
 }
