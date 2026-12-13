@@ -53,8 +53,18 @@ public sealed class DesignerSession
 {
     private string _savedText;
     private readonly List<FrmControl> _selection = new();
-    private readonly List<string> _undoStack = new();
-    private readonly List<string> _redoStack = new();
+    // Undo snapshots carry the .frx bytes too: an OCX property-page
+    // sync edits .frm lines and .frx blobs as one step, and undo
+    // must restore both (2026-12-14).
+    private readonly List<(string Text, byte[]? Frx)> _undoStack =
+        new();
+    private readonly List<(string Text, byte[]? Frx)> _redoStack =
+        new();
+    // Sibling .frx contents (OleObjectBlob / Picture / property-bag
+    // blobs referenced from the .frm). Loaded on open, appended to
+    // by OCX read-back sync, written beside the .frm on save.
+    private byte[]? _frxBytes;
+    private byte[]? _savedFrxBytes;
     private int _transactionDepth;
     private const int UndoLimit = 50;
     // Design-time lock (VB6 "Lock Controls"): locked controls can
@@ -65,10 +75,12 @@ public sealed class DesignerSession
         new(StringComparer.OrdinalIgnoreCase);
 
     private DesignerSession(FrmDocument document, string? filePath,
-        SourceFormat? format = null)
+        SourceFormat? format = null, byte[]? frxBytes = null)
     {
         Document = document;
         FilePath = filePath;
+        _frxBytes = frxBytes;
+        _savedFrxBytes = frxBytes;
         _savedText = FrmSerializer.Serialize(document);
         Format = format ?? SourceFormat.Default;
         _savedFormat = Format;
@@ -156,8 +168,54 @@ public sealed class DesignerSession
     public static DesignerSession Open(string path)
     {
         var (text, format) = SourceText.ReadFile(path);
+        var fullPath = Path.GetFullPath(path);
+        var frxPath = FrxPathFor(fullPath);
+        var frxBytes = File.Exists(frxPath)
+            ? File.ReadAllBytes(frxPath)
+            : null;
         return new DesignerSession(
-            FrmParser.Parse(text), Path.GetFullPath(path), format);
+            FrmParser.Parse(text), fullPath, format, frxBytes);
+    }
+
+    /// <summary>Sibling .frx path for a .frm path (VB6 layout).</summary>
+    public static string FrxPathFor(string frmPath) =>
+        Path.ChangeExtension(frmPath, ".frx");
+
+    /// <summary>The .frx file name .frm references use
+    /// ("Form1.frx"): the name already referenced in the document
+    /// when present, else the form file's base name.</summary>
+    public string FrxFileName
+    {
+        get
+        {
+            foreach (var control in Document.AllControls()
+                         .Prepend(Document.Root))
+                foreach (var property in control.Properties)
+                    if (property.Value is FrmValue.FrxReference r)
+                        return r.File;
+            var baseName = FilePath is not null
+                ? Path.GetFileNameWithoutExtension(FilePath)
+                : Document.Name;
+            return baseName + ".frx";
+        }
+    }
+
+    /// <summary>Current .frx bytes (null when the form has no
+    /// .frx yet). Exposed for tests/diagnostics; edits go through
+    /// SyncOcxProperties.</summary>
+    public byte[]? FrxBytes => _frxBytes;
+
+    /// <summary>Resolve a stored .frx reference to its blob bytes
+    /// (sliced to the next referenced offset / EOF, the VB6 rule).
+    /// Null when there is no .frx or the offset is out of range.</summary>
+    public byte[]? ReadFrxBlob(FrmProperty property)
+    {
+        if (_frxBytes is null ||
+            property.Value is not FrmValue.FrxReference reference ||
+            FrxFile.ParseOffset(reference.Offset) is not { } offset)
+            return null;
+        return FrxFile.ReadBlob(_frxBytes, offset,
+            FrxFile.ReferencedOffsets(Document));
     }
 
     public static DesignerSession FromSource(string source, string? filePath = null) =>
@@ -186,7 +244,12 @@ public sealed class DesignerSession
     /// Undoing back to the saved state clears the flag for free.</summary>
     public bool IsDirty =>
         FrmSerializer.Serialize(Document) != _savedText ||
-        Format != _savedFormat;
+        Format != _savedFormat ||
+        !FrxEqual(_frxBytes, _savedFrxBytes);
+
+    private static bool FrxEqual(byte[]? a, byte[]? b) =>
+        a is null ? b is null
+        : b is not null && a.AsSpan().SequenceEqual(b);
 
     public string SaveToString() => FrmSerializer.Serialize(Document);
 
@@ -197,6 +260,14 @@ public sealed class DesignerSession
                 "No file path yet; pass one to Save(path).");
         SourceText.WriteFile(target, SaveToString(), Format);
         FilePath = Path.GetFullPath(target);
+        // .frx blobs (OleObjectBlob/Picture/bag) live beside the
+        // .frm; write them whenever they changed (or the file is
+        // missing, e.g. Save As to a new folder).
+        if (_frxBytes is not null &&
+            (!FrxEqual(_frxBytes, _savedFrxBytes) ||
+             !File.Exists(FrxPathFor(FilePath))))
+            File.WriteAllBytes(FrxPathFor(FilePath), _frxBytes);
+        _savedFrxBytes = _frxBytes;
         _savedText = SaveToString();
         _savedFormat = Format;
         RaiseChanged();
@@ -271,9 +342,12 @@ public sealed class DesignerSession
         RaiseChanged();
     }
 
+    private (string Text, byte[]? Frx) Snapshot() =>
+        (FrmSerializer.Serialize(Document), _frxBytes);
+
     private void PushUndo()
     {
-        _undoStack.Add(FrmSerializer.Serialize(Document));
+        _undoStack.Add(Snapshot());
         if (_undoStack.Count > UndoLimit) _undoStack.RemoveAt(0);
         _redoStack.Clear();
     }
@@ -287,7 +361,7 @@ public sealed class DesignerSession
     public bool Undo()
     {
         if (_undoStack.Count == 0) return false;
-        _redoStack.Add(FrmSerializer.Serialize(Document));
+        _redoStack.Add(Snapshot());
         Restore(_undoStack[^1]);
         _undoStack.RemoveAt(_undoStack.Count - 1);
         return true;
@@ -296,15 +370,16 @@ public sealed class DesignerSession
     public bool Redo()
     {
         if (_redoStack.Count == 0) return false;
-        _undoStack.Add(FrmSerializer.Serialize(Document));
+        _undoStack.Add(Snapshot());
         Restore(_redoStack[^1]);
         _redoStack.RemoveAt(_redoStack.Count - 1);
         return true;
     }
 
-    private void Restore(string serialized)
+    private void Restore((string Text, byte[]? Frx) snapshot)
     {
-        Document = FrmParser.Parse(serialized);
+        Document = FrmParser.Parse(snapshot.Text);
+        _frxBytes = snapshot.Frx;
         _selection.Clear();
         _selection.Add(Document.Root);
         RaiseChanged();
@@ -1597,6 +1672,19 @@ public sealed class DesignerSession
         bool underline, bool strikethrough)
     {
         BeforeEdit();
+        WriteFontBlock(control, propertyName, name, size, bold,
+            italic, underline, strikethrough);
+        RaiseChanged();
+    }
+
+    /// <summary>Write the BeginProperty Font block without undo/
+    /// notification (the caller owns both — inspector edit or OCX
+    /// read-back sync).</summary>
+    private static void WriteFontBlock(FrmControl control,
+        string propertyName, string name, double size, bool bold,
+        bool italic, bool underline, bool strikethrough,
+        int charset = 0)
+    {
         var existing = control.GetProperty(propertyName);
         var font = new FrmProperty(propertyName)
         {
@@ -1609,7 +1697,7 @@ public sealed class DesignerSession
                 { Comment = comment });
         Sub("Name", new FrmValue.String(name));
         Sub("Size", FrmValue.Number.Of(size));
-        Sub("Charset", FrmValue.Number.Of(0));
+        Sub("Charset", FrmValue.Number.Of(charset));
         Sub("Weight", FrmValue.Number.Of(bold ? 700 : 400));
         Sub("Underline", FrmValue.Number.OfBool(underline),
             underline ? "True" : "False");
@@ -1622,7 +1710,77 @@ public sealed class DesignerSession
             control.Properties[control.Properties.IndexOf(existing)] = font;
         else
             control.Properties.Add(font);
+    }
+
+    /// <summary>Read-back sync after the OCX's own property pages
+    /// or a verb closes (2026-12-14: without this the edit lived
+    /// only on the live control and vanished on reopen — a half
+    /// feature). Reads every type-library property through
+    /// <paramref name="getter"/> plus the persisted state through
+    /// <paramref name="blobGetter"/> (IPersistStream/
+    /// IPersistPropertyBag), and applies the changed values to
+    /// the model as ONE undo step: scalars to .frm lines, Font
+    /// to a BeginProperty block, Picture/array/OleObjectBlob to
+    /// .frx blobs referenced from the .frm. Marks the document
+    /// dirty (serialization/.frx comparison) and raises Changed
+    /// once so canvas + inspector refresh. No changes = no undo
+    /// step, no notification. Per-property failures are isolated
+    /// into the result's diagnostics.</summary>
+    public OcxSyncResult SyncOcxProperties(
+        FrmControl control,
+        Func<AxProperty, object?> getter,
+        Func<byte[]?>? blobGetter = null)
+    {
+        if (ActiveXInfoFor(control) is not { } model)
+            return new OcxSyncResult(
+                Array.Empty<string>(), 0,
+                Array.Empty<(string, string)>(),
+                new[]
+                {
+                    $"{control.Name}: no type-library model; " +
+                    "property-page edits cannot be read back",
+                },
+                BlobChanged: false);
+        var (edits, result) = OcxPropertySync.Plan(
+            control, model.Library, model.CoClass, getter,
+            blobGetter, ReadFrxBlob);
+        if (edits.Count == 0) return result;
+        BeforeEdit();
+        foreach (var edit in edits)
+        {
+            switch (edit.Action)
+            {
+                case OcxSyncAction.SetValue:
+                    control.SetProperty(edit.Name, edit.Value!);
+                    control.GetProperty(edit.Name)!.Comment =
+                        edit.Comment;
+                    break;
+                case OcxSyncAction.SetFont:
+                    WriteFontBlock(control, edit.Name,
+                        edit.Font!.Name, edit.Font.Size,
+                        edit.Font.Bold, edit.Font.Italic,
+                        edit.Font.Underline,
+                        edit.Font.Strikethrough,
+                        edit.Font.Charset);
+                    break;
+                case OcxSyncAction.SetBlob:
+                {
+                    var (bytes, offset) = FrxFile.AppendBlob(
+                        _frxBytes ?? Array.Empty<byte>(),
+                        edit.Blob!);
+                    _frxBytes = bytes;
+                    control.SetProperty(edit.Name,
+                        new FrmValue.FrxReference(FrxFileName,
+                            FrxFile.FormatOffset(offset)));
+                    break;
+                }
+                case OcxSyncAction.Remove:
+                    control.RemoveProperty(edit.Name);
+                    break;
+            }
+        }
         RaiseChanged();
+        return result;
     }
 
     public void SetProperty(FrmControl control, string name, FrmValue value)

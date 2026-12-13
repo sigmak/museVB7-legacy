@@ -112,6 +112,77 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         _diagnosticLog?.Invoke(line);
     }
 
+    /// <summary>Non-deduped diagnostic (property-page sync
+    /// results: every edit session reports its own outcome).</summary>
+    private void LogOcx(string line) =>
+        _diagnosticLog?.Invoke(line);
+
+    /// <summary>Read the live OCX back into the designer model
+    /// after its property pages / a verb closed: every
+    /// type-library property via IDispatch (Font as StdFont
+    /// values, Picture as image bytes) plus the persisted state
+    /// (IPersistStream, else IPersistPropertyBag as a VB7 bag
+    /// blob). DesignerSession.SyncOcxProperties applies the
+    /// changed values to .frm/.frx as one undo step and marks
+    /// the document dirty; the Changed notification rebuilds
+    /// canvas + inspector from the synced model.</summary>
+    private void SyncOcxFromLive(FrmControl control, VbAxHost host)
+    {
+        try
+        {
+            var result = _session.SyncOcxProperties(control,
+                property =>
+                {
+                    if (property.Type.IsFont)
+                        return host.GetOcxFont(property.Name,
+                                property.DispId) is { } font
+                            ? new AxFontValue(font.Name, font.Size,
+                                font.Bold, font.Italic,
+                                font.Underline, font.Strikethrough,
+                                font.Weight, font.Charset)
+                            : null;
+                    if (property.Type.IsPicture)
+                        return host.GetOcxPictureBytes(
+                            property.Name, property.DispId);
+                    return host.GetOcxProperty(property.Name,
+                        property.DispId);
+                },
+                () =>
+                {
+                    if (host.SaveOcxBlob() is { Length: > 0 } blob)
+                        return blob;
+                    if (host.TrySaveOcxPropertyBag() is { } entries)
+                    {
+                        var diagnostics = new List<string>();
+                        var bag = OcxPropertySync
+                            .BagBytesFromEntries(entries,
+                                diagnostics);
+                        foreach (var line in diagnostics)
+                            LogOcx($"ActiveX: {control.Name}." +
+                                   line);
+                        return bag;
+                    }
+                    return null;
+                });
+            foreach (var line in result.Diagnostics)
+                LogOcx("ActiveX: " + line);
+            if (result.AnyChange)
+                LogOcx(
+                    $"ActiveX: {control.Name} property-page " +
+                    $"edits synced to .frm/.frx: " +
+                    string.Join(", ", result.Changed) +
+                    " (document dirty; undo available)");
+        }
+        catch (Exception ex) when (
+            ex is InvalidOperationException or
+            System.Runtime.InteropServices.COMException)
+        {
+            LogOcx(
+                $"ActiveX: {control.Name} read-back sync " +
+                $"failed: {ex.Message}");
+        }
+    }
+
     public DesignCanvas(DesignerSession session)
     {
         _session = session;
@@ -392,8 +463,14 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             case DesignerMenuCommand.OcxPropertyPages:
                 try
                 {
-                    host?.ShowPropertyPages(this,
-                        control.Name + " Properties");
+                    if (host is not null &&
+                        host.ShowPropertyPages(this,
+                            control.Name + " Properties"))
+                        // Read the edits back into the model
+                        // (.frm/.frx) — without this they lived
+                        // only on the live control and vanished
+                        // on reopen (2026-12-14 half-feature).
+                        SyncOcxFromLive(control, host);
                 }
                 catch (Exception ex) when (
                     ex is InvalidOperationException or
@@ -407,7 +484,13 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             case DesignerMenuCommand.OcxVerb:
                 try
                 {
-                    host?.ExecuteOcxVerb(entry.VerbId, this);
+                    if (host is not null)
+                    {
+                        host.ExecuteOcxVerb(entry.VerbId, this);
+                        // A verb (custom designer, About with
+                        // settings) may change properties too.
+                        SyncOcxFromLive(control, host);
+                    }
                 }
                 catch (Exception ex) when (
                     ex is InvalidOperationException or
@@ -1108,6 +1191,81 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         VbAxHost host)
     {
         if (_session.ActiveXInfoFor(control) is not { } model) return;
+        // Persisted state first (VB6 order): OleObjectBlob /
+        // property-bag blob, Font blocks, Picture .frx data —
+        // the values property-page sync wrote. Text properties
+        // below then override, as in VB6 and in codegen. All of
+        // these queue on the host until siting/EndInit.
+        foreach (var property in control.Properties)
+        {
+            try
+            {
+                if (property.IsBlock)
+                {
+                    var descriptor = model.CoClass
+                        .FindProperty(property.Name);
+                    if (descriptor?.Type.IsFont == true ||
+                        property.Name.Equals("Font",
+                            StringComparison.OrdinalIgnoreCase))
+                        host.SetOcxFontProperty(property.Name,
+                            property.GetSubString("Name") ??
+                                "MS Sans Serif",
+                            property.GetSubNumber("Size") ?? 8.25,
+                            (property.GetSubNumber("Bold") ??
+                             ((property.GetSubNumber("Weight") ??
+                               400) >= 700 ? -1 : 0)) != 0,
+                            (property.GetSubNumber("Italic") ??
+                             0) != 0,
+                            (property.GetSubNumber("Underline") ??
+                             0) != 0,
+                            (property.GetSubNumber("Strikethrough")
+                             ?? 0) != 0);
+                    continue;
+                }
+                if (property.Value is not FrmValue.FrxReference)
+                    continue;
+                if (_session.ReadFrxBlob(property) is not
+                    { Length: > 0 } blob)
+                    continue;
+                if (FrxPropertyBag.TryParse(blob) is { } bag)
+                {
+                    // VB7 bag (array property / property-bag
+                    // persistence): apply entries late-bound.
+                    foreach (var (entryName, entryValue) in
+                             bag.Entries)
+                        if (entryValue.Value is string or bool or
+                            IConvertible)
+                            host.TrySetMember(entryName,
+                                entryValue.Value);
+                }
+                else if (property.Name.Equals("OleObjectBlob",
+                             StringComparison.OrdinalIgnoreCase))
+                {
+                    host.LoadOcxBlob(blob);
+                }
+                else
+                {
+                    // Picture/Icon .frx data. VB6 wraps image
+                    // bytes in a 12-byte header (total-4, 'lt',
+                    // data size); VB7 sync stores raw image
+                    // bytes. Strip the header when present.
+                    var image = blob.Length > 12 &&
+                                blob[4] == (byte)'l' &&
+                                blob[5] == (byte)'t'
+                        ? blob[12..]
+                        : blob;
+                    host.SetOcxPicture(property.Name, image);
+                }
+            }
+            catch (Exception ex) when (
+                ex is InvalidOperationException or
+                System.Runtime.InteropServices.COMException)
+            {
+                LogOcxOnce(control.Name + "\nfrx" + property.Name,
+                    $"ActiveX: {control.Name}.{property.Name} " +
+                    $"stored state not applied: {ex.Message}");
+            }
+        }
         foreach (var property in control.Properties)
         {
             if (property.IsBlock ||

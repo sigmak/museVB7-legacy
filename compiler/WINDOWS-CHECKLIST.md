@@ -212,6 +212,15 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
       Spread 자체 속성 페이지가 열린다. 열거형 속성
       (예: ScrollBars)이 인스펙터 콤보에 이름으로 뜨고,
       코드에서 상수 이름을 쓸 수 있다.
+- [ ] **속성 페이지 동기화**: Spread 속성 페이지에서 값을
+      바꾸고(예: MaxCols/행 높이/폰트) 확인을 누르면 문서가
+      dirty가 되고 Output에 "property-page edits synced"
+      로그가 뜬다. 인스펙터에 새 값이 보이고, 저장 후 폼을
+      다시 열어도(그리고 Make한 exe에서도) 바뀐 값이
+      유지된다. .frm 옆에 .frx가 생기고 OleObjectBlob
+      참조가 들어간다. 실행 취소 한 번으로 동기화 전
+      상태로 돌아간다. 동사(About/커스텀 디자이너)로 바꾼
+      값도 같은 방식으로 동기화된다.
 - [ ] DLL/OCX를 선택하고 OK를 눌러도 IDE가 죽지 않는다
       (2026-12-13 StackOverflow 수정 재확인: .NET dll 선택→OK,
       등록된 OCX 체크→OK, .ocx 찾아보기→Add→OK 각각, 폼 디자인

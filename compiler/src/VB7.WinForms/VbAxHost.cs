@@ -448,9 +448,15 @@ public class VbAxHost : AxHost, IVbControl
                             break;
                         case "font":
                             var font = action.Font!.Value;
-                            SetOcxFont(font.Name, font.Size, font.Bold,
+                            SetOcxFontProperty(
+                                action.Name.Length > 0
+                                    ? action.Name : "Font",
+                                font.Name, font.Size, font.Bold,
                                 font.Italic, font.Underline,
                                 font.Strikethrough);
+                            break;
+                        case "picture":
+                            SetOcxPicture(action.Name, action.Blob!);
                             break;
                     }
                 }
@@ -1692,6 +1698,16 @@ public class VbAxHost : AxHost, IVbControl
     /// No-op (false) when the control has no such property.</summary>
     public bool SetOcxPicture(string propertyName, byte[] imageBytes)
     {
+        if (!_ocxCreated)
+        {
+            // Designer applies stored properties before siting;
+            // queue like every other design-time set instead of
+            // forcing unsited activation.
+            _queue.Add(new QueuedOcxAction("picture",
+                propertyName, 0, null, 0, null, Strict: false,
+                Blob: imageBytes));
+            return true;
+        }
         var dispatch = Dispatch;
         if (TryResolveDispId(dispatch, propertyName, out var id) < 0)
             return false;
@@ -1734,13 +1750,174 @@ public class VbAxHost : AxHost, IVbControl
         ref Guid iid,
         [MarshalAs(UnmanagedType.Interface)] out object? picture);
 
+    /// <summary>Read back a Picture property as image bytes
+    /// (IPicture::SaveAsFile into a stream — the bytes the
+    /// designer stores in the .frx). Null when the control has
+    /// no such property or no picture set.</summary>
+    public byte[]? GetOcxPictureBytes(string name, int dispid = 0)
+    {
+        object? value;
+        try
+        {
+            value = GetOcxProperty(name, dispid);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException
+                                       or COMException)
+        {
+            return null;
+        }
+        if (value is not IPicture picture) return null;
+        var hr = CreateStreamOnHGlobal(IntPtr.Zero, true,
+            out var streamObject);
+        if (hr < 0 || streamObject is null) return null;
+        try
+        {
+            hr = picture.SaveAsFile(streamObject, true, out var size);
+            if (hr < 0 || size <= 0) return null;
+            streamObject.Seek(0, 0, out _);
+            return StreamRead(streamObject, size);
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(streamObject);
+            if (Marshal.IsComObject(value))
+                Marshal.ReleaseComObject(value);
+        }
+    }
+
+    /// <summary>Capture design-time state through
+    /// IPersistPropertyBag when the control has no stream
+    /// persistence: the (name, value) pairs it writes. The
+    /// designer stores them as a VB7 property-bag .frx blob
+    /// (codegen applies bag entries as typed assignments, so
+    /// the state round-trips). Null when unsupported.</summary>
+    public IReadOnlyList<(string Name, object? Value)>?
+        TrySaveOcxPropertyBag()
+    {
+        var ocx = EnsureOcx();
+        if (ocx is not IPersistPropertyBag persist) return null;
+        var bag = new CollectingPropertyBag();
+        var hr = persist.Save(bag, false, true);
+        if (hr < 0)
+            throw new InvalidOperationException(
+                $"{DisplayName()}: IPersistPropertyBag.Save " +
+                $"failed (HRESULT 0x{hr:X8}).");
+        return bag.Entries;
+    }
+
+    [ComImport]
+    [Guid("7BF80980-BF32-101A-8BBB-00AA00300CAB")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPicture
+    {
+        // Full vtable order; only SaveAsFile is called.
+        [PreserveSig] int GetHandle(out IntPtr handle);
+        [PreserveSig] int GetHPal(out IntPtr palette);
+        [PreserveSig] int GetType(out short type);
+        [PreserveSig] int GetWidth(out int width);
+        [PreserveSig] int GetHeight(out int height);
+        [PreserveSig] int Render(IntPtr dc, int x, int y,
+            int cx, int cy, int xSrc, int ySrc, int cxSrc,
+            int cySrc, IntPtr rect);
+        [PreserveSig] int SetHPal(IntPtr palette);
+        [PreserveSig] int GetCurDC(out IntPtr dc);
+        [PreserveSig] int SelectPicture(IntPtr dcIn,
+            out IntPtr dcOut, out IntPtr bitmap);
+        [PreserveSig] int GetKeepOriginalFormat(
+            [MarshalAs(UnmanagedType.Bool)] out bool keep);
+        [PreserveSig] int SetKeepOriginalFormat(
+            [MarshalAs(UnmanagedType.Bool)] bool keep);
+        [PreserveSig] int PictureChanged();
+        [PreserveSig] int SaveAsFile(
+            [MarshalAs(UnmanagedType.Interface)] IStream stream,
+            [MarshalAs(UnmanagedType.Bool)] bool saveMemCopy,
+            out int size);
+        [PreserveSig] int GetAttributes(out int attributes);
+    }
+
+    [ComImport]
+    [Guid("2240B3B0-91F9-11CE-9E35-00AA004BB851")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPersistPropertyBag
+    {
+        [PreserveSig] int InitNew();
+        [PreserveSig] int Load(
+            [MarshalAs(UnmanagedType.Interface)]
+            IPropertyBag propertyBag,
+            [MarshalAs(UnmanagedType.Interface)]
+            object? errorLog);
+        [PreserveSig] int Save(
+            [MarshalAs(UnmanagedType.Interface)]
+            IPropertyBag propertyBag,
+            [MarshalAs(UnmanagedType.Bool)] bool clearDirty,
+            [MarshalAs(UnmanagedType.Bool)] bool saveAllProperties);
+    }
+
+    [ComImport]
+    [Guid("55272A00-42CB-11CE-8135-00AA004BB851")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyBag
+    {
+        [PreserveSig] int Read(
+            [MarshalAs(UnmanagedType.LPWStr)] string propertyName,
+            [MarshalAs(UnmanagedType.Struct)] ref object? value,
+            [MarshalAs(UnmanagedType.Interface)]
+            object? errorLog);
+        [PreserveSig] int Write(
+            [MarshalAs(UnmanagedType.LPWStr)] string propertyName,
+            [MarshalAs(UnmanagedType.Struct)] ref object? value);
+    }
+
+    /// <summary>IPropertyBag sink for IPersistPropertyBag.Save:
+    /// collects every (name, VARIANT) the control writes. Read
+    /// answers from the same store (controls probe defaults).</summary>
+    [ComVisible(true)]
+    private sealed class CollectingPropertyBag : IPropertyBag
+    {
+        public List<(string Name, object? Value)> Entries { get; } =
+            new();
+
+        public int Read(string propertyName, ref object? value,
+            object? errorLog)
+        {
+            foreach (var (name, stored) in Entries)
+                if (name.Equals(propertyName,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    value = stored;
+                    return 0;
+                }
+            return unchecked((int)0x80070057); // E_INVALIDARG
+        }
+
+        public int Write(string propertyName, ref object? value)
+        {
+            Entries.RemoveAll(e => e.Name.Equals(propertyName,
+                StringComparison.OrdinalIgnoreCase));
+            Entries.Add((propertyName, value));
+            return 0;
+        }
+    }
+
     /// <summary>Read back the OCX Font property as StdFont values;
     /// null when the control has no Font property.</summary>
-    public VbAxFontInfo? GetOcxFont()
+    public VbAxFontInfo? GetOcxFont() => GetOcxFont("Font", 0);
+
+    /// <summary>Read back any Font-typed property (HeaderFont,
+    /// TitleFont, ...) as StdFont values by name/dispid.</summary>
+    public VbAxFontInfo? GetOcxFont(string name, int dispid)
     {
-        var font = TryGetOcxProperty("Font");
-        if (font is null) return null;
-        var dispatch = (IDispatch)font;
+        object? font;
+        try
+        {
+            font = GetOcxProperty(name, dispid);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException
+                                       or COMException)
+        {
+            return null;
+        }
+        if (font is not IDispatch dispatch) return null;
         object? Get(string name)
         {
             if (TryResolveDispId(dispatch, name, out var id) < 0)
@@ -1765,18 +1942,26 @@ public class VbAxHost : AxHost, IVbControl
     /// control's Font property. No-op when the control has no Font
     /// property.</summary>
     public void SetOcxFont(string name, double size, bool bold,
-        bool italic, bool underline, bool strikethrough)
+        bool italic, bool underline, bool strikethrough) =>
+        SetOcxFontProperty("Font", name, size, bold, italic,
+            underline, strikethrough);
+
+    /// <summary>Apply a BeginProperty Font block to any
+    /// Font-typed property (HeaderFont, TitleFont, ...).</summary>
+    public void SetOcxFontProperty(string propertyName, string name,
+        double size, bool bold, bool italic, bool underline,
+        bool strikethrough)
     {
         if (!_ocxCreated)
         {
-            _queue.Add(new QueuedOcxAction("font", "", 0, null, 0,
-                null, Strict: false,
+            _queue.Add(new QueuedOcxAction("font", propertyName,
+                0, null, 0, null, Strict: false,
                 Font: (name, size, bold, italic, underline,
                        strikethrough)));
             return;
         }
         var dispatch = Dispatch;
-        if (TryResolveDispId(dispatch, "Font", out var id) < 0)
+        if (TryResolveDispId(dispatch, propertyName, out var id) < 0)
             return;
         var stdFontType = Type.GetTypeFromCLSID(
             new Guid("0BE35203-8F91-11CE-9DE3-00AA004BB851"));
@@ -1795,7 +1980,7 @@ public class VbAxHost : AxHost, IVbControl
             SetDispatchProperty(fontDispatch, "Underline", underline, 11);
             SetDispatchProperty(fontDispatch, "Strikethrough",
                 strikethrough, 11);
-            SetOcxPropertyRef("Font", id, font, 9);
+            SetOcxPropertyRef(propertyName, id, font, 9);
         }
         finally
         {
