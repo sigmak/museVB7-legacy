@@ -193,6 +193,17 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
       플레이스홀더+win-x86 안내가 뜬다. x86 IDE로 다시 열면
       실제 Spread 그리드가 그려지고 MaxCols/MaxRows 등 속성이
       인스펙터에 뜬다)
+- [ ] **Farpoint Spread FPSPRU80 타입 라이브러리 모델 로드**
+      (2026-12-13 재확인: win-x86 헬퍼가
+      `Internal CLR error 0x80131506` /
+      `MngdSafeArrayMarshaler`에서 죽어 FPSPRU801이
+      플레이스홀더로만 보이던 문제 수정 — `ITypeInfo::GetNames`의
+      BSTR* 배열을 SAFEARRAY로 마샬링하던 선언을 고침).
+      x86 IDE에서 FPSPRU80 참조를 추가하면 헬퍼가 죽지 않고
+      모델이 로드돼 도구상자에 fpSpread 항목이 뜨고, 폼에
+      올리면 실제 Spread가 그려지며, 열거형
+      (ScrollBars 등)/속성/이벤트가 인스펙터에 뜬다.
+      Output에 "type-library helper crashed"가 없어야 한다
 - [ ] **Farpoint Spread 전체 기능**: 폼의 Spread에서
       MaxCols/MaxRows를 인스펙터로 바꾸고, 코드에서
       `spr.Col = 1`, `spr.Row = 1`, `spr.Text = "hello"`가
