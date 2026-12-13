@@ -266,8 +266,15 @@ public static class VbCompiler
     /// (the template carries a 64-char placeholder hash). This keeps
     /// Make a single Roslyn compile — no SDK publish step, no
     /// self-contained bundle. VB7_APPHOST overrides the template path.
+    /// When <paramref name="version"/> is given, a Win32 VERSIONINFO
+    /// resource is stamped into the exe (the bare template has no
+    /// resource directory, so Explorer showed no file properties);
+    /// <paramref name="exeFileName"/> is the final exe name after a
+    /// possible ExeName rename, used for InternalName/
+    /// OriginalFilename.
     /// </summary>
-    public static byte[] CreateAppHost(string dllFileName)
+    public static byte[] CreateAppHost(string dllFileName,
+        VersionInfo? version = null, string? exeFileName = null)
     {
         var template = FindAppHostTemplate()
             ?? throw new CompileException(
@@ -297,6 +304,12 @@ public static class VbCompiler
         var subsystemOffset = peOffset + 4 + 20 + 68;
         if (subsystemOffset + 2 <= bytes.Length)
             BitConverter.GetBytes((ushort)2).CopyTo(bytes, subsystemOffset);
+        if (version is not null)
+        {
+            var assemblyName = Path.GetFileNameWithoutExtension(dllFileName);
+            bytes = PeVersionResource.Stamp(bytes, version,
+                exeFileName ?? assemblyName + ".exe", assemblyName);
+        }
         return bytes;
     }
 

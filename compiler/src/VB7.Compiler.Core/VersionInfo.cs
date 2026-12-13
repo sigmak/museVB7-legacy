@@ -4,8 +4,11 @@ namespace VB7.Compiler;
 
 // ---------------------------------------------------------------------
 // Version information (VB6 Project Properties > Make tab), embedded
-// in the produced dll/exe as assembly attributes, from which the
-// Win32 version resource (Explorer file properties) is generated.
+// in the produced dll/exe as assembly attributes AND as a Win32
+// VERSIONINFO resource stamped into the exe itself (see
+// PeVersionResource — the framework apphost template has no resource
+// directory, so attributes alone left Explorer's file-properties
+// sheet for Project1.exe blank).
 //
 // .vbp storage uses the VB6 keys so a VB6 project keeps its values:
 //   MajorVer / MinorVer / RevisionVer          (1.0.0)

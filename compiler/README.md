@@ -20,6 +20,8 @@ src/VB7.Compiler.Core/  파서(기존 ANTLR 재사용) → AST → 의미 분석
                           폼 디자이너 3단계 B와 공유)
                         + WinFormsCodeGen.cs (.frm → WinForms 폼 생성)
                         + Deployment.cs (배포 형태 5종, publish 배관)
+                        + VersionInfo.cs / PeVersionResource.cs
+                          (버전 정보 + exe VERSIONINFO 스탬프)
 src/vb7c/               커맨드 라인 도구 (.bas/.cls/.frm/.vbp)
 src/VB7.Designer.Core/  디자이너 코어 (헤드리스, WinForms 의존 없음:
                         세션/선택/팔레트/스냅/속성 편집/핸들러 스텁/
@@ -61,7 +63,7 @@ export PATH="$HOME/.dotnet:$PATH"
 dotnet build VB7.slnx -c Release
 # 폼 프로젝트 → win-x64 WinForms exe (프레임워크 종속)
 dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out
-# /tmp/vb7out: Calculator.exe(160,768) + Calculator.dll + runtimeconfig/deps.json
+# /tmp/vb7out: Calculator.exe(161,792) + Calculator.dll + runtimeconfig/deps.json
 #              + VB7.Runtime.dll + VB7.WinForms.dll (실행 파일만)
 # 생성된 Calculator.cs 등 중간 산출물은 프로젝트 옆 obj/ 폴더에 들어간다
 # Windows + .NET 10 Desktop Runtime에서 Calculator.exe 실행
@@ -118,16 +120,17 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
   핸들러 스텁 생성(컨트롤 배열 Index 포함), vb7c 명령 구성.
-- 크기 (프레임워크 종속): exe(apphost) 160,768 bytes, 샘플 dll
-  4,608–6,656 bytes, `VB7.Runtime.dll` 53,760 bytes,
-  `VB7.WinForms.dll` 41,984 bytes. Calculator 전체 264,199 bytes
-  (6개 파일). 배포 옵션별 크기표는 `DEPLOYMENT.md`.
+- 크기 (프레임워크 종속): exe(apphost+버전 리소스) 161,792 bytes,
+  Calculator dll 8,192 bytes, `VB7.Runtime.dll` 58,368 bytes,
+  `VB7.WinForms.dll` 66,048 bytes. Calculator 전체 295,431 bytes
+  (6개 파일, 2026-12-13 재측정). 배포 옵션별 크기표는
+  `DEPLOYMENT.md`.
   인터프리터 AOT exe 35MB와 비교하면 1% 미만이다.
 - 디자이너 크기 (win-x64 프레임워크 종속 퍼블리시): exe(apphost)
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다.
-- IdeCheck 37/37: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+- IdeCheck 41/41: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
@@ -138,7 +141,9 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   시작 취소(빈 IDE)/기존 프로젝트 열기·누락 파일 메시지/덮어쓰기
   결정, 출력 배치(obj/ 중간 산출물, bin/ 실행 파일만, 실제 vb7c
   Make 실행으로 확인), Git 상태 파싱/.gitignore/명령 구성/임시
-  저장소 초기화·상태·커밋, 외부 참조(아래) 왕복/카탈로그/컴파일.
+  저장소 초기화·상태·커밋, 외부 참조(아래) 왕복/카탈로그/컴파일,
+  exe 버전 리소스 스탬프(framework apphost/single-file, PE 파싱
+  으로 전 필드 검증).
 - IDE 크기 (win-x64 프레임워크 종속 퍼블리시): 폴더 전체
   11,224,979 bytes/16개 파일, 대부분 Roslyn(9,727,568 bytes).
   5단계에서 Release PDB를 제거했다 (11,600,519/23개에서 감소).
@@ -148,8 +153,8 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
 
 ## 5단계 범위 (배포와 다듬기)
 
-- **배포 형태 5종**: `framework`(기본, 264KB, .NET 10 Desktop
-  Runtime 필요, SDK 불필요), `single-file`(277KB, 파일 하나),
+- **배포 형태 5종**: `framework`(기본, 295KB, .NET 10 Desktop
+  Runtime 필요, SDK 불필요), `single-file`(305KB, 파일 하나),
   `self-contained`(114MB/220개 파일), `self-contained-single-file`
   (107MB), `self-contained-compressed`(49MB). Calculator 기준
   실측값이며 전체 표와 성격 비교는 `DEPLOYMENT.md`. 기본값 아닌
@@ -198,10 +203,19 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   "빌드할 때마다 자동 증가"를 켜면(VB7AutoIncrementVersion=1)
   성공한 Make/Build마다 Revision이 1씩 올라 exe에 반영되고
   .vbp가 갱신된다 (1.0.0 → 1.0.1 → …; 실패한 빌드는 올리지
-  않는다). 버전 정보는 어셈블리 속성으로 생성 C#에 들어가
-  framework/single-file 등 모든 배포 형태의 dll/exe 파일 속성에
-  표시된다 (framework 모드의 apphost exe 자체는 범용 스텁이라
-  버전 리소스가 없고, 옆의 dll이 가진다).
+  않는다). 버전 정보는 어셈블리 속성으로 생성 C#에 들어가고,
+  Win32 VERSIONINFO 리소스로 exe 자체에도 직접 스탬프된다
+  (`PeVersionResource.cs` — 관리 코드 PE 리소스 편집기).
+  framework 모드의 apphost 템플릿에는 리소스 디렉터리가 없어
+  예전에는 Project1.exe 파일 속성이 비어 있었고(2026-12-13
+  Windows 테스트에서 발견), 지금은 모든 배포 형태
+  (framework/single-file/self-contained 계열)의 exe 파일 속성
+  > 자세히에 파일 설명/파일 버전/제품 이름/제품 버전/저작권/
+  회사가 표시된다. InternalName/OriginalFilename은 ExeName
+  변경 후의 최종 exe 이름이다. 버전 키가 없는 프로젝트는
+  VB6 기본값 1.0.0으로 스탬프된다. 옆의 dll도 같은 정보를
+  가진다. manifest 등 기존 리소스와 single-file 번들
+  오버레이는 보존된다.
 - **Git 연동 v1**: 시스템 git CLI 사용 (무거운 라이브러리 없음).
   프로젝트 폴더가 저장소 안이면 상태 표시줄에 브랜치+변경 수,
   탐색기 파일에 `[M]`/`[?]`/`[A]` 마커가 뜬다. Source Control
