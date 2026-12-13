@@ -706,13 +706,48 @@ public sealed class DesignCanvas : Panel
             // designed (UserMode = False), like VB6.
             host.AmbientUserMode = false;
             host.AmbientDisplayName = control.Name;
-            // Force creation now so a broken OCX falls back to the
-            // placeholder instead of failing later on the canvas.
-            host.EnsureOcx();
+            // Do NOT force creation here: the host is not sited yet
+            // (no parent, no IOleClientSite), and controls like
+            // Farpoint Spread refuse or misbehave when created
+            // unsited. Creation is forced in EndInitOcx, after
+            // AddVisuals parents the host — the WinForms designer
+            // order (BeginInit -> site -> EndInit).
             _ocxReasons.Remove(control);
             LogOcxOnce(control.Name, decision.LogLine);
-            // The OCX's own property pages (ISpecifyPropertyPages),
-            // VB6 right-click "Properties..." verb.
+            return host;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or
+                                       System.Runtime.InteropServices
+                                           .COMException)
+        {
+            // Specific reason on the placeholder + Output log —
+            // never a generic rectangle (2026-12-13).
+            var (reason, log) = AxHosting.ActivationFailure(
+                control.Name, control.TypeName,
+                model.CoClass.Clsid.ToString("B"), ex);
+            _ocxReasons[control] = reason;
+            LogOcxOnce(control.Name, log);
+            return null;
+        }
+    }
+
+    /// <summary>Complete the AxHost BeginInit/EndInit protocol
+    /// after the host is sited in its parent, then force creation
+    /// so a broken OCX is swapped for the labeled placeholder
+    /// (specific reason + Output log) instead of a dead rectangle.
+    /// The canvas stays up either way.</summary>
+    private void EndInitOcx(FrmControl control, Control visual)
+    {
+        if (visual is not VbAxHost host) return;
+        try
+        {
+            ((System.ComponentModel.ISupportInitialize)host)
+                .EndInit();
+            host.EnsureOcx();
+            // The OCX's own property pages
+            // (ISpecifyPropertyPages), VB6 right-click
+            // "Properties..." verb. Probed only after successful
+            // sited creation — probing forces creation.
             if (host.HasOcxPropertyPages)
             {
                 var menu = new ContextMenuStrip();
@@ -734,33 +769,6 @@ public sealed class DesignCanvas : Panel
                 menu.Items.Add(item);
                 host.ContextMenuStrip = menu;
             }
-            return host;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or
-                                       System.Runtime.InteropServices
-                                           .COMException)
-        {
-            // Specific reason on the placeholder + Output log —
-            // never a generic rectangle (2026-12-13).
-            var (reason, log) = AxHosting.ActivationFailure(
-                control.Name, control.TypeName,
-                model.CoClass.Clsid.ToString("B"), ex);
-            _ocxReasons[control] = reason;
-            LogOcxOnce(control.Name, log);
-            return null;
-        }
-    }
-
-    /// <summary>Complete the AxHost BeginInit/EndInit protocol
-    /// after the host is sited in its parent. A failure here is
-    /// logged with the specific error; the canvas stays up.</summary>
-    private void EndInitOcx(FrmControl control, Control visual)
-    {
-        if (visual is not VbAxHost host) return;
-        try
-        {
-            ((System.ComponentModel.ISupportInitialize)host)
-                .EndInit();
         }
         catch (Exception ex) when (ex is InvalidOperationException or
                                        System.Runtime.InteropServices
@@ -770,7 +778,38 @@ public sealed class DesignCanvas : Panel
                 control.Name, control.TypeName, host.Clsid, ex);
             _ocxReasons[control] = reason;
             LogOcxOnce(control.Name, log);
+            ReplaceWithOcxPlaceholder(control, host, reason);
         }
+    }
+
+    /// <summary>Swap a failed OCX host for the labeled placeholder
+    /// in place (same parent, index, bounds and gestures), so the
+    /// reason is visible on the canvas, not just in the log.</summary>
+    private void ReplaceWithOcxPlaceholder(FrmControl control,
+        VbAxHost host, string reason)
+    {
+        if (host.Parent is not { } parent) return;
+        var placeholder = new VbOcxPlaceholder
+        {
+            OcxTypeName = control.TypeName,
+            Caption = control.GetString("Caption") ?? control.Name,
+            Reason = reason,
+            Tag = control,
+            Bounds = host.Bounds,
+            Font = FontFrom(control) ?? Theme.Ui,
+        };
+        placeholder.MouseDown += (_, e) =>
+            OnControlMouseDown(control, e, placeholder);
+        placeholder.MouseMove += OnMouseMove;
+        placeholder.MouseUp += OnMouseUp;
+        placeholder.DoubleClick += (_, _) =>
+            RequestDefaultHandler(control);
+        var index = parent.Controls.GetChildIndex(host);
+        parent.Controls.Remove(host);
+        parent.Controls.Add(placeholder);
+        parent.Controls.SetChildIndex(placeholder, index);
+        _visuals[control] = placeholder;
+        host.Dispose();
     }
 
     /// <summary>Apply stored .frm properties to the hosted OCX

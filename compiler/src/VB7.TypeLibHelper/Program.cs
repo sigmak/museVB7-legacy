@@ -58,12 +58,3 @@ internal static class Program
     }
 }
 
-namespace VB7.Compiler
-{
-    // Linked-source shim: PeBitness.cs (AxProjectBitness.Decide)
-    // throws CompileException, defined in Compiler.Core's Ast.cs
-    // which the helper deliberately does not link. Same shape, own
-    // assembly — the helper never throws it in practice.
-    public sealed class CompileException(string message)
-        : Exception(message);
-}

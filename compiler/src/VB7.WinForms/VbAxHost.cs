@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using VB7.Compiler.ActiveX;
 
 namespace VB7.WinForms;
 
@@ -340,6 +341,7 @@ public class VbAxHost : AxHost, IVbControl
         object? ocx;
         try
         {
+            ApplyLicenseKey();
             ocx = GetOcx();
         }
         catch (Exception ex)
@@ -364,6 +366,9 @@ public class VbAxHost : AxHost, IVbControl
 
     protected override void OnHandleCreated(EventArgs e)
     {
+        // Handle creation can trigger OCX creation inside AxHost;
+        // the license key must be in place before that.
+        ApplyLicenseKey();
         base.OnHandleCreated(e);
         if (!_ocxCreated && GetOcx() is not null)
         {
@@ -426,22 +431,19 @@ public class VbAxHost : AxHost, IVbControl
 
     private InvalidOperationException CreationFailure(Exception? inner)
     {
+        // Evidence-based diagnosis (AxActivation): both bitnesses
+        // from the registered server's PE header, the registry
+        // view it was found in, and the real HRESULT. The old
+        // message guessed "bitness" whenever anything was
+        // registered — wrong for licensed controls (Farpoint
+        // Spread) and useless for missing dependencies.
         var name = OcxTypeName.Length > 0 ? OcxTypeName : "ActiveX control";
-        var process = Environment.Is64BitProcess ? "64-bit" : "32-bit";
-        var registered = IsRegistered(_clsid);
-        var cause = registered
-            ? $"it is registered, but this process is {process} and " +
-              "an in-process OCX must match the host bitness (most " +
-              "legacy OCXs are 32-bit: the made program must target " +
-              "win-x86, and the IDE must run as win-x86 to design " +
-              "with the real control)"
-            : "it is not registered on this machine; register it " +
-              "with regsvr32 (32-bit OCX: " +
-              @"C:\Windows\SysWOW64\regsvr32.exe) or install the " +
-              "product that ships it";
         return new InvalidOperationException(
-            $"Cannot create ActiveX control {name} (CLSID {_clsid}): " +
-            cause + ".",
+            AxActivation.ComposeCreationFailure(
+                name, _clsid, PeBitness.CurrentProcess,
+                RegisteredServer(_clsid),
+                AxActivation.ExtractHResult(inner),
+                inner?.Message),
             inner);
     }
 
@@ -450,30 +452,49 @@ public class VbAxHost : AxHost, IVbControl
     public static bool IsRegistered(string clsid) =>
         RegisteredServerPath(clsid) is not null;
 
-    /// <summary>Registered in-process server path for a CLSID, from
-    /// the 64-bit or 32-bit (WOW6432Node) registry view.</summary>
-    public static string? RegisteredServerPath(string clsid)
+    /// <summary>Registered in-process server path for a CLSID,
+    /// normalized (quotes stripped, environment variables
+    /// expanded), from the registry view matching this process
+    /// first — a same-CLSID registration in the other view must
+    /// not shadow the one COM activation here can actually use.</summary>
+    public static string? RegisteredServerPath(string clsid) =>
+        RegisteredServer(clsid)?.Path;
+
+    /// <summary>Full registration facts for a CLSID: server path,
+    /// registry view, ThreadingModel, file existence and the
+    /// server file's PE bitness.</summary>
+    internal static AxRegisteredServer? RegisteredServer(
+        string clsid)
     {
-        foreach (var view in new[]
-                 {
-                     RegistryView.Registry64, RegistryView.Registry32,
-                 })
+        foreach (var view in AxActivation.ViewsToProbe(
+                     PeBitness.CurrentProcess))
         {
             try
             {
                 using var root = RegistryKey.OpenBaseKey(
-                    RegistryHive.ClassesRoot, view);
+                    RegistryHive.ClassesRoot,
+                    view == AxRegistryView.Registry32
+                        ? RegistryView.Registry32
+                        : RegistryView.Registry64);
                 using var key = root.OpenSubKey(
                     $@"CLSID\{clsid}\InprocServer32");
-                if (key?.GetValue(null) is string path &&
-                    path.Length > 0)
-                    return path;
+                if (key?.GetValue(null) is not string raw ||
+                    raw.Length == 0)
+                    continue;
+                var path = AxActivation.NormalizeServerPath(raw);
+                var exists = File.Exists(path);
+                return new AxRegisteredServer(
+                    path, view,
+                    key.GetValue("ThreadingModel") as string,
+                    exists,
+                    exists ? PeBitness.ReadFile(path)
+                           : AxBitness.Unknown);
             }
             catch (Exception ex) when (ex is System.Security.SecurityException
                                            or UnauthorizedAccessException
                                            or IOException)
             {
-                // Registry view unavailable: treat as unregistered.
+                // Registry view unavailable: try the other view.
             }
         }
         return null;
@@ -943,11 +964,87 @@ public class VbAxHost : AxHost, IVbControl
     // ---- license ---------------------------------------------------------
 
     /// <summary>Design-time license key for licensed controls
-    /// (TYPEFLAG_FLICENSED), recorded for the designer. Honest
-    /// limit: .NET AxHost exposes no LicenseKey hook, so a
-    /// control that demands IClassFactory2 licensing at creation
-    /// still fails with the clear creation error.</summary>
+    /// (TYPEFLAG_FLICENSED, e.g. Farpoint Spread). When set — or
+    /// when a key is registered under HKCR\Licenses\&lt;CLSID&gt;,
+    /// where control installers put the developer license —
+    /// AxHost creates the control through
+    /// IClassFactory2.CreateInstanceLic instead of plain
+    /// CoCreateInstance, which licensed controls refuse with
+    /// CLASS_E_NOTLICENSED (0x80040112).</summary>
     public string? OcxLicenseKey { get; set; }
+
+    /// <summary>Hand the license key to AxHost before creation.
+    /// AxHost exposes no public license hook (its licenseKey is a
+    /// private field normally filled from the serialized OcxState
+    /// by AxImp-generated wrappers), so set it by reflection —
+    /// the documented KB326652 approach. No-op when no key is
+    /// known or the field shape changes.</summary>
+    private void ApplyLicenseKey()
+    {
+        var license = OcxLicenseKey ?? RegisteredLicenseKey(_clsid);
+        if (license is null) return;
+        try
+        {
+            for (var type = typeof(AxHost); type is not null;
+                 type = type.BaseType)
+            {
+                var field = type.GetField("licenseKey",
+                        System.Reflection.BindingFlags.NonPublic |
+                        System.Reflection.BindingFlags.Instance) ??
+                    type.GetField("_licenseKey",
+                        System.Reflection.BindingFlags.NonPublic |
+                        System.Reflection.BindingFlags.Instance);
+                if (field is null) continue;
+                if (field.GetValue(this) is null)
+                    field.SetValue(this, license);
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is
+            System.Reflection.TargetException or
+            FieldAccessException or MemberAccessException)
+        {
+            // Creation will fail with the licensed-control
+            // diagnosis instead of a reflection error.
+        }
+    }
+
+    /// <summary>Developer license key from HKCR\Licenses\&lt;CLSID&gt;
+    /// (process-matching registry view first), or null when the
+    /// control installer registered none.</summary>
+    internal static string? RegisteredLicenseKey(string clsid)
+    {
+        foreach (var view in AxActivation.ViewsToProbe(
+                     PeBitness.CurrentProcess))
+        {
+            try
+            {
+                using var root = RegistryKey.OpenBaseKey(
+                    RegistryHive.ClassesRoot,
+                    view == AxRegistryView.Registry32
+                        ? RegistryView.Registry32
+                        : RegistryView.Registry64);
+                foreach (var keyName in new[]
+                         {
+                             $@"Licenses\{clsid}",
+                             $@"Licenses\{clsid.Trim('{', '}')}",
+                         })
+                {
+                    using var key = root.OpenSubKey(keyName);
+                    if (key?.GetValue(null) is string license &&
+                        license.Length > 0)
+                        return license;
+                }
+            }
+            catch (Exception ex) when (ex is System.Security.SecurityException
+                                           or UnauthorizedAccessException
+                                           or IOException)
+            {
+                // No readable license in this view.
+            }
+        }
+        return null;
+    }
 
     private object? InvokeDispatch(string name, int dispid,
         DispatchFlags flags, object?[] args, int[]? vtHints) =>
@@ -2134,22 +2231,14 @@ public class VbComObject : IDisposable
     }
 
     private InvalidOperationException CreationFailure(
-        Exception? inner)
-    {
-        var process = Environment.Is64BitProcess ? "64-bit" : "32-bit";
-        var registered = Clsid.Length > 0 &&
-                         VbAxHost.IsRegistered(Clsid);
-        var cause = registered
-            ? $"it is registered, but this process is {process} " +
-              "and an in-process COM server must match the host " +
-              "bitness (most legacy servers are 32-bit: the made " +
-              "program must target win-x86)"
-            : "it is not registered on this machine; register it " +
-              "with regsvr32 or install the product that ships it";
-        return new InvalidOperationException(
-            $"Cannot create COM object {DisplayName()} " +
-            $"(CLSID {Clsid}): {cause}.", inner);
-    }
+        Exception? inner) =>
+        new(AxActivation.ComposeCreationFailure(
+                DisplayName(), Clsid, PeBitness.CurrentProcess,
+                Clsid.Length > 0
+                    ? VbAxHost.RegisteredServer(Clsid) : null,
+                AxActivation.ExtractHResult(inner),
+                inner?.Message, kind: "COM object"),
+            inner);
 
     private VbAxHost.IDispatch Dispatch =>
         (VbAxHost.IDispatch)DispatchObject;

@@ -242,6 +242,18 @@ SysWOW64의 regsvr32). 32비트 .NET 10 Desktop Runtime을
       (비트수 양쪽 값/CLSID/타입 라이브러리 로드 오류/활성화
       HRESULT)가 적혀 있고 Output에도 같은 내용이 남는다 —
       이유 없는 사각형이면 버그다
+- [ ] **fpSpread 활성화 실패 진단** (2026-12-13 재확인:
+      x86 IDE에서 fpSpread가 "registered, but this process is
+      32-bit and an in-process OCX must match the host bitness"
+      라는 잘못된 비트수 추측 메시지로 실패하던 문제 수정).
+      이제 디자이너는 호스트를 부모에 앉힌 뒤(EndInit 후)
+      생성을 강제하고, 라이선스 키(HKCR\Licenses\<CLSID>)를
+      AxHost에 전달한다. 실제 Spread가 그려져야 한다. 그래도
+      플레이스홀더면 이유에 서버 비트수+프로세스 비트수 양쪽,
+      등록 서버 경로/레지스트리 뷰, HRESULT(예: 0x80040112
+      CLASS_E_NOTLICENSED = 라이선스, 0x8007007E = 의존 DLL
+      없음)가 적혀 있어야 한다 — 그 문구를 그대로 알려주면
+      원인을 바로 좁힐 수 있다
 - [ ] Object Inspector에 타입 라이브러리의 속성(Rows/Cols 등)이
       OCX 카테고리로 뜨고, Rows를 바꾸면 캔버스의 실제 그리드
       행 수가 바뀐다. BackColor는 색상 선택, Font는 폰트

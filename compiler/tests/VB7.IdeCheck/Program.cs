@@ -3186,6 +3186,119 @@ Check("ocx: designer hosting decision matrix + specific reasons", () =>
         "activation failure reason names HRESULT, never generic");
 });
 
+Check("ocx: activation diagnosis probes process registry view first", () =>
+{
+    // A CLSID registered in both views must resolve to the view
+    // this process can activate; the other view is diagnostic.
+    Assert(AxActivation.ViewsToProbe(AxBitness.X86)[0] ==
+           AxRegistryView.Registry32,
+        "x86 process probes WOW6432Node view first");
+    Assert(AxActivation.ViewsToProbe(AxBitness.X64)[0] ==
+           AxRegistryView.Registry64,
+        "x64 process probes native view first");
+    // Real InprocServer32 shapes: quoted and env-var paths must
+    // normalize before File.Exists / PE bitness checks.
+    Environment.SetEnvironmentVariable("VB7_TEST_OCX_DIR",
+        @"C:\Windows\SysWOW64");
+    Assert(AxActivation.NormalizeServerPath(
+               @"""%VB7_TEST_OCX_DIR%\SPR32X80.OCX""") ==
+           @"C:\Windows\SysWOW64\SPR32X80.OCX",
+        "quoted env-var server path normalizes");
+    Assert(AxActivation.NormalizeServerPath(
+               @"  C:\OCX\a.ocx ") == @"C:\OCX\a.ocx",
+        "plain server path trims");
+    // Synthetic PE headers: server bitness from Machine field.
+    static byte[] Pe(ushort machine)
+    {
+        var bytes = new byte[0x100];
+        bytes[0] = (byte)'M'; bytes[1] = (byte)'Z';
+        BitConverter.GetBytes(0x80).CopyTo(bytes, 0x3C);
+        bytes[0x80] = (byte)'P'; bytes[0x81] = (byte)'E';
+        BitConverter.GetBytes(machine).CopyTo(bytes, 0x84);
+        return bytes;
+    }
+    Assert(PeBitness.Read(Pe(0x014c)) == AxBitness.X86 &&
+           PeBitness.Read(Pe(0x8664)) == AxBitness.X64,
+        "PE machine type gives server bitness");
+});
+
+Check("ocx: activation HRESULT extraction and mapping", () =>
+{
+    var wrapped = new InvalidOperationException("outer",
+        new System.Reflection.TargetInvocationException(
+            new System.Runtime.InteropServices.COMException(
+                "not licensed", unchecked((int)0x80040112))));
+    Assert(AxActivation.ExtractHResult(wrapped) ==
+           unchecked((int)0x80040112),
+        "deepest COM HRESULT extracted through wrappers");
+    Assert(AxActivation.ExtractHResult(
+               new InvalidOperationException("plain")) is null,
+        "no COM exception means no HRESULT");
+    Assert(AxActivation.DescribeHResult(
+               unchecked((int)0x80040154)).Name ==
+           "REGDB_E_CLASSNOTREG" &&
+           AxActivation.DescribeHResult(
+               unchecked((int)0x8007007E)).Guidance
+               .Contains("dependency"),
+        "known HRESULTs map to name + guidance");
+    Assert(AxActivation.DescribeHResult(
+               unchecked((int)0x80049999)).Name == "",
+        "unknown HRESULT gets no invented explanation");
+});
+
+Check("ocx: activation failure message states both bitnesses + HRESULT", () =>
+{
+    // 2026-12-13 user test: fpSpread in the x86 IDE failed and
+    // the message guessed bitness without naming the OCX's own.
+    var spread = new AxRegisteredServer(
+        @"C:\Windows\SysWOW64\FPSPRU80.OCX",
+        AxRegistryView.Registry32, "Apartment",
+        FileExists: true, AxBitness.X86);
+    var licensed = AxActivation.ComposeCreationFailure(
+        "FPUSpreadADO.fpSpread",
+        "{de52502e-f837-492b-ae14-a182531afaf4}",
+        AxBitness.X86, spread,
+        unchecked((int)0x80040112));
+    Assert(licensed.Contains("server is 32-bit (x86)") &&
+           licensed.Contains("this process is 32-bit (x86)") &&
+           licensed.Contains("WOW6432Node") &&
+           licensed.Contains("FPSPRU80.OCX") &&
+           licensed.Contains("0x80040112") &&
+           licensed.Contains("CLASS_E_NOTLICENSED") &&
+           licensed.Contains("license"),
+        "matching bitness + NOTLICENSED: both bitnesses, path, " +
+        "HRESULT, license guidance");
+    Assert(!licensed.Contains("bitnesses differ"),
+        "no bitness-mismatch advice when bitnesses match");
+
+    var mismatch = AxActivation.ComposeCreationFailure(
+        "FPUSpreadADO.fpSpread", "{de52502e}",
+        AxBitness.X64, spread,
+        unchecked((int)0x80040154));
+    Assert(mismatch.Contains("server is 32-bit (x86)") &&
+           mismatch.Contains("this process is 64-bit (x64)") &&
+           mismatch.Contains("bitnesses differ") &&
+           mismatch.Contains("win-x86") &&
+           mismatch.Contains("REGDB_E_CLASSNOTREG"),
+        "real mismatch: both bitnesses + win-x86 advice + HRESULT");
+
+    var stale = AxActivation.ComposeCreationFailure(
+        "Acme.Grid", "{11111111}", AxBitness.X86,
+        spread with { FileExists = false,
+                      ServerBitness = AxBitness.Unknown },
+        unchecked((int)0x80070002));
+    Assert(stale.Contains("does not exist") &&
+           stale.Contains("stale"),
+        "missing server file is called stale registration");
+
+    var unregistered = AxActivation.ComposeCreationFailure(
+        "Acme.Grid", "{11111111}", AxBitness.X86, null,
+        unchecked((int)0x80040154));
+    Assert(unregistered.Contains("no InprocServer32") &&
+           unregistered.Contains(@"SysWOW64\regsvr32"),
+        "unregistered names the missing registration + fix");
+});
+
 Check("ocx: same-bitness helper uses matching dotnet host", () =>
 {
     // Bare "dotnet" resolves via PATH (usually the 64-bit install):
