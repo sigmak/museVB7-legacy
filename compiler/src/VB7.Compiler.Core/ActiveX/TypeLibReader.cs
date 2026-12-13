@@ -190,7 +190,8 @@ internal static class AxTypeLibReaderInProcess
                             coclasses.Add(coclass);
                         break;
                     case TypeKind.Enum:
-                        if (ReadEnum(info) is { } enumDef)
+                        if (ReadEnum(info, diagnostics)
+                                is { } enumDef)
                             enums.Add(enumDef);
                         break;
                     case TypeKind.Module:
@@ -199,7 +200,8 @@ internal static class AxTypeLibReaderInProcess
                             modules.Add(module);
                         break;
                     case TypeKind.Record:
-                        if (ReadRecord(info) is { } record)
+                        if (ReadRecord(info, diagnostics)
+                                is { } record)
                         {
                             records.Add(record);
                             diagnostics.Add(
@@ -221,6 +223,15 @@ internal static class AxTypeLibReaderInProcess
                     // coclasses and member types, not standalone.
                 }
             }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                // One bad type must not lose the whole library
+                // (per-item isolation; see TryItem).
+                diagnostics.Add(
+                    $"type #{i} ({kind}): skipped " +
+                    $"({ex.GetType().Name}: {ex.Message})");
+            }
             finally { Marshal.ReleaseComObject(info); }
         }
         return new AxTypeLibrary(libName, libId, version, path,
@@ -239,7 +250,8 @@ internal static class AxTypeLibReaderInProcess
 
     /// <summary>TKIND_ENUM: every member name + value (VAR_CONST
     /// vars whose lpvarValue holds the integer).</summary>
-    private static AxEnum? ReadEnum(ITypeInfo info)
+    private static AxEnum? ReadEnum(ITypeInfo info,
+        List<string> diagnostics)
     {
         if (ReadTypeAttr(info) is not { } attr) return null;
         var members = new List<AxEnumMember>();
@@ -258,13 +270,17 @@ internal static class AxTypeLibReaderInProcess
                 {
                     var variant = Marshal
                         .PtrToStructure<VariantStruct>(varDesc.Union);
-                    value = VariantToObject(variant) is { } boxed
-                        ? Convert.ToInt32(boxed,
-                            System.Globalization
-                                .CultureInfo.InvariantCulture)
-                        : 0;
+                    value = EnumMemberValue(
+                        VariantToObject(variant));
                 }
                 members.Add(new AxEnumMember(names[0], value));
+            }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                diagnostics.Add(
+                    $"enum member #{i}: skipped " +
+                    $"({ex.GetType().Name}: {ex.Message})");
             }
             finally { info.ReleaseVarDesc(varPtr); }
         }
@@ -281,7 +297,8 @@ internal static class AxTypeLibReaderInProcess
     {
         if (ReadTypeAttr(info) is not { } attr) return null;
         var name = Documentation(info) ?? "";
-        var constants = ReadConstants(info, attr, name);
+        var constants = ReadConstants(info, attr, name,
+            diagnostics);
         for (var i = 0; i < attr.Funcs; i++)
         {
             if (info.GetFuncDesc(i, out var funcPtr) < 0 ||
@@ -297,6 +314,13 @@ internal static class AxTypeLibReaderInProcess
                         "entry point, not modeled as an OCX member " +
                         "(use a VB6 Declare)");
             }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                diagnostics.Add(
+                    $"module {name} function #{i}: skipped " +
+                    $"({ex.GetType().Name}: {ex.Message})");
+            }
             finally { info.ReleaseFuncDesc(funcPtr); }
         }
         return new AxModule(name, constants);
@@ -304,7 +328,8 @@ internal static class AxTypeLibReaderInProcess
 
     /// <summary>VAR_CONST vars of a type info as constants.</summary>
     private static List<AxConstant> ReadConstants(ITypeInfo info,
-        TypeAttr attr, string ownerName)
+        TypeAttr attr, string ownerName,
+        List<string> diagnostics)
     {
         var constants = new List<AxConstant>();
         for (var i = 0; i < attr.Vars; i++)
@@ -326,6 +351,13 @@ internal static class AxTypeLibReaderInProcess
                     ResolveType(info,
                         varDesc.ElemDescVar.TypeDesc), ownerName));
             }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                diagnostics.Add(
+                    $"{ownerName} constant #{i}: skipped " +
+                    $"({ex.GetType().Name}: {ex.Message})");
+            }
             finally { info.ReleaseVarDesc(varPtr); }
         }
         return constants;
@@ -334,7 +366,8 @@ internal static class AxTypeLibReaderInProcess
     private const int VarKindConst = 2;
 
     /// <summary>TKIND_RECORD: field names + types.</summary>
-    private static AxRecord? ReadRecord(ITypeInfo info)
+    private static AxRecord? ReadRecord(ITypeInfo info,
+        List<string> diagnostics)
     {
         if (ReadTypeAttr(info) is not { } attr) return null;
         var fields = new List<AxRecordField>();
@@ -351,6 +384,13 @@ internal static class AxTypeLibReaderInProcess
                 fields.Add(new AxRecordField(names[0],
                     ResolveType(info,
                         varDesc.ElemDescVar.TypeDesc)));
+            }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                diagnostics.Add(
+                    $"record field #{i}: skipped " +
+                    $"({ex.GetType().Name}: {ex.Message})");
             }
             finally { info.ReleaseVarDesc(varPtr); }
         }
@@ -369,23 +409,25 @@ internal static class AxTypeLibReaderInProcess
         // them, default-interface members winning name clashes.
         // Same for source (event) interfaces.
         var impls = new List<(ITypeInfo Info, ImplTypeFlags Flags)>();
-        for (var i = 0; i < attr.ImplTypes; i++)
-        {
-            if (info.GetImplTypeFlags(i, out var flags) < 0) continue;
-            if (info.GetRefTypeOfImplType(i, out var href) < 0) continue;
-            if (info.GetRefTypeInfo(href, out var impl) < 0 ||
-                impl is null)
-                continue;
-            var guid = TypeGuid(impl);
-            if (guid == IdispatchGuid || guid == IunknownGuid)
-            {
-                Marshal.ReleaseComObject(impl);
-                continue;
-            }
-            impls.Add((impl, flags));
-        }
         try
         {
+            for (var i = 0; i < attr.ImplTypes; i++)
+            {
+                if (info.GetImplTypeFlags(i, out var flags) < 0)
+                    continue;
+                if (info.GetRefTypeOfImplType(i, out var href) < 0)
+                    continue;
+                if (info.GetRefTypeInfo(href, out var impl) < 0 ||
+                    impl is null)
+                    continue;
+                var guid = TypeGuid(impl);
+                if (guid == IdispatchGuid || guid == IunknownGuid)
+                {
+                    Marshal.ReleaseComObject(impl);
+                    continue;
+                }
+                impls.Add((impl, flags));
+            }
             var ordered = impls
                 .OrderByDescending(x =>
                     (x.Flags & ImplTypeFlags.Default) != 0)
@@ -402,7 +444,11 @@ internal static class AxTypeLibReaderInProcess
             foreach (var (impl, flags) in ordered)
             {
                 var isSource = (flags & ImplTypeFlags.Source) != 0;
-                var members = ReadMembers(impl, isSource);
+                var members = TryItem(
+                        () => ReadMembers(impl, isSource, 0, null,
+                            diagnostics),
+                        $"{name} interface", diagnostics)
+                    ?? new Members(new(), new(), new());
                 skippedVtable += members.SkippedVtable;
                 if (isSource)
                 {
@@ -493,7 +539,8 @@ internal static class AxTypeLibReaderInProcess
     /// killed the IDE (2026-12-13 Windows test).</summary>
     private static Members ReadMembers(
         ITypeInfo info, bool isEventInterface, int depth = 0,
-        HashSet<Guid>? visitedInterfaces = null)
+        HashSet<Guid>? visitedInterfaces = null,
+        List<string>? diagnostics = null)
     {
         visitedInterfaces ??= new HashSet<Guid>();
         // Empty-GUID interfaces (some dispinterfaces) must not
@@ -532,9 +579,13 @@ internal static class AxTypeLibReaderInProcess
                     if (baseGuid == IdispatchGuid ||
                         baseGuid == IunknownGuid)
                         continue;
-                    var inherited = ReadMembers(baseInfo,
-                        isEventInterface, depth + 1,
-                        visitedInterfaces);
+                    var inherited = TryItem(
+                            () => ReadMembers(baseInfo,
+                                isEventInterface, depth + 1,
+                                visitedInterfaces, diagnostics),
+                            "base interface",
+                            diagnostics ??= new List<string>())
+                        ?? new Members(new(), new(), new());
                     foreach (var property in inherited.Properties)
                         properties[property.Name] = property;
                     methods.AddRange(inherited.Methods);
@@ -674,6 +725,13 @@ internal static class AxTypeLibReaderInProcess
                     }
                 }
             }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                diagnostics?.Add(
+                    $"member #{i}: skipped " +
+                    $"({ex.GetType().Name}: {ex.Message})");
+            }
             finally { info.ReleaseFuncDesc(funcPtr); }
         }
 
@@ -724,6 +782,13 @@ internal static class AxTypeLibReaderInProcess
                     NonBrowsable: (varDesc.VarFlags &
                         VarFlags.NonBrowsable) != 0);
             }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                diagnostics?.Add(
+                    $"variable #{i}: skipped " +
+                    $"({ex.GetType().Name}: {ex.Message})");
+            }
             finally { info.ReleaseVarDesc(varPtr); }
         }
 
@@ -742,51 +807,75 @@ internal static class AxTypeLibReaderInProcess
         var parameters = new List<AxParameter>();
         AxType? retvalType = null;
         var elemSize = Marshal.SizeOf<ElemDesc>();
-        for (var i = 0; i < func.Params; i++)
+        // A corrupt FUNCDESC must not walk off the ELEMDESC array:
+        // no array pointer means no parameters, and real members
+        // never approach this cap.
+        var paramCount = func.ParamElemDescs == IntPtr.Zero
+            ? 0 : Math.Clamp((int)func.Params, 0, 512);
+        for (var i = 0; i < paramCount; i++)
         {
-            var elem = Marshal.PtrToStructure<ElemDesc>(
-                func.ParamElemDescs + i * elemSize);
-            var type = ResolveType(info, elem.TypeDesc);
-            var flags = elem.ParamDesc.ParamFlags;
-            var optional = (flags & ParamFlags.Opt) != 0 ||
-                           func.ParamsOpt > 0 &&
-                           i >= func.Params - func.ParamsOpt;
-            object? defaultValue = null;
-            var hasDefault = false;
-            if ((flags & ParamFlags.HasDefault) != 0 &&
-                elem.ParamDesc.ParamDescEx != IntPtr.Zero)
+            try
             {
-                // PARAMDESCEX: ULONG cBytes, then VARIANT at the
-                // VARIANT alignment boundary (offset 4 on x86, 8 on
-                // x64). Reading at +4 on x64 misaligns every field
-                // and can hand PtrToStringBSTR a garbage pointer —
-                // a real crash vector with default-valued params
-                // (Farpoint Spread, 2026-12-13).
-                var variant = Marshal.PtrToStructure<VariantStruct>(
-                    elem.ParamDesc.ParamDescEx + IntPtr.Size);
-                defaultValue = VariantToObject(variant);
-                hasDefault = true;
-            }
-            if ((flags & ParamFlags.Lcid) != 0)
-                continue; // host-supplied locale, not a VB6 argument
-            if ((flags & ParamFlags.RetVal) != 0)
-            {
-                retvalType = type with { ByRef = false };
-                continue;
-            }
-            var paramName = i + 1 < names.Count && names[i + 1].Length > 0
-                ? names[i + 1] : "arg" + (i + 1);
-            var isParamArray = func.ParamsOpt == -1 &&
-                               i == func.Params - 1;
-            if (isParamArray && !type.IsArray)
-                type = type with
+                var elem = Marshal.PtrToStructure<ElemDesc>(
+                    func.ParamElemDescs + i * elemSize);
+                var type = ResolveType(info, elem.TypeDesc);
+                var flags = elem.ParamDesc.ParamFlags;
+                var optional = (flags & ParamFlags.Opt) != 0 ||
+                               func.ParamsOpt > 0 &&
+                               i >= func.Params - func.ParamsOpt;
+                object? defaultValue = null;
+                var hasDefault = false;
+                if ((flags & ParamFlags.HasDefault) != 0 &&
+                    elem.ParamDesc.ParamDescEx != IntPtr.Zero)
                 {
-                    IsArray = true,
-                    ElementType = type.Kind == AxVarType.Variant
-                        ? AxType.Variant : type,
-                };
-            parameters.Add(new AxParameter(paramName, type, optional,
-                defaultValue, hasDefault, isParamArray));
+                    // PARAMDESCEX: ULONG cBytes, then VARIANT at
+                    // the VARIANT alignment boundary (offset 4 on
+                    // x86, 8 on x64). Reading at +4 on x64
+                    // misaligns every field and can hand
+                    // PtrToStringBSTR a garbage pointer — a real
+                    // crash vector with default-valued params
+                    // (Farpoint Spread, 2026-12-13).
+                    var variant = Marshal
+                        .PtrToStructure<VariantStruct>(
+                            elem.ParamDesc.ParamDescEx +
+                            IntPtr.Size);
+                    defaultValue = VariantToObject(variant);
+                    hasDefault = true;
+                }
+                if ((flags & ParamFlags.Lcid) != 0)
+                    continue; // host locale, not a VB6 argument
+                if ((flags & ParamFlags.RetVal) != 0)
+                {
+                    retvalType = type with { ByRef = false };
+                    continue;
+                }
+                var paramName = i + 1 < names.Count &&
+                                names[i + 1].Length > 0
+                    ? names[i + 1] : "arg" + (i + 1);
+                var isParamArray = func.ParamsOpt == -1 &&
+                                   i == func.Params - 1;
+                if (isParamArray && !type.IsArray)
+                    type = type with
+                    {
+                        IsArray = true,
+                        ElementType = type.Kind == AxVarType.Variant
+                            ? AxType.Variant : type,
+                    };
+                parameters.Add(new AxParameter(paramName, type,
+                    optional, defaultValue, hasDefault,
+                    isParamArray));
+            }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                // Keep the parameter slot (indices/names of the
+                // rest must not shift); degrade it to Variant.
+                var paramName = i + 1 < names.Count &&
+                                names[i + 1].Length > 0
+                    ? names[i + 1] : "arg" + (i + 1);
+                parameters.Add(new AxParameter(paramName,
+                    AxType.Variant, Optional: false));
+            }
         }
         return (parameters, retvalType);
     }
@@ -799,8 +888,16 @@ internal static class AxTypeLibReaderInProcess
     /// other aliases) or a self-referential pointer chain must
     /// degrade to Variant, not recurse until StackOverflow —
     /// this runs on the Add Reference OK path (2026-12-13).</summary>
-    private static AxType ResolveType(ITypeInfo info, TypeDesc desc) =>
-        ResolveType(info, desc, new BoundedChain());
+    private static AxType ResolveType(ITypeInfo info, TypeDesc desc)
+    {
+        try { return ResolveType(info, desc, new BoundedChain()); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // A malformed TYPEDESC degrades to Variant; it must
+            // not lose the member, let alone the library.
+            return AxType.Variant;
+        }
+    }
 
     private static AxType ResolveType(
         ITypeInfo info, TypeDesc desc, BoundedChain chain)
@@ -1000,7 +1097,12 @@ internal static class AxTypeLibReaderInProcess
         }
     }
 
-    private static object? VariantToObject(VariantStruct variant) =>
+    // Internal (with VariantStruct) so headless checks can drive
+    // the value conversion without COM. The BSTR in a VT_BSTR
+    // variant is owned by the type library (lpvarValue /
+    // PARAMDESCEX) — copy it, never free it.
+    internal static object? VariantToObject(
+        VariantStruct variant) =>
         variant.VarType switch
         {
             0 or 1 => null, // VT_EMPTY / VT_NULL default
@@ -1013,30 +1115,79 @@ internal static class AxTypeLibReaderInProcess
             11 => variant.ShortValue != 0,
             8 => variant.Pointer == IntPtr.Zero
                 ? null : Marshal.PtrToStringBSTR(variant.Pointer),
+            14 => DecimalValue(variant), // VT_DECIMAL
+            16 => variant.SByteValue, // VT_I1
             17 => variant.ByteValue,
             18 => (ushort)variant.ShortValue,
             19 or 23 => unchecked((uint)variant.LongValue),
             20 => variant.Int64Value,
-            21 => unchecked((ulong)variant.Int64Value),
+            21 => variant.UInt64Value,
             _ => null,
         };
 
+    private static decimal? DecimalValue(VariantStruct variant)
+    {
+        try
+        {
+            return new decimal(
+                unchecked((int)(variant.UInt64Value & 0xFFFFFFFF)),
+                unchecked((int)(variant.UInt64Value >> 32)),
+                variant.DecimalHi32,
+                variant.DecimalSign != 0,
+                variant.DecimalScale);
+        }
+        catch (ArgumentException) { return null; }
+    }
+
+    /// <summary>Enum member value as int: typelib enum values are
+    /// LONG, but a VT_UI4/VT_I8 constant above int.MaxValue must
+    /// wrap (VB6 Long bit pattern), not throw OverflowException
+    /// and lose the whole enum/library.</summary>
+    internal static int EnumMemberValue(object? boxed) => boxed switch
+    {
+        null => 0,
+        int i => i,
+        uint u => unchecked((int)u),
+        long l => unchecked((int)l),
+        ulong ul => unchecked((int)ul),
+        _ => unchecked((int)Convert.ToInt64(boxed,
+            System.Globalization.CultureInfo.InvariantCulture)),
+    };
+
+    // GetDocumentation returns up to three caller-owned BSTRs
+    // (name, doc string, help file): capture and SysFreeString
+    // ALL of them — discarding doc/helpFile with out _ leaked a
+    // BSTR per call (thousands on a Farpoint-sized library).
     private static string? Documentation(ITypeLib typeLib, int index)
     {
-        if (typeLib.GetDocumentation(index, out var name, out _,
-                out _, out _) < 0 || name == IntPtr.Zero)
+        if (typeLib.GetDocumentation(index, out var name,
+                out var doc, out _, out var helpFile) < 0)
             return null;
-        try { return Marshal.PtrToStringBSTR(name); }
-        finally { Marshal.FreeBSTR(name); }
+        return TakeNameBstr(name, doc, helpFile);
     }
 
     private static string? Documentation(ITypeInfo info)
     {
-        if (info.GetDocumentation(-1, out var name, out _, out _,
-                out _) < 0 || name == IntPtr.Zero)
+        if (info.GetDocumentation(-1, out var name, out var doc,
+                out _, out var helpFile) < 0)
             return null;
-        try { return Marshal.PtrToStringBSTR(name); }
-        finally { Marshal.FreeBSTR(name); }
+        return TakeNameBstr(name, doc, helpFile);
+    }
+
+    private static string? TakeNameBstr(
+        IntPtr name, IntPtr doc, IntPtr helpFile)
+    {
+        try
+        {
+            return name == IntPtr.Zero
+                ? null : Marshal.PtrToStringBSTR(name);
+        }
+        finally
+        {
+            if (name != IntPtr.Zero) Marshal.FreeBSTR(name);
+            if (doc != IntPtr.Zero) Marshal.FreeBSTR(doc);
+            if (helpFile != IntPtr.Zero) Marshal.FreeBSTR(helpFile);
+        }
     }
 
     private static Guid TypeGuid(ITypeInfo info)
@@ -1048,21 +1199,82 @@ internal static class AxTypeLibReaderInProcess
         finally { info.ReleaseTypeAttr(attrPtr); }
     }
 
+    /// <summary>ITypeInfo::GetNames fills a CALLER-allocated array
+    /// of BSTRs (BSTR* rgBstrNames) — it is NOT a SAFEARRAY. The
+    /// previous declaration took [Out] IntPtr[], and the default
+    /// COM array marshaling is SAFEARRAY: the runtime built a
+    /// SAFEARRAY descriptor where the callee wrote raw BSTR
+    /// pointers, then MngdSafeArrayMarshaler walked the corrupted
+    /// descriptor and the helper died with an unrecoverable
+    /// Internal CLR error (0x80131506) reading Farpoint Spread
+    /// FPSPRU80's enums (2026-12-13 Windows test). Allocate the
+    /// BSTR* buffer ourselves, pass it as a bare pointer, read
+    /// each BSTR manually and SysFreeString it.</summary>
     private static List<string> Names(
         ITypeInfo info, int memId, int max)
     {
-        var buffer = new IntPtr[Math.Max(1, max)];
-        if (info.GetNames(memId, buffer, buffer.Length,
-                out var count) < 0)
-            return new List<string>();
-        var names = new List<string>();
-        for (var i = 0; i < count && i < buffer.Length; i++)
+        var capacity = Math.Max(1, max);
+        var buffer = Marshal.AllocHGlobal(
+            capacity * IntPtr.Size);
+        try
         {
-            if (buffer[i] == IntPtr.Zero) { names.Add(""); continue; }
-            try { names.Add(Marshal.PtrToStringBSTR(buffer[i]) ?? ""); }
-            finally { Marshal.FreeBSTR(buffer[i]); }
+            // Zero-init: on failure the callee may have written
+            // some entries; only non-zero slots hold BSTRs we own.
+            for (var i = 0; i < capacity; i++)
+                Marshal.WriteIntPtr(buffer, i * IntPtr.Size,
+                    IntPtr.Zero);
+            var hr = info.GetNames(memId, buffer, capacity,
+                out var count);
+            return ReadNamesBuffer(buffer,
+                hr < 0 ? 0 : count, capacity, freeBstrs: true);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Read up to <paramref name="count"/> BSTR pointers
+    /// from a caller-allocated BSTR* buffer (clamped to
+    /// <paramref name="capacity"/>; a bogus/negative count from a
+    /// broken type library must not walk off the buffer). Every
+    /// non-zero slot in the whole buffer is freed when
+    /// <paramref name="freeBstrs"/> is set, including entries
+    /// beyond count (partial fill on failure). Internal so the
+    /// headless checks can drive it with a synthetic buffer.</summary>
+    internal static List<string> ReadNamesBuffer(
+        IntPtr buffer, int count, int capacity, bool freeBstrs)
+    {
+        var names = new List<string>();
+        var take = Math.Clamp(count, 0, Math.Max(0, capacity));
+        for (var i = 0; i < Math.Max(0, capacity); i++)
+        {
+            var bstr = Marshal.ReadIntPtr(buffer, i * IntPtr.Size);
+            if (i < take)
+                names.Add(bstr == IntPtr.Zero
+                    ? ""
+                    : Marshal.PtrToStringBSTR(bstr) ?? "");
+            if (freeBstrs && bstr != IntPtr.Zero)
+                Marshal.FreeBSTR(bstr);
         }
         return names;
+    }
+
+    /// <summary>Per-item failure isolation for model building: one
+    /// malformed type/member in a type library (Farpoint-sized
+    /// libraries have thousands) must skip with a diagnostic, not
+    /// lose the whole model. Managed exceptions only — CLR fatal
+    /// errors cannot be caught, which is why the interop
+    /// declarations themselves have to be correct. Internal so
+    /// the headless checks can prove the isolation shape.</summary>
+    internal static T? TryItem<T>(Func<T?> read, string what,
+        List<string> diagnostics) where T : class
+    {
+        try { return read(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            diagnostics.Add(
+                $"{what}: skipped ({ex.GetType().Name}: " +
+                $"{ex.Message})");
+            return null;
+        }
     }
 
     // ---- registry (ProgID / server path) via advapi32 -----------------
@@ -1221,8 +1433,12 @@ internal static class AxTypeLibReaderInProcess
         [PreserveSig] int GetTypeComp(out IntPtr comp);
         [PreserveSig] int GetFuncDesc(int index, out IntPtr desc);
         [PreserveSig] int GetVarDesc(int index, out IntPtr desc);
+        // rgBstrNames is a caller-allocated BSTR* array, NOT a
+        // SAFEARRAY: a bare IntPtr buffer (see Names()). Declaring
+        // IntPtr[] here made the COM marshaler treat it as a
+        // SAFEARRAY and crashed the helper (0x80131506).
         [PreserveSig] int GetNames(int memId,
-            [Out] IntPtr[] names, int maxNames, out int count);
+            IntPtr names, int maxNames, out int count);
         [PreserveSig] int GetRefTypeOfImplType(int index, out int href);
         [PreserveSig] int GetImplTypeFlags(int index,
             out ImplTypeFlags flags);
@@ -1300,11 +1516,18 @@ internal static class AxTypeLibReaderInProcess
         public TypeFlags TypeFlags => (TypeFlags)TypeFlagsValue;
     }
 
+    // PARAMDESC.wParamFlags is a USHORT, not an int enum: reading
+    // it as int folds the (uninitialized) padding bytes into the
+    // flags. Same for FUNCDESC.wFuncFlags / VARDESC.wVarFlags
+    // below. Offsets/sizes happen to coincide, the values don't.
     [StructLayout(LayoutKind.Sequential)]
     private struct ParamDesc
     {
         public IntPtr ParamDescEx;
-        public ParamFlags ParamFlags;
+        public ushort ParamFlagsValue;
+
+        public ParamFlags ParamFlags =>
+            (ParamFlags)ParamFlagsValue;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1328,7 +1551,9 @@ internal static class AxTypeLibReaderInProcess
         public short VftOffset;
         public short ScodesCount;
         public ElemDesc ElemDescFunc;
-        public FuncFlags FuncFlags;
+        public ushort FuncFlagsValue;
+
+        public FuncFlags FuncFlags => (FuncFlags)FuncFlagsValue;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1338,20 +1563,30 @@ internal static class AxTypeLibReaderInProcess
         public IntPtr Schema;
         public IntPtr Union;   // oInst / lpvarValue
         public ElemDesc ElemDescVar;
-        public VarFlags VarFlags;
+        public ushort VarFlagsValue;
         public int VarKind;
+
+        public VarFlags VarFlags => (VarFlags)VarFlagsValue;
     }
 
+    // VARIANT is 16 bytes on x86 and x64; the value union sits at
+    // offset 8 (vt + 3 reserved WORDs). VT_DECIMAL overlays the
+    // reserved words: scale at 2, sign at 3, Hi32 at 4, Lo64 at 8.
     [StructLayout(LayoutKind.Explicit, Size = 16)]
-    private struct VariantStruct
+    internal struct VariantStruct
     {
         [FieldOffset(0)] public ushort VarType;
+        [FieldOffset(2)] public byte DecimalScale;
+        [FieldOffset(3)] public byte DecimalSign;
+        [FieldOffset(4)] public int DecimalHi32;
         [FieldOffset(8)] public short ShortValue;
         [FieldOffset(8)] public int LongValue;
         [FieldOffset(8)] public float SingleValue;
         [FieldOffset(8)] public double DoubleValue;
         [FieldOffset(8)] public byte ByteValue;
+        [FieldOffset(8)] public sbyte SByteValue;
         [FieldOffset(8)] public long Int64Value;
+        [FieldOffset(8)] public ulong UInt64Value;
         [FieldOffset(8)] public IntPtr Pointer;
     }
 }

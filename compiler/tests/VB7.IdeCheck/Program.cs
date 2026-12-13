@@ -4159,6 +4159,216 @@ Check("ocx full: frx bridge keeps font block/enum/date/blob", () =>
 });
 
 
+
+// ---- Typelib helper crash: GetNames SAFEARRAY marshaling ----------
+// Farpoint Spread FPSPRU80 (2026-12-13): the win-x86 helper died
+// with Internal CLR error 0x80131506 in
+// MngdSafeArrayMarshaler.ConvertContentsToManaged under
+// ITypeInfo.GetNames <- ReadEnum. GetNames fills a caller-allocated
+// BSTR* array; declaring [Out] IntPtr[] made COM marshaling treat
+// it as a SAFEARRAY. These checks pin the interop declarations and
+// struct layouts, drive the BSTR-buffer reader with a synthetic
+// buffer, and prove per-item isolation in model building.
+
+Check("typelib interop: GetNames is BSTR* buffer, no SAFEARRAY anywhere", () =>
+{
+    var reader = typeof(AxTypeLibReaderInProcess);
+    foreach (var nestedName in new[] { "ITypeLib", "ITypeInfo" })
+    {
+        var iface = reader.GetNestedType(nestedName,
+            System.Reflection.BindingFlags.NonPublic);
+        Assert(iface is not null, nestedName + " exists");
+        foreach (var method in iface!.GetMethods())
+        foreach (var param in method.GetParameters())
+        {
+            Assert(!param.ParameterType.IsArray,
+                $"{nestedName}.{method.Name} parameter " +
+                $"{param.Name} is not a marshaled array " +
+                "(COM default array marshaling is SAFEARRAY)");
+            var marshalAs = param.GetCustomAttributes(
+                    typeof(System.Runtime.InteropServices
+                        .MarshalAsAttribute), false)
+                .Cast<System.Runtime.InteropServices
+                    .MarshalAsAttribute>()
+                .FirstOrDefault();
+            Assert(marshalAs?.Value !=
+                System.Runtime.InteropServices.UnmanagedType
+                    .SafeArray,
+                $"{nestedName}.{method.Name} has no SafeArray");
+        }
+    }
+    var getNames = reader.GetNestedType("ITypeInfo",
+        System.Reflection.BindingFlags.NonPublic)!
+        .GetMethod("GetNames")!;
+    Assert(getNames.GetParameters()[1].ParameterType ==
+           typeof(IntPtr),
+        "GetNames rgBstrNames is a bare BSTR* IntPtr buffer");
+});
+
+Check("typelib interop: native struct layouts (USHORT flags, VARIANT)", () =>
+{
+    var reader = typeof(AxTypeLibReaderInProcess);
+    Type Nested(string name) => reader.GetNestedType(name,
+        System.Reflection.BindingFlags.NonPublic)!;
+    int SizeOf(Type t) =>
+        System.Runtime.InteropServices.Marshal.SizeOf(t);
+    int OffsetOf(Type t, string field) =>
+        System.Runtime.InteropServices.Marshal
+            .OffsetOf(t, field).ToInt32();
+
+    // wParamFlags/wFuncFlags/wVarFlags are USHORT in the native
+    // structs; int fields would fold padding garbage into flags.
+    foreach (var (type, field) in new[]
+             {
+                 ("ParamDesc", "ParamFlagsValue"),
+                 ("FuncDesc", "FuncFlagsValue"),
+                 ("VarDesc", "VarFlagsValue"),
+             })
+        Assert(Nested(type).GetField(field)!.FieldType ==
+               typeof(ushort), $"{type}.{field} is ushort");
+
+    Assert(SizeOf(Nested("VariantStruct")) == 16,
+        "VARIANT is 16 bytes");
+    if (IntPtr.Size == 8)
+    {
+        Assert(SizeOf(Nested("ParamDesc")) == 16 &&
+               OffsetOf(Nested("ParamDesc"),
+                   "ParamFlagsValue") == 8, "PARAMDESC x64");
+        Assert(SizeOf(Nested("ElemDesc")) == 32, "ELEMDESC x64");
+        Assert(SizeOf(Nested("TypeDesc")) == 16, "TYPEDESC x64");
+        Assert(OffsetOf(Nested("FuncDesc"), "FuncFlagsValue") ==
+               80 && SizeOf(Nested("FuncDesc")) == 88,
+            "FUNCDESC x64");
+        Assert(OffsetOf(Nested("VarDesc"), "VarFlagsValue") ==
+               56 && OffsetOf(Nested("VarDesc"), "VarKind") == 60 &&
+               SizeOf(Nested("VarDesc")) == 64, "VARDESC x64");
+        Assert(SizeOf(Nested("TypeAttr")) == 96 &&
+               OffsetOf(Nested("TypeAttr"), "AliasTypeDesc") == 64,
+            "TYPEATTR x64");
+    }
+    else
+    {
+        Assert(SizeOf(Nested("ParamDesc")) == 8 &&
+               OffsetOf(Nested("ParamDesc"),
+                   "ParamFlagsValue") == 4, "PARAMDESC x86");
+        Assert(SizeOf(Nested("ElemDesc")) == 16, "ELEMDESC x86");
+        Assert(SizeOf(Nested("TypeDesc")) == 8, "TYPEDESC x86");
+        Assert(OffsetOf(Nested("VarDesc"), "VarFlagsValue") ==
+               28 && OffsetOf(Nested("VarDesc"), "VarKind") == 32 &&
+               SizeOf(Nested("VarDesc")) == 36, "VARDESC x86");
+        Assert(SizeOf(Nested("TypeAttr")) == 76,
+            "TYPEATTR x86");
+    }
+});
+
+Check("typelib GetNames buffer: BSTR array read + count clamped", () =>
+{
+    // Synthetic BSTR: int32 byte-length prefix, UTF-16 chars, NUL.
+    IntPtr FakeBstr(string text)
+    {
+        var bytes = System.Text.Encoding.Unicode.GetBytes(text);
+        var ptr = System.Runtime.InteropServices.Marshal
+            .AllocHGlobal(4 + bytes.Length + 2);
+        System.Runtime.InteropServices.Marshal.WriteInt32(
+            ptr, bytes.Length);
+        System.Runtime.InteropServices.Marshal.Copy(
+            bytes, 0, ptr + 4, bytes.Length);
+        System.Runtime.InteropServices.Marshal.WriteInt16(
+            ptr + 4 + bytes.Length, 0);
+        return ptr + 4;
+    }
+    var buffer = System.Runtime.InteropServices.Marshal
+        .AllocHGlobal(4 * IntPtr.Size);
+    var allocated = new List<IntPtr>();
+    try
+    {
+        var entries = new[] { "fpSpread", null, "Col", "extra" };
+        for (var i = 0; i < entries.Length; i++)
+        {
+            var bstr = entries[i] is null
+                ? IntPtr.Zero : FakeBstr(entries[i]!);
+            if (bstr != IntPtr.Zero) allocated.Add(bstr - 4);
+            System.Runtime.InteropServices.Marshal.WriteIntPtr(
+                buffer, i * IntPtr.Size, bstr);
+        }
+        var names = AxTypeLibReaderInProcess.ReadNamesBuffer(
+            buffer, count: 3, capacity: 4, freeBstrs: false);
+        Assert(names.SequenceEqual(
+                new[] { "fpSpread", "", "Col" }),
+            "names read from BSTR* buffer, null slot is empty");
+        Assert(AxTypeLibReaderInProcess.ReadNamesBuffer(
+                buffer, count: 99, capacity: 4,
+                freeBstrs: false).Count == 4,
+            "bogus oversized count clamped to capacity");
+        Assert(AxTypeLibReaderInProcess.ReadNamesBuffer(
+                buffer, count: -5, capacity: 4,
+                freeBstrs: false).Count == 0,
+            "negative count yields no names");
+    }
+    finally
+    {
+        foreach (var ptr in allocated)
+            System.Runtime.InteropServices.Marshal.FreeHGlobal(ptr);
+        System.Runtime.InteropServices.Marshal.FreeHGlobal(buffer);
+    }
+});
+
+Check("typelib model isolation: bad enum member skipped, rest kept", () =>
+{
+    // Enum-heavy fixture shape (Farpoint has huge enums): one
+    // member throws, values above int.MaxValue wrap instead of
+    // overflowing, the rest of the model survives.
+    var diagnostics = new List<string>();
+    var raw = new (string Name, Func<object?> Value)[]
+    {
+        ("ScrollBarsNone", () => 0),
+        ("ScrollBarsBoth", () => 3u),
+        ("Broken", () => throw new InvalidDataException("bad var")),
+        ("BigFlag", () => uint.MaxValue),
+        ("WideFlag", () => 0x1_0000_0001L),
+        ("AfterBroken", () => 7),
+    };
+    var members = new List<AxEnumMember>();
+    foreach (var (name, value) in raw)
+    {
+        var member = AxTypeLibReaderInProcess.TryItem(
+            () => new AxEnumMember(name,
+                AxTypeLibReaderInProcess.EnumMemberValue(value())),
+            $"enum member {name}", diagnostics);
+        if (member is not null) members.Add(member);
+    }
+    Assert(members.Count == 5 &&
+           members[^1].Name == "AfterBroken" &&
+           members[^1].Value == 7,
+        "members after the broken one still modeled");
+    Assert(members.Single(m => m.Name == "BigFlag").Value == -1,
+        "VT_UI4 above int.MaxValue wraps, no OverflowException");
+    Assert(members.Single(m => m.Name == "WideFlag").Value == 1,
+        "VT_I8 enum value wraps to VB6 Long pattern");
+    Assert(diagnostics.Count == 1 &&
+           diagnostics[0].Contains("Broken"),
+        "skipped member recorded in diagnostics");
+
+    // VARIANT conversion corners: VT_I1, VT_DECIMAL, VT_BSTR null.
+    Assert(AxTypeLibReaderInProcess.VariantToObject(
+            new AxTypeLibReaderInProcess.VariantStruct
+            {
+                VarType = 16, SByteValue = -5,
+            }) is sbyte sb && sb == -5, "VT_I1 converts");
+    Assert(AxTypeLibReaderInProcess.VariantToObject(
+            new AxTypeLibReaderInProcess.VariantStruct
+            {
+                VarType = 14, DecimalScale = 2, DecimalSign = 0,
+                DecimalHi32 = 0, UInt64Value = 123,
+            }) is decimal d && d == 1.23m, "VT_DECIMAL converts");
+    Assert(AxTypeLibReaderInProcess.VariantToObject(
+            new AxTypeLibReaderInProcess.VariantStruct
+            {
+                VarType = 8, Pointer = IntPtr.Zero,
+            }) is null, "VT_BSTR null converts to null");
+});
+
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;
 
