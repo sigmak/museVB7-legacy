@@ -79,10 +79,12 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 - [ ] 일부러 문법 오류를 내고 오류 목록 더블클릭 → 파일/줄로 점프
 - [ ] 프로젝트 속성: 이름/exe 이름/시작 폼/배포 형태 변경 후
       Save All → 다시 열면 유지된다
-- [ ] 프로젝트 속성 버전 정보: 파일 버전 1.0.0, 설명/회사/제품/
-      저작권 입력 → Make → exe(또는 dll) 파일 속성 > 자세히에
-      표시된다. .vbp에 MajorVer/VersionCompanyName 등 VB6 키로
-      저장된다
+- [ ] 프로젝트 속성 버전 정보: 파일 버전, 설명/회사/제품/저작권
+      입력 → Make → **Project1.exe** 파일 속성 > 자세히에 파일
+      설명/파일 버전/제품 이름/제품 버전/저작권/회사가 표시된다
+      (framework 기본 모드 포함; single-file/self-contained도
+      동일). ExeName을 바꿨으면 바뀐 이름의 exe에서 확인한다.
+      .vbp에 MajorVer/VersionCompanyName 등 VB6 키로 저장된다
 - [ ] 자동 증가 켜고 Make를 두 번 하면 버전이 1.0.1 → 1.0.2로
       올라가고 .vbp RevisionVer가 갱신된다. 빌드 실패 시에는
       오르지 않는다
@@ -150,8 +152,8 @@ Windows 10/11에서 직접 확인해야 하는 항목을 한곳에 모은 것이
 프로젝트 속성에서 배포 형태를 바꿔 Make한다. 크기표는
 `DEPLOYMENT.md` 참조.
 
-- [ ] framework (기본): exe+dll 6개 파일, 약 264KB (생성 .cs는 obj/에)
-- [ ] single-file: exe 하나만, 약 277KB (SDK 필요, .cs도 안 남음)
+- [ ] framework (기본): exe+dll 6개 파일, 약 295KB (생성 .cs는 obj/에)
+- [ ] single-file: exe 하나만, 약 305KB (SDK 필요, .cs도 안 남음)
 - [ ] self-contained: 폴더 약 114MB, 런타임 없는 PC에서 실행
 - [ ] self-contained-compressed: exe 하나 약 49MB, 런타임 없는
       PC에서 실행, 첫 실행 속도 체감 확인

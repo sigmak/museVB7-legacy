@@ -102,15 +102,26 @@ try
 
     // Version information (VB6 Make tab). Auto-increment computes
     // the next revision up front so the exe carries it, but the
-    // .vbp is only rewritten after a successful build.
+    // .vbp is only rewritten after a successful build. Projects
+    // with no version keys get the VB6 default 1.0.0, so the exe
+    // file properties are never blank.
     var version = project.Version;
     if (version is not null && project.AutoIncrementVersion)
         version = version.Incremented();
+    var effectiveVersion = version ?? new VersionInfo();
+    // Final exe name after the IDE's ExeName rename; stamped into
+    // the exe as InternalName/OriginalFilename.
+    var exeFileName = project.ExeName is null
+        ? project.AssemblyName + ".exe"
+        : project.ExeName.EndsWith(".exe",
+              StringComparison.OrdinalIgnoreCase)
+            ? project.ExeName
+            : project.ExeName + ".exe";
     foreach (var comReference in project.ComReferences)
         Console.WriteLine($"reference: {comReference} " +
             "(COM/OCX: placeholder only, no AxHost hosting yet)");
     var result = VbCompiler.CompileProject(project.Inputs, project.AssemblyName,
-        new CompileOptions(winForms, startupForm, Version: version,
+        new CompileOptions(winForms, startupForm, Version: effectiveVersion,
             ReferenceAssemblies: project.ReferenceAssemblies));
     var csPath = BuildOutputLayout.GeneratedSourcePath(
         inputPath, outDir, project.AssemblyName, keepGenerated);
@@ -127,14 +138,22 @@ try
         await File.WriteAllTextAsync(csPath, result.GeneratedCSharp);
         Console.WriteLine($"generated: {csPath}");
         await PublishDeployment(deploy, inputPath, project.AssemblyName,
-            result.GeneratedCSharp, outDir, project.ReferenceAssemblies);
+            result.GeneratedCSharp, outDir, project.ReferenceAssemblies,
+            effectiveVersion, exeFileName);
         await PersistIncrementedVersion(inputPath, project, version);
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
+        Console.WriteLine($"version:   {effectiveVersion.FileVersionText}" +
+            (project.AutoIncrementVersion
+                ? " (auto-incremented, .vbp updated)" : ""));
         return 0;
     }
     var dllPath = Path.Combine(outDir, project.AssemblyName + ".dll");
     await File.WriteAllTextAsync(csPath, result.GeneratedCSharp);
-    await File.WriteAllBytesAsync(dllPath, result.Dll);
+    // Roslyn emit alone creates no Win32 version resource, so stamp
+    // the dll too (Explorer properties for the dll beside the exe).
+    var dllBytes = PeVersionResource.Stamp(result.Dll, effectiveVersion,
+        project.AssemblyName + ".dll", project.AssemblyName);
+    await File.WriteAllBytesAsync(dllPath, dllBytes);
     await File.WriteAllTextAsync(
         Path.Combine(outDir, project.AssemblyName + ".runtimeconfig.json"),
         VbCompiler.RuntimeConfigJson(winForms));
@@ -153,7 +172,8 @@ try
     if (winForms)
     {
         var exePath = Path.Combine(outDir, project.AssemblyName + ".exe");
-        var apphost = VbCompiler.CreateAppHost(project.AssemblyName + ".dll");
+        var apphost = VbCompiler.CreateAppHost(
+            project.AssemblyName + ".dll", effectiveVersion, exeFileName);
         await File.WriteAllBytesAsync(exePath, apphost);
         await File.WriteAllTextAsync(
             Path.Combine(outDir, project.AssemblyName + ".deps.json"),
@@ -166,7 +186,7 @@ try
         File.Copy(winFormsDll, winFormsDest, overwrite: true);
 
         Console.WriteLine($"compiled:  {exePath}  {apphost.Length:N0} bytes (apphost, win-x64)");
-        Console.WriteLine($"           {dllPath}  {result.Dll.Length:N0} bytes");
+        Console.WriteLine($"           {dllPath}  {dllBytes.Length:N0} bytes");
         Console.WriteLine($"runtime:   {runtimeDest}  {new FileInfo(runtimeDest).Length:N0} bytes");
         Console.WriteLine($"           {winFormsDest}  {new FileInfo(winFormsDest).Length:N0} bytes");
         Console.WriteLine($"startup:   {(startupForm is null ? "Sub Main" : startupForm)}");
@@ -175,15 +195,14 @@ try
     }
     else
     {
-        Console.WriteLine($"compiled:  {dllPath}  {result.Dll.Length:N0} bytes");
+        Console.WriteLine($"compiled:  {dllPath}  {dllBytes.Length:N0} bytes");
         Console.WriteLine($"runtime:   {runtimeDest}  {new FileInfo(runtimeDest).Length:N0} bytes");
         Console.WriteLine($"run:       dotnet {dllPath}");
     }
     await PersistIncrementedVersion(inputPath, project, version);
-    if (version is not null)
-        Console.WriteLine($"version:   {version.FileVersionText}" +
-            (project.AutoIncrementVersion
-                ? " (auto-incremented, .vbp updated)" : ""));
+    Console.WriteLine($"version:   {effectiveVersion.FileVersionText}" +
+        (project.AutoIncrementVersion
+            ? " (auto-incremented, .vbp updated)" : ""));
     return 0;
 }
 catch (CompileException ex)
@@ -211,7 +230,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
             DeploymentMode.FrameworkDependent, KeepGenerated: false,
             Version: null, AutoIncrementVersion: false,
             ReferenceAssemblies: new List<string>(),
-            ComReferences: new List<string>());
+            ComReferences: new List<string>(), ExeName: null);
     }
 
     // .vbp project file: Form=Form1.frm / Module=Mod1; Mod1.bas /
@@ -229,6 +248,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     var autoIncrementVersion = false;
     var referenceAssemblies = new List<string>();
     var comReferences = new List<string>();
+    string? exeName = null;
     foreach (var rawLine in await File.ReadAllLinesAsync(inputPath))
     {
         var line = rawLine.Trim();
@@ -321,6 +341,12 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
                 }
                 break;
             }
+            case "exename32":
+                // Make output name; vb7c still writes Name.exe and
+                // the IDE renames, but the version resource must
+                // carry the final name.
+                exeName = value;
+                break;
             case "startup":
                 if (value.Equals("Sub Main", StringComparison.OrdinalIgnoreCase))
                     startupIsSubMain = true;
@@ -358,7 +384,7 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     return new ProjectInputs(inputs, assemblyName, startupForm,
         startupIsSubMain, deployment, keepGenerated,
         hasVersionKeys ? version : null, autoIncrementVersion,
-        referenceAssemblies, comReferences);
+        referenceAssemblies, comReferences, exeName);
 }
 
 static string ResolveProjectFile(string projectDir, string value)
@@ -381,7 +407,8 @@ static string ResolveProjectFile(string projectDir, string value)
 /// </summary>
 static async Task PublishDeployment(DeploymentMode deploy,
     string inputPath, string assemblyName, string generatedCSharp,
-    string outDir, IReadOnlyList<string> referenceAssemblies)
+    string outDir, IReadOnlyList<string> referenceAssemblies,
+    VersionInfo version, string exeFileName)
 {
     var dotnet = FindDotnet()
         ?? throw new CompileException(
@@ -445,6 +472,14 @@ static async Task PublishDeployment(DeploymentMode deploy,
             fileCount++;
         }
         var exePath = Path.Combine(outDir, assemblyName + ".exe");
+        // The SDK stamps the publish apphost from the assembly
+        // attributes, but with InternalName/OriginalFilename =
+        // "<name>.dll"; re-stamp so the exe the user right-clicks
+        // carries the project version info under its final name.
+        // The resource tree (manifest included) is preserved and
+        // the single-file bundle overlay is never moved.
+        PeVersionResource.StampFile(exePath, version, exeFileName,
+            assemblyName);
         Console.WriteLine($"compiled:  {exePath}  " +
                           $"{new FileInfo(exePath).Length:N0} bytes");
         Console.WriteLine($"deploy:    {deploy.CliName()}  " +
@@ -525,5 +560,6 @@ static async Task PersistIncrementedVersion(string inputPath,
 sealed record ProjectInputs(List<ModuleInput> Inputs, string AssemblyName,
     string? StartupForm, bool StartupIsSubMain, DeploymentMode Deployment,
     bool KeepGenerated, VersionInfo? Version, bool AutoIncrementVersion,
-    List<string> ReferenceAssemblies, List<string> ComReferences);
+    List<string> ReferenceAssemblies, List<string> ComReferences,
+    string? ExeName);
 

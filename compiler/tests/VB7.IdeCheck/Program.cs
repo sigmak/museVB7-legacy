@@ -1264,6 +1264,176 @@ Check("version info: embedded in compiled dll metadata", () =>
         "publish project disables SDK assembly-info generation");
 });
 
+// Regression (2026-12-13 Windows test): version info entered in
+// Project Properties did not show in Project1.exe file properties,
+// because the framework apphost template has no resource directory
+// and assembly attributes alone create no Win32 version resource.
+// The exe itself must carry VERSIONINFO in every deployment mode.
+static string VersionString(PeVersionInfo? info, string key) =>
+    info is not null && info.Strings.TryGetValue(key, out var value)
+        ? value : "<missing>";
+
+static VersionInfo SampleVersion() => new(2, 3, 4,
+    Comments: "A comment", Company: "Acme Corp",
+    FileDescription: "My App", Copyright: "Copyright 2026 Acme",
+    Trademark: "AcmeTM", ProductName: "MyApp",
+    ProductVersion: "2.3.4-beta");
+
+static void AssertSampleVersion(PeVersionInfo? info, string fileName)
+{
+    Assert(info is not null, "PE carries a VERSIONINFO resource");
+    Assert(VersionString(info, "FileDescription") == "My App",
+        "FileDescription in exe");
+    Assert(VersionString(info, "CompanyName") == "Acme Corp",
+        "CompanyName in exe");
+    Assert(VersionString(info, "ProductName") == "MyApp",
+        "ProductName in exe");
+    Assert(VersionString(info, "LegalCopyright") ==
+           "Copyright 2026 Acme", "LegalCopyright in exe");
+    Assert(VersionString(info, "LegalTrademarks") == "AcmeTM",
+        "LegalTrademarks in exe");
+    Assert(VersionString(info, "Comments") == "A comment",
+        "Comments in exe");
+    Assert(VersionString(info, "FileVersion") == "2.3.4.0",
+        "FileVersion string in exe");
+    Assert(VersionString(info, "ProductVersion") == "2.3.4-beta",
+        "ProductVersion string in exe");
+    Assert(VersionString(info, "InternalName") == fileName,
+        "InternalName is the final exe name");
+    Assert(VersionString(info, "OriginalFilename") == fileName,
+        "OriginalFilename is the final exe name");
+    Assert(info!.FixedFileVersion == "2.3.4.0",
+        "fixed FileVersion in exe");
+    Assert(info.FixedProductVersion == "2.3.4.0",
+        "fixed ProductVersion in exe");
+}
+
+Check("version info: stamped into framework apphost exe", () =>
+{
+    var plain = VbCompiler.CreateAppHost("Project1.dll");
+    Assert(PeVersionResource.TryRead(plain) is null,
+        "bare apphost template has no version resource (the bug)");
+    var stamped = VbCompiler.CreateAppHost(
+        "Project1.dll", SampleVersion(), "Fancy.exe");
+    var info = PeVersionResource.TryRead(stamped);
+    AssertSampleVersion(info, "Fancy.exe");
+    Assert(info!.Sections.Contains(".rsrc"), ".rsrc section added");
+    Assert(info.Subsystem == 2, "GUI subsystem kept");
+    var plainInfo = PeVersionResource.TryRead(
+        PeVersionResource.Stamp(plain, new VersionInfo(),
+            "Project1.exe", "Project1"));
+    Assert(info.EntryPointRva == plainInfo!.EntryPointRva &&
+           info.EntryPointRva != 0, "entry point unchanged");
+    Assert(System.Text.Encoding.UTF8.GetString(stamped)
+               .Contains("Project1.dll\0"),
+        "embedded dll name intact (apphost still launches the dll)");
+    Assert(VersionString(plainInfo, "FileVersion") == "1.0.0.0" &&
+           VersionString(plainInfo, "FileDescription") == "Project1",
+        "default version stamps 1.0.0 + project name");
+});
+
+Check("version info: re-stamp keeps bundle overlay in place", () =>
+{
+    // Single-file shape: .rsrc section + bundle overlay after the
+    // sections. A bigger version tree must append a new section
+    // without moving the overlay (its offset is embedded in the
+    // host), and existing resources must survive.
+    var stamped = VbCompiler.CreateAppHost(
+        "Project1.dll", SampleVersion(), "Project1.exe");
+    var overlay = new byte[100_000];
+    for (var i = 0; i < overlay.Length; i++)
+        overlay[i] = (byte)(i % 251);
+    var withOverlay = stamped.Concat(overlay).ToArray();
+    var longVersion = SampleVersion() with
+    {
+        Company = new string('C', 600),
+        FileDescription = new string('D', 600),
+    };
+    var restamped = PeVersionResource.Stamp(
+        withOverlay, longVersion, "Project1.exe", "Project1");
+    Assert(restamped.Length > withOverlay.Length,
+        "oversized tree appended a section");
+    Assert(restamped.AsSpan(stamped.Length, overlay.Length)
+               .SequenceEqual(overlay),
+        "bundle overlay bytes unmoved");
+    var info = PeVersionResource.TryRead(restamped);
+    Assert(VersionString(info, "CompanyName") == new string('C', 600),
+        "re-stamped fields read back");
+    Assert(info!.EntryPointRva ==
+           PeVersionResource.TryRead(stamped)!.EntryPointRva,
+        "entry point unchanged after append");
+});
+
+Check("version info: vb7c Make stamps exe + dll (ExeName, auto-inc)", () =>
+{
+    var vb7c = FindVb7c();
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "MakeApp");
+        session.SetExeName("Fancy.exe");
+        session.SetVersionInfo(SampleVersion(), autoIncrement: true);
+        session.SaveAll();
+        var service = new BuildService();
+        var (exitCode, output) = service.RunAsync(
+                service.BuildCommand(session, vb7c))
+            .GetAwaiter().GetResult();
+        Assert(exitCode == 0, "vb7c Make succeeds: " +
+               output.Replace("\n", " / "));
+        var bin = session.DefaultOutputDirectory;
+        // vb7c writes MakeApp.exe; the IDE renames to Fancy.exe.
+        // The stamped InternalName must already be the final name,
+        // and auto-increment must be reflected (2.3.4 -> 2.3.5).
+        var exeInfo = PeVersionResource.TryRead(
+            File.ReadAllBytes(Path.Combine(bin, "MakeApp.exe")));
+        Assert(VersionString(exeInfo, "InternalName") == "Fancy.exe" &&
+               VersionString(exeInfo, "OriginalFilename") == "Fancy.exe",
+            "exe carries final ExeName");
+        Assert(VersionString(exeInfo, "FileVersion") == "2.3.5.0" &&
+               VersionString(exeInfo, "CompanyName") == "Acme Corp" &&
+               VersionString(exeInfo, "FileDescription") == "My App" &&
+               VersionString(exeInfo, "ProductName") == "MyApp" &&
+               VersionString(exeInfo, "LegalCopyright") ==
+                   "Copyright 2026 Acme",
+            "exe carries auto-incremented version info");
+        var dllInfo = PeVersionResource.TryRead(
+            File.ReadAllBytes(Path.Combine(bin, "MakeApp.dll")));
+        Assert(VersionString(dllInfo, "InternalName") == "MakeApp.dll" &&
+               VersionString(dllInfo, "FileVersion") == "2.3.5.0",
+            "dll beside the exe carries it too");
+        Assert(File.ReadAllText(session.ProjectPath)
+                   .Contains("RevisionVer=5"),
+            ".vbp revision auto-incremented after successful Make");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("version info: single-file publish exe stamped, manifest kept", () =>
+{
+    var vb7c = FindVb7c();
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "SingleApp");
+        session.SetVersionInfo(SampleVersion(), autoIncrement: false);
+        session.SetDeployment(DeploymentMode.SingleFile);
+        session.SaveAll();
+        var service = new BuildService();
+        var (exitCode, output) = service.RunAsync(
+                service.BuildCommand(session, vb7c))
+            .GetAwaiter().GetResult();
+        Assert(exitCode == 0, "single-file Make succeeds: " +
+               output.Replace("\n", " / "));
+        var exe = Path.Combine(
+            session.DefaultOutputDirectory, "SingleApp.exe");
+        var info = PeVersionResource.TryRead(File.ReadAllBytes(exe));
+        AssertSampleVersion(info, "SingleApp.exe");
+        Assert(info!.ResourceTypes.Contains(24),
+            "manifest resource preserved through stamping");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
 
 // ---- external references (DLL/OCX, 2026-12-13) ---------------------------
 

@@ -1,7 +1,7 @@
 # VB7 배포 옵션 (로드맵 5단계)
 
 버전: **v0.2.0** (컴파일러 기반 도구. 인터프리터 방식이 v0.1이었다.)
-측정일: 2026-12-12, .NET SDK 10.0.405, win-x64, Release.
+측정일: 2026-12-13 재측정 (최초 2026-12-12), .NET SDK 10.0.405, win-x64, Release.
 아래 숫자는 전부 실제로 publish해서 잰 값이다. 추정치는 없다.
 
 ## 만든 프로그램 (샘플 01-Calculator 기준)
@@ -12,16 +12,16 @@ IDE의 Make 또는 `vb7c Calculator.vbp <출력폴더> --deploy <모드>`로
 
 | 모드 (`--deploy`) | 전체 크기 | 파일 수 | 받는 PC 조건 | 비고 |
 |---|---:|---:|---|---|
-| `framework` (기본) | 264,199 bytes | 6 | .NET 10 Desktop Runtime | Make가 가장 빠르다. SDK 불필요 |
-| `single-file` | 276,918 bytes | 1 | .NET 10 Desktop Runtime | exe 하나만 전달하면 된다 |
-| `self-contained` | 114,138,662 bytes | 220 | 없음 | 런타임 전체를 폴더로 동봉 |
-| `self-contained-single-file` | 107,165,908 bytes | 1 | 없음 | 첫 실행 시 임시 폴더에 푼다 |
-| `self-contained-compressed` | 49,172,597 bytes | 1 | 없음 | 압축 해제 때문에 첫 실행이 더 느리다 |
+| `framework` (기본) | 295,431 bytes | 6 | .NET 10 Desktop Runtime | Make가 가장 빠르다. SDK 불필요 |
+| `single-file` | 305,078 bytes | 1 | .NET 10 Desktop Runtime | exe 하나만 전달하면 된다 |
+| `self-contained` | 114,167,334 bytes | 220 | 없음 | 런타임 전체를 폴더로 동봉 |
+| `self-contained-single-file` | 107,194,068 bytes | 1 | 없음 | 첫 실행 시 임시 폴더에 푼다 |
+| `self-contained-compressed` | 49,182,628 bytes | 1 | 없음 | 압축 해제 때문에 첫 실행이 더 느리다 |
 | 트리밍 / NativeAOT | — | — | — | **불가능** (아래 참조) |
 
-기본 모드 6개 파일 구성: `Calculator.exe` 160,768 (apphost) +
-`Calculator.dll` 6,656 + `VB7.Runtime.dll` 53,760 +
-`VB7.WinForms.dll` 41,984 + `Calculator.deps.json` 820 +
+기본 모드 6개 파일 구성: `Calculator.exe` 161,792 (apphost +
+버전 리소스) + `Calculator.dll` 8,192 + `VB7.Runtime.dll`
+58,368 + `VB7.WinForms.dll` 66,048 + `Calculator.deps.json` 820 +
 `Calculator.runtimeconfig.json` 211. 이 6개가 실행에 필요한
 전부다. 중간 산출물(생성된 `Calculator.cs`, 배포 publish 임시
 프로젝트)은 프로젝트 옆 `obj/` 폴더에 들어가고, 출력 폴더
@@ -40,7 +40,7 @@ with trimming enabled.
 ```
 
 NativeAOT도 트리밍을 전제하므로 같은 오류로 막힌다. 인터프리터
-시절 AOT exe가 35MB였던 것과 비교하면, 프레임워크 종속 264KB가
+시절 AOT exe가 35MB였던 것과 비교하면, 프레임워크 종속 295KB가
 이미 그보다 두 자릿수 작다. AOT의 이점(런타임 설치 불필요)은
 self-contained 압축 단일 파일 49MB가 대신한다.
 
@@ -85,7 +85,7 @@ IDE가 11MB인 이유의 대부분은 Roslyn이다:
 
 로드맵 결정 지점이다. 현재 기본값은 **framework**다.
 
-- 추천: 기본값은 framework 유지. 가장 작고(264KB) Make가
+- 추천: 기본값은 framework 유지. 가장 작고(295KB) Make가
   빠르고, .NET 10 Desktop Runtime은 Windows Update/설치 한 번으로
   끝난다. 남에게 줄 때 런타임이 걱정되면 프로젝트 속성에서
   single-file(런타임 필요, 파일 하나)이나
