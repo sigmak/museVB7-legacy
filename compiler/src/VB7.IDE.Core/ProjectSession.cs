@@ -26,17 +26,25 @@ namespace VB7.Ide;
 /// <summary>One open project file (form/module/class).</summary>
 public sealed class ProjectDocument
 {
-    private string _text;       // module/class full text
+    private string _text;       // module/class full text ("\n" endings)
     private string _savedText;  // module/class text at last save
+    private SourceFormat _format = SourceFormat.Default;
+    private SourceFormat _savedFormat = SourceFormat.Default;
 
     internal ProjectDocument(ProjectItem item, string fullPath,
-        DesignerSession? designer, string? text)
+        DesignerSession? designer, string? text,
+        SourceFormat? format = null)
     {
         Item = item;
         FullPath = fullPath;
         Designer = designer;
-        _text = text ?? "";
+        _text = SourceText.Normalize(text ?? "");
         _savedText = _text;
+        if (format is { } detected)
+        {
+            _format = detected;
+            _savedFormat = detected;
+        }
         if (designer is not null)
             designer.Changed += () => ChangedCallback?.Invoke();
     }
@@ -51,7 +59,29 @@ public sealed class ProjectDocument
     public DesignerSession? Designer { get; }
 
     public bool IsDirty =>
-        Designer is not null ? Designer.IsDirty : _text != _savedText;
+        Designer is not null
+            ? Designer.IsDirty
+            : _text != _savedText || _format != _savedFormat;
+
+    /// <summary>On-disk encoding + line endings (detected on load,
+    /// preserved on save; the IDE status bar shows and converts
+    /// these). For forms this is the .frm file's format.</summary>
+    public SourceFormat Format =>
+        Designer is not null ? Designer.Format : _format;
+
+    /// <summary>Convert encoding/line endings; applies on next
+    /// save and marks the document dirty until then.</summary>
+    public void SetFormat(SourceFormat format)
+    {
+        if (Designer is not null)
+        {
+            Designer.SetFormat(format); // raises via ChangedCallback
+            return;
+        }
+        if (format == _format) return;
+        _format = format;
+        ChangedCallback?.Invoke();
+    }
 
     /// <summary>Raised (via the session) after edits; wired by
     /// ProjectSession so the shell can refresh dirty markers.</summary>
@@ -86,8 +116,9 @@ public sealed class ProjectDocument
             Designer.Save(FullPath);
             return;
         }
-        File.WriteAllText(FullPath, _text);
+        SourceText.WriteFile(FullPath, _text, _format);
         _savedText = _text;
+        _savedFormat = _format;
         ChangedCallback?.Invoke();
     }
 
@@ -95,8 +126,9 @@ public sealed class ProjectDocument
     /// (rename writes the file itself).</summary>
     internal void SetTextSaved(string text)
     {
-        _text = text;
-        _savedText = text;
+        _text = SourceText.Normalize(text);
+        _savedText = _text;
+        _savedFormat = _format;
     }
 }
 
@@ -104,11 +136,14 @@ public sealed class ProjectSession
 {
     private readonly List<ProjectDocument> _documents = new();
     private string _savedProjectText;
+    private readonly SourceFormat _projectFormat;
 
-    private ProjectSession(string projectPath, VbpProject project)
+    private ProjectSession(string projectPath, VbpProject project,
+        SourceFormat projectFormat)
     {
         ProjectPath = Path.GetFullPath(projectPath);
         Project = project;
+        _projectFormat = projectFormat;
         _savedProjectText = project.Serialize();
     }
 
@@ -138,8 +173,9 @@ public sealed class ProjectSession
         if (!File.Exists(fullPath))
             throw new FileNotFoundException(
                 $"Project file not found:\n{fullPath}", fullPath);
-        var project = VbpProject.Parse(File.ReadAllText(fullPath));
-        var session = new ProjectSession(fullPath, project);
+        var (vbpText, vbpFormat) = SourceText.ReadFile(fullPath);
+        var project = VbpProject.Parse(vbpText);
+        var session = new ProjectSession(fullPath, project, vbpFormat);
         var missing = project.Items
             .Select(item => (item, path: session.ResolveItemPath(item)))
             .Where(x => !File.Exists(x.path))
@@ -186,8 +222,9 @@ public sealed class ProjectSession
         }
         else
         {
-            document = new ProjectDocument(item, fullPath, null,
-                File.ReadAllText(fullPath));
+            var (text, format) = SourceText.ReadFile(fullPath);
+            document = new ProjectDocument(
+                item, fullPath, null, text, format);
         }
         document.ChangedCallback = RaiseChanged;
         return document;
@@ -236,8 +273,9 @@ public sealed class ProjectSession
             var text = kind == ProjectItemKind.Module
                 ? ModuleTemplate(name)
                 : ClassTemplate(name);
-            File.WriteAllText(fullPath, text);
-            document = new ProjectDocument(item, fullPath, null, text);
+            SourceText.WriteFile(fullPath, text, SourceFormat.Default);
+            document = new ProjectDocument(item, fullPath, null, text,
+                SourceFormat.Default);
         }
         document.ChangedCallback = RaiseChanged;
         Project.Items.Add(item);
@@ -340,7 +378,7 @@ public sealed class ProjectSession
         {
             var text = SetAttributeVbName(
                 doc.GetCodeText(), newName, doc.Item.Kind);
-            File.WriteAllText(newFullPath, text);
+            SourceText.WriteFile(newFullPath, text, doc.Format);
             doc.SetTextSaved(text);
         }
 
@@ -524,6 +562,32 @@ public sealed class ProjectSession
         return reference;
     }
 
+    /// <summary>Add a component picked from the registered COM/OCX
+    /// list (no browsing). Controls join the toolbox Custom group
+    /// like browsed OCXs. Duplicate identity is ignored.</summary>
+    public ProjectReference AddRegisteredCom(
+        RegisteredComComponent component)
+    {
+        var reference = AddReference(component.ToProjectReference());
+        SyncCustomControls();
+        RaiseChanged();
+        return reference;
+    }
+
+    /// <summary>True when this registered component is already a
+    /// project reference (dialog pre-checks it).</summary>
+    public bool IsRegisteredComAdded(RegisteredComComponent component)
+    {
+        var candidate = component.ToProjectReference();
+        return Project.References.Any(r =>
+            r.Identity == candidate.Identity ||
+            (component.TypeLibGuid is not null &&
+             r.Guid is not null &&
+             r.Guid.Equals(component.TypeLibGuid,
+                 StringComparison.OrdinalIgnoreCase) &&
+             r.Kind == candidate.Kind));
+    }
+
     public bool RemoveReference(ProjectReference reference)
     {
         if (!Project.References.Remove(reference)) return false;
@@ -657,7 +721,7 @@ public sealed class ProjectSession
     public void SaveProject()
     {
         var text = Project.Serialize();
-        File.WriteAllText(ProjectPath, text);
+        SourceText.WriteFile(ProjectPath, text, _projectFormat);
         _savedProjectText = text;
         RaiseChanged();
     }
@@ -789,10 +853,10 @@ public static class ProjectTemplate
             $"    MsgBox \"Hello from {projectName}!\"\nEnd Sub"));
         form.Save(frmPath);
 
-        File.WriteAllText(vbpPath,
+        SourceText.WriteFile(vbpPath,
             $"Name={projectName}\n" +
             "Type=EXE\n" +
             "Form=Form1.frm\n" +
-            "Startup=Form1\n");
+            "Startup=Form1\n", SourceFormat.Default);
     }
 }

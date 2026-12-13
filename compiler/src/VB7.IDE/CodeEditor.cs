@@ -45,6 +45,18 @@ internal sealed class CodeEditor : Panel
     /// <summary>Caret/selection moved (status bar, procedure combos).</summary>
     public event Action? CaretMoved;
 
+    /// <summary>Insert/Overwrite toggled with the Insert key
+    /// (status bar segment; the shell mirrors the mode across
+    /// documents).</summary>
+    public event Action? OverwriteModeChanged;
+
+    /// <summary>Overwrite typing mode: typed characters replace
+    /// the character after the caret (except at line end, where
+    /// they insert). Toggled by the Insert key or the status-bar
+    /// segment. The RichTextBox caret shape does not change; the
+    /// status bar is the indicator.</summary>
+    public bool OverwriteMode { get; set; }
+
     public CodeEditor()
     {
         BackColor = Theme.Surface;
@@ -126,6 +138,19 @@ internal sealed class CodeEditor : Panel
     }
 
     public int LineCount => Math.Max(1, _text.Lines.Length);
+
+    /// <summary>Status-bar caret info: 1-based line, visual column
+    /// (tab stops of 4), selected character count.</summary>
+    public (int Line, int Column, int SelectedChars) CaretStatus
+    {
+        get
+        {
+            var (line, column) = EditorStatus.CaretPosition(
+                _text.Text, _text.SelectionStart);
+            return (line, column,
+                EditorStatus.SelectedCharCount(_text.SelectedText));
+        }
+    }
 
     /// <summary>Move the caret to a 1-based line/column and scroll
     /// it into view.</summary>
@@ -304,7 +329,14 @@ internal sealed class CodeEditor : Panel
 
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.KeyCode == Keys.Tab)
+        if (e.KeyCode == Keys.Insert && !e.Control && !e.Shift &&
+            !e.Alt)
+        {
+            e.SuppressKeyPress = true;
+            OverwriteMode = !OverwriteMode;
+            OverwriteModeChanged?.Invoke();
+        }
+        else if (e.KeyCode == Keys.Tab)
         {
             e.SuppressKeyPress = true;
             var multiLine = _text.SelectionLength > 0 &&
@@ -376,6 +408,16 @@ internal sealed class CodeEditor : Panel
     /// the start of an indented line removes one indent level.</summary>
     private void OnKeyPress(object? sender, KeyPressEventArgs e)
     {
+        // Overwrite mode: select the next character so the typed
+        // one replaces it. Never eats a line break (typing at line
+        // end inserts, like every modern editor).
+        if (OverwriteMode && _text.SelectionLength == 0 &&
+            !char.IsControl(e.KeyChar) &&
+            _text.SelectionStart < _text.TextLength &&
+            _text.Text[_text.SelectionStart] is not ('\r' or '\n'))
+        {
+            _text.SelectionLength = 1;
+        }
         if (e.KeyChar != ' ' || _text.SelectionLength > 0) return;
         var lineStart = _text.GetFirstCharIndexOfCurrentLine();
         var beforeCaret = _text.Text[lineStart.._text.SelectionStart];

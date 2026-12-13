@@ -258,7 +258,10 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
             _ => ModuleKind.Standard,
         };
         var name = Path.GetFileNameWithoutExtension(inputPath);
-        var source = await File.ReadAllTextAsync(inputPath);
+        // SourceText: legacy CP949/CRLF VB6 files decode correctly
+        // (plain ReadAllText would garble Korean captions/comments).
+        var source = SourceText.Decode(
+            await File.ReadAllBytesAsync(inputPath)).Text;
         return new ProjectInputs(
             new List<ModuleInput> { new(source, name, kind, inputPath) },
             name,
@@ -288,7 +291,9 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
     var comReferences = new List<string>();
     string? exeName = null;
     string? iconPath = null;
-    foreach (var rawLine in await File.ReadAllLinesAsync(inputPath))
+    var vbpText = SourceText.Decode(
+        await File.ReadAllBytesAsync(inputPath)).Text;
+    foreach (var rawLine in vbpText.Split('\n'))
     {
         var line = rawLine.Trim();
         var eq = line.IndexOf('=');
@@ -401,7 +406,8 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
             {
                 var path = ResolveProjectFile(projectDir, value);
                 inputs.Add(new ModuleInput(
-                    await File.ReadAllTextAsync(path),
+                    SourceText.Decode(
+                        await File.ReadAllBytesAsync(path)).Text,
                     Path.GetFileNameWithoutExtension(path),
                     ModuleKind.Form, path));
                 break;
@@ -414,7 +420,8 @@ static async Task<ProjectInputs> LoadInputs(string inputPath)
                 var fileName = parts.Length > 1 ? parts[1].Trim() : moduleName;
                 var path = ResolveProjectFile(projectDir, fileName);
                 inputs.Add(new ModuleInput(
-                    await File.ReadAllTextAsync(path),
+                    SourceText.Decode(
+                        await File.ReadAllBytesAsync(path)).Text,
                     moduleName,
                     key.Equals("class", StringComparison.OrdinalIgnoreCase)
                         ? ModuleKind.Class
@@ -623,8 +630,9 @@ static async Task PersistIncrementedVersion(string inputPath,
     if (version is null || !project.AutoIncrementVersion ||
         !inputPath.EndsWith(".vbp", StringComparison.OrdinalIgnoreCase))
         return;
-    var lines = (await File.ReadAllTextAsync(inputPath))
-        .Replace("\r\n", "\n").Split('\n').ToList();
+    var (vbpText, vbpFormat) = SourceText.Decode(
+        await File.ReadAllBytesAsync(inputPath));
+    var lines = vbpText.Split('\n').ToList();
     var replaced = false;
     for (var i = 0; i < lines.Count; i++)
     {
@@ -644,7 +652,10 @@ static async Task PersistIncrementedVersion(string inputPath,
         else
             lines.Add("RevisionVer=" + version.Revision);
     }
-    await File.WriteAllTextAsync(inputPath, string.Join("\n", lines));
+    // Preserve the .vbp's encoding/line endings (CP949/CRLF legacy
+    // projects stay as they are).
+    await File.WriteAllBytesAsync(inputPath,
+        SourceText.Encode(string.Join("\n", lines), vbpFormat));
 }
 
 sealed record ProjectInputs(List<ModuleInput> Inputs, string AssemblyName,

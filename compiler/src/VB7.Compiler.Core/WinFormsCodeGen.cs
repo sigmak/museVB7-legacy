@@ -674,6 +674,8 @@ public sealed partial class CodeGen
                     break;
                 case "index":
                     break; // array slot, set at creation
+                case "vb7dock": case "vb7anchors": case "dock":
+                    break; // emitted after the loop (below)
                 case "value":
                     if (shortType == "OptionButton")
                         sb.AppendLine(pad + $"{target}.Value = {BoolLit(control.GetBool(name))};");
@@ -832,6 +834,36 @@ public sealed partial class CodeGen
                     break;
             }
         }
+        EmitDockAnchors(sb, pad, target, control);
+    }
+
+    /// <summary>Dock/Anchor assignments, emitted after every other
+    /// property: setting Width/Height after Dock would fight the
+    /// WinForms layout engine (it owns the docked dimension).
+    /// Anchor first, then Dock — Dock overrides Anchors while set
+    /// (WinForms rule), and undocking at runtime restores them.
+    /// Menus, timers, tray components, strip items and
+    /// layout-owned TabPage/SplitterPanel have no Dock/Anchor.</summary>
+    private void EmitDockAnchors(StringBuilder sb, string pad,
+        string target, FrmControl control)
+    {
+        if (control.IsMenu || IsStripItem(control) ||
+            IsNonVisual(control) ||
+            control.ShortType is "Timer" or "TabPage" or "SplitterPanel")
+            return;
+        var dock = DockAnchor.DockOf(control);
+        if (control.HasProperty(DockAnchor.AnchorsStorageName))
+        {
+            var anchors = DockAnchor.AnchorsOf(control);
+            sb.AppendLine(pad + $"{target}.Anchor = " +
+                DockAnchor.AnchorStylesExpr(anchors) + ";" +
+                (dock != VbDock.None
+                    ? " // ignored while Dock is set"
+                    : ""));
+        }
+        if (dock != VbDock.None)
+            sb.AppendLine(pad + $"{target}.Dock = " +
+                $"System.Windows.Forms.DockStyle.{DockAnchor.DockName(dock)};");
     }
 
     private static string EnumName(int value, params string[] names) =>
@@ -886,9 +918,8 @@ public sealed partial class CodeGen
             ("SplitContainer", "fixedpanel") =>
                 ("System.Windows.Forms.FixedPanel",
                  new[] { "None", "Panel1", "Panel2" }),
-            ("ToolStrip", "dock") or ("StatusStrip", "dock") =>
-                ("System.Windows.Forms.DockStyle",
-                 new[] { "None", "Top", "Bottom", "Left", "Right", "Fill" }),
+            // Dock is emitted by EmitDockAnchors for every visual
+            // control (strips included), after all other properties.
             ("ToolStrip", "gripstyle") =>
                 ("System.Windows.Forms.ToolStripGripStyle",
                  new[] { "Hidden", "Visible" }),
@@ -1004,6 +1035,8 @@ public sealed partial class CodeGen
                     break;
                 case "index":
                     break; // array slot; custom controls have no Index
+                case "vb7dock": case "vb7anchors": case "dock":
+                    break; // emitted after the loop (below)
                 case "caption":
                     if (info?.FindProperty("Text") is { CanWrite: true })
                         sb.AppendLine(pad + $"{target}.Text = " +
@@ -1035,6 +1068,8 @@ public sealed partial class CodeGen
                 }
             }
         }
+        if (info is { IsVisual: true })
+            EmitDockAnchors(sb, pad, target, control);
     }
 
     /// <summary>C# literal for a custom-control property value, by
@@ -1126,12 +1161,14 @@ public sealed partial class CodeGen
                     sb.AppendLine(pad + $"__toolTip.SetToolTip({target}, {StrLit(control.GetString(name) ?? "")});");
                     break;
                 case "index":
-                    break;
+                case "vb7dock": case "vb7anchors": case "dock":
+                    break; // Dock/Anchor emitted after the loop
                 default:
                     Unmapped(sb, pad, control, property);
                     break;
             }
         }
+        EmitDockAnchors(sb, pad, target, control);
     }
 
     private void ApplyAlignment(StringBuilder sb, string pad, string target,

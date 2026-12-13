@@ -34,6 +34,8 @@ public sealed class ObjectInspector : Panel
     private readonly DataGridView _propertyGrid = new();
     private readonly DataGridView _eventGrid = new();
     private readonly HashSet<string> _collapsedCategories = new();
+    // Anchors row expanded into its four side sub-rows (+/-).
+    private bool _anchorsExpanded;
     private string _objectListKey = "";
     private bool _refreshing;
 
@@ -345,10 +347,35 @@ public sealed class ObjectInspector : Panel
                 var index = _propertyGrid.Rows.Add();
                 var row = _propertyGrid.Rows[index];
                 row.Tag = property.Descriptor.Name;
-                row.Cells[0].Value = "    " + property.Descriptor.Name;
-                if (!property.IsSet)
+                var isAnchors =
+                    property.Descriptor.Kind == PropertyKind.Anchors;
+                // Anchors is an expandable row: +/- in the name
+                // cell toggles the four side sub-rows (Delphi/VS).
+                var anchorsOpen = isAnchors &&
+                    (_anchorsExpanded || filter.Length > 0);
+                row.Cells[0].Value = isAnchors
+                    ? "    " + (anchorsOpen ? "- " : "+ ") +
+                      property.Descriptor.Name
+                    : "    " + property.Descriptor.Name;
+                if (!property.IsSet || !property.Enabled)
                     row.Cells[0].Style.ForeColor = Theme.Muted;
                 row.Cells[1] = ValueCell(property);
+                if (!property.Enabled)
+                {
+                    // Greyed (Anchors while Dock is set): visible
+                    // but not editable, with the reason as tooltip.
+                    row.Cells[1].ReadOnly = true;
+                    row.Cells[1].Style.ForeColor = Theme.Muted;
+                    row.Cells[1].ToolTipText =
+                        "Dock overrides Anchors. Set Dock to None " +
+                        "to use anchors.";
+                }
+                else if (isAnchors)
+                {
+                    row.Cells[1].ToolTipText =
+                        "Click +/- to expand Top/Bottom/Left/Right, " +
+                        "or type e.g. [Top, Right].";
+                }
                 if (property.Descriptor.Kind == PropertyKind.Icon)
                 {
                     if (property.Text.Length == 0)
@@ -364,6 +391,39 @@ public sealed class ObjectInspector : Panel
                 // Modified (explicitly set) values are bold, VS-style.
                 if (property.IsSet)
                     row.Cells[1].Style.Font = Theme.UiBold;
+
+                if (!anchorsOpen) continue;
+                // Expanded Anchors: one checkbox sub-row per side.
+                // Clicking a sub-row toggles that side through the
+                // session (the checkbox cell itself is read-only,
+                // so there is exactly one toggle path).
+                var anchors = DesignerSession.AnchorsOf(control);
+                foreach (var (side, label) in new[]
+                {
+                    (VbAnchors.Top, "Top"),
+                    (VbAnchors.Bottom, "Bottom"),
+                    (VbAnchors.Left, "Left"),
+                    (VbAnchors.Right, "Right"),
+                })
+                {
+                    var subIndex = _propertyGrid.Rows.Add();
+                    var sub = _propertyGrid.Rows[subIndex];
+                    sub.Tag = "Anchors." + label;
+                    sub.Cells[0].Value = "        " + label;
+                    sub.Cells[1] = new DataGridViewCheckBoxCell
+                    {
+                        Value = anchors.HasFlag(side),
+                        ReadOnly = true,
+                    };
+                    if (!property.Enabled)
+                    {
+                        sub.Cells[0].Style.ForeColor = Theme.Muted;
+                        sub.Cells[1].Style.ForeColor = Theme.Muted;
+                        sub.Cells[1].ToolTipText =
+                            "Dock overrides Anchors. Set Dock to " +
+                            "None to use anchors.";
+                    }
+                }
             }
         }
     }
@@ -413,13 +473,37 @@ public sealed class ObjectInspector : Panel
         DataGridViewCellEventArgs e)
     {
         if (e.RowIndex < 0) return;
-        if (_propertyGrid.Rows[e.RowIndex].Tag is string tag &&
-            tag.StartsWith("category:", StringComparison.Ordinal))
+        if (_propertyGrid.Rows[e.RowIndex].Tag is not string tag)
+            return;
+        if (tag.StartsWith("category:", StringComparison.Ordinal))
         {
             var category = tag["category:".Length..];
             if (!_collapsedCategories.Remove(category))
                 _collapsedCategories.Add(category);
             RefreshPropertyGrid();
+            return;
+        }
+        // Anchors +/- (name cell) expands/collapses the side
+        // sub-rows; clicking a side sub-row toggles that side.
+        if (tag == "Anchors" && e.ColumnIndex == 0)
+        {
+            _anchorsExpanded = !_anchorsExpanded;
+            RefreshPropertyGrid();
+            return;
+        }
+        if (tag.StartsWith("Anchors.", StringComparison.Ordinal) &&
+            _session?.PrimarySelection is { } control &&
+            DesignerSession.DockOf(control) == VbDock.None)
+        {
+            var side = tag["Anchors.".Length..] switch
+            {
+                "Top" => VbAnchors.Top,
+                "Bottom" => VbAnchors.Bottom,
+                "Left" => VbAnchors.Left,
+                _ => VbAnchors.Right,
+            };
+            _session.SetAnchorSide(control, side,
+                !DesignerSession.AnchorsOf(control).HasFlag(side));
         }
     }
 
@@ -462,8 +546,9 @@ public sealed class ObjectInspector : Panel
         if (control is null) return;
         var row = _propertyGrid.Rows[e.RowIndex];
         if (row.Tag is not string name ||
-            name.StartsWith("category:", StringComparison.Ordinal))
-            return;
+            name.StartsWith("category:", StringComparison.Ordinal) ||
+            name.StartsWith("Anchors.", StringComparison.Ordinal))
+            return; // category headers / anchor side sub-rows
         var text = row.Cells[1].Value?.ToString() ?? "";
         if (text == "(program icon)") text = "";
         try

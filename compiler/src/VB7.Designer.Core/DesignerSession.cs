@@ -27,9 +27,12 @@ public readonly record struct TwipRect(int Left, int Top, int Width, int Height)
     public int Bottom => Top + Height;
 }
 
-/// <summary>One Object Inspector row: descriptor + current display text.</summary>
+/// <summary>One Object Inspector row: descriptor + current display
+/// text. Enabled=false greys the row (Anchors while Dock is set:
+/// Dock overrides Anchors, WinForms rule).</summary>
 public sealed record PropertyRow(
-    PropertyDescriptor Descriptor, string Text, bool IsSet);
+    PropertyDescriptor Descriptor, string Text, bool IsSet,
+    bool Enabled = true);
 
 /// <summary>One Events-tab row.</summary>
 public sealed record EventRow(
@@ -54,12 +57,30 @@ public sealed class DesignerSession
     private int _transactionDepth;
     private const int UndoLimit = 50;
 
-    private DesignerSession(FrmDocument document, string? filePath)
+    private DesignerSession(FrmDocument document, string? filePath,
+        SourceFormat? format = null)
     {
         Document = document;
         FilePath = filePath;
         _savedText = FrmSerializer.Serialize(document);
+        Format = format ?? SourceFormat.Default;
+        _savedFormat = Format;
         _selection.Add(document.Root);
+    }
+
+    /// <summary>On-disk encoding + line endings of this .frm,
+    /// detected on open and preserved on save (a CP949/CRLF legacy
+    /// form stays CP949/CRLF). Changing it (status-bar conversion
+    /// menus) marks the document dirty until saved.</summary>
+    public SourceFormat Format { get; private set; }
+
+    private SourceFormat _savedFormat;
+
+    public void SetFormat(SourceFormat format)
+    {
+        if (format == Format) return;
+        Format = format;
+        RaiseChanged();
     }
 
     public FrmDocument Document { get; private set; }
@@ -102,8 +123,12 @@ public sealed class DesignerSession
 
     // ---- opening / creating -------------------------------------------
 
-    public static DesignerSession Open(string path) =>
-        new(FrmParser.Parse(File.ReadAllText(path)), Path.GetFullPath(path));
+    public static DesignerSession Open(string path)
+    {
+        var (text, format) = SourceText.ReadFile(path);
+        return new DesignerSession(
+            FrmParser.Parse(text), Path.GetFullPath(path), format);
+    }
 
     public static DesignerSession FromSource(string source, string? filePath = null) =>
         new(FrmParser.Parse(source), filePath);
@@ -129,7 +154,9 @@ public sealed class DesignerSession
 
     /// <summary>Dirty = current serialization differs from last save.
     /// Undoing back to the saved state clears the flag for free.</summary>
-    public bool IsDirty => FrmSerializer.Serialize(Document) != _savedText;
+    public bool IsDirty =>
+        FrmSerializer.Serialize(Document) != _savedText ||
+        Format != _savedFormat;
 
     public string SaveToString() => FrmSerializer.Serialize(Document);
 
@@ -138,9 +165,10 @@ public sealed class DesignerSession
         var target = path ?? FilePath
             ?? throw new InvalidOperationException(
                 "No file path yet; pass one to Save(path).");
-        File.WriteAllText(target, SaveToString());
+        SourceText.WriteFile(target, SaveToString(), Format);
         FilePath = Path.GetFullPath(target);
         _savedText = SaveToString();
+        _savedFormat = Format;
         RaiseChanged();
     }
 
@@ -408,6 +436,9 @@ public sealed class DesignerSession
             }
         }
 
+        // A docked newcomer (strips dock by default) or existing
+        // docked siblings: stored bounds follow the layout.
+        RelayoutContainer(parent);
         Select(control);
         RaiseChanged();
         return control;
@@ -450,7 +481,9 @@ public sealed class DesignerSession
     {
         if (control == Document.Root || control.Parent is null) return false;
         BeforeEdit();
-        control.Parent.RemoveChild(control);
+        var parent = control.Parent;
+        parent.RemoveChild(control);
+        RelayoutContainer(parent);
         _selection.Remove(control);
         if (_selection.Count == 0) _selection.Add(Document.Root);
         RaiseChanged();
@@ -547,6 +580,9 @@ public sealed class DesignerSession
             left = Snap(left); top = Snap(top);
             width = Snap(width); height = Snap(height);
         }
+        // Parent resize cascades to anchored/docked children
+        // (below, after the new size is stored).
+        var oldClient = ClientSizeOf(control);
         if (control.IsForm)
         {
             control.SetProperty("ClientWidth",
@@ -574,7 +610,148 @@ public sealed class DesignerSession
             control.SetProperty("Height",
                 FrmValue.Number.Of(Math.Max(GridTwips, height)));
         }
+        if (oldClient is { } oldSize &&
+            ClientSizeOf(control) is { } newSize &&
+            oldSize != newSize)
+            CascadeResize(control, oldSize.Width, oldSize.Height,
+                newSize.Width, newSize.Height);
+        // Resizing a docked control changes its thickness; the
+        // parent layout redistributes the remaining space.
+        if (DockOf(control) != VbDock.None &&
+            control.Parent is { } parent)
+            RelayoutContainer(parent);
         RaiseChanged();
+    }
+
+    // ---- dock / anchor layout -------------------------------------------
+    //
+    // Stored bounds always equal the laid-out bounds (VS behavior),
+    // so the canvas renders stored bounds and the .frm geometry
+    // matches what WinForms layout produces at runtime from the
+    // generated Dock/Anchor assignments. Relayout runs on Dock
+    // edits, parent resize, and docked-sibling add/remove/reorder
+    // — never on open, so an untouched file round-trips as-is.
+
+    /// <summary>Client size a container lays children out in, or
+    /// null when the model does not know it (SplitterPanel: the
+    /// split distance owns it; strips/tray: no dock layout).</summary>
+    private (int Width, int Height)? ClientSizeOf(FrmControl control)
+    {
+        if (control.IsForm)
+        {
+            var bounds = GetBounds(control);
+            return (bounds.Width, bounds.Height);
+        }
+        switch (control.ShortType)
+        {
+            case "Frame":
+            case "PictureBox":
+            {
+                var bounds = GetBounds(control);
+                return (bounds.Width, bounds.Height);
+            }
+            case "TabPage":
+            {
+                // Page area = TabControl minus its header strip
+                // (approx. 24px = 360 twips at 96 DPI).
+                if (control.Parent is not { } tabs) return null;
+                var bounds = GetBounds(tabs);
+                return (bounds.Width,
+                    Math.Max(0, bounds.Height - 360));
+            }
+            default:
+                if (ControlCatalog.IsContainer(control) &&
+                    !ControlCatalog.IsNonVisual(control) &&
+                    !IsCustomNonVisual(control))
+                {
+                    var bounds = GetBounds(control);
+                    return (bounds.Width, bounds.Height);
+                }
+                return null;
+        }
+    }
+
+    /// <summary>Children taking part in dock/anchor layout:
+    /// visual, geometry-owning, direct children only.</summary>
+    private IEnumerable<FrmControl> LayoutChildren(FrmControl parent) =>
+        parent.Children.Where(c =>
+            !c.IsMenu && ControlCatalog.HasGeometry(c) &&
+            !ControlCatalog.IsNonVisual(c) && !IsCustomNonVisual(c));
+
+    /// <summary>Write bounds directly (no snap, no undo push —
+    /// layout writes belong to the caller's edit/transaction).</summary>
+    private void WriteBounds(FrmControl control, TwipRect bounds)
+    {
+        if (control.ShortType == "Line")
+        {
+            var flipX = (control.GetInt("X2") ?? 0) <
+                        (control.GetInt("X1") ?? 0);
+            var flipY = (control.GetInt("Y2") ?? 0) <
+                        (control.GetInt("Y1") ?? 0);
+            control.SetProperty("X1", FrmValue.Number.Of(
+                flipX ? bounds.Right : bounds.Left));
+            control.SetProperty("X2", FrmValue.Number.Of(
+                flipX ? bounds.Left : bounds.Right));
+            control.SetProperty("Y1", FrmValue.Number.Of(
+                flipY ? bounds.Bottom : bounds.Top));
+            control.SetProperty("Y2", FrmValue.Number.Of(
+                flipY ? bounds.Top : bounds.Bottom));
+            return;
+        }
+        control.SetProperty("Left", FrmValue.Number.Of(bounds.Left));
+        control.SetProperty("Top", FrmValue.Number.Of(bounds.Top));
+        control.SetProperty("Width", FrmValue.Number.Of(bounds.Width));
+        control.SetProperty("Height",
+            FrmValue.Number.Of(bounds.Height));
+    }
+
+    /// <summary>Recompute docked children's bounds from the
+    /// parent's client size (DockLayout, .frm order = outermost
+    /// first). Non-docked children are untouched. A docked
+    /// container whose size changes cascades to its children.</summary>
+    public void RelayoutContainer(FrmControl parent)
+    {
+        if (ClientSizeOf(parent) is not { } size) return;
+        var children = LayoutChildren(parent).ToList();
+        if (!children.Any(c => DockOf(c) != VbDock.None)) return;
+        var laid = DockLayout.LayoutChildren(size.Width, size.Height,
+            children.Select(c => new DockLayout.Child(
+                DockOf(c), GetBounds(c))).ToList());
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (DockOf(child) == VbDock.None) continue;
+            var old = GetBounds(child);
+            if (old == laid[i]) continue;
+            WriteBounds(child, laid[i]);
+            if (old.Width != laid[i].Width ||
+                old.Height != laid[i].Height)
+                CascadeResize(child, old.Width, old.Height,
+                    laid[i].Width, laid[i].Height);
+        }
+    }
+
+    /// <summary>Parent client size changed: anchored children
+    /// follow their anchors, docked children relayout, and
+    /// containers that changed size cascade recursively.</summary>
+    private void CascadeResize(FrmControl parent,
+        int oldWidth, int oldHeight, int newWidth, int newHeight)
+    {
+        foreach (var child in LayoutChildren(parent).ToList())
+        {
+            if (DockOf(child) != VbDock.None) continue;
+            var old = GetBounds(child);
+            var updated = DockLayout.AnchoredBounds(old,
+                AnchorsOf(child), oldWidth, oldHeight,
+                newWidth, newHeight);
+            if (updated == old) continue;
+            WriteBounds(child, updated);
+            if (old.Width != updated.Width ||
+                old.Height != updated.Height)
+                CascadeResize(child, old.Width, old.Height,
+                    updated.Width, updated.Height);
+        }
+        RelayoutContainer(parent);
     }
 
     /// <summary>Move every selected control by a twip delta (the
@@ -582,9 +759,12 @@ public sealed class DesignerSession
     /// by the same effective delta so relative layout is kept).</summary>
     public void MoveSelection(int deltaLeft, int deltaTop)
     {
+        // Docked controls are positioned by the layout, not by
+        // dragging (change Dock in the inspector to re-dock).
         var targets = _selection
             .Where(c => c != Document.Root && !c.IsMenu &&
-                        ControlCatalog.HasGeometry(c)).ToList();
+                        ControlCatalog.HasGeometry(c) &&
+                        DockOf(c) == VbDock.None).ToList();
         if (targets.Count == 0) return;
         BeforeEdit();
         var primary = GetBounds(targets[^1]);
@@ -605,7 +785,8 @@ public sealed class DesignerSession
     public void AlignSelection(Alignment alignment)
     {
         var targets = _selection
-            .Where(c => c != Document.Root && !c.IsMenu).ToList();
+            .Where(c => c != Document.Root && !c.IsMenu &&
+                        DockOf(c) == VbDock.None).ToList();
         if (targets.Count < 2) return;
         BeforeEdit();
         var anchor = GetBounds(targets[^1]);
@@ -640,6 +821,9 @@ public sealed class DesignerSession
         BeforeEdit();
         control.Parent.Children.Remove(control);
         control.Parent.Children.Add(control);
+        // Z-order is dock order: reordering re-stacks docked
+        // siblings (back-most docks outermost).
+        RelayoutContainer(control.Parent);
         RaiseChanged();
     }
 
@@ -649,6 +833,7 @@ public sealed class DesignerSession
         BeforeEdit();
         control.Parent.Children.Remove(control);
         control.Parent.Children.Insert(0, control);
+        RelayoutContainer(control.Parent);
         RaiseChanged();
     }
 
@@ -716,12 +901,18 @@ public sealed class DesignerSession
                 list.Add(new PropertyDescriptor("Top", PropertyKind.Integer));
                 list.Add(new PropertyDescriptor("Width", PropertyKind.Integer));
                 list.Add(new PropertyDescriptor("Height", PropertyKind.Integer));
+                // Dock/Anchors like every visual control; the
+                // metadata Dock/Anchor members are skipped below
+                // so there is exactly one row each.
+                list.Add(ControlCatalog.DockDescriptor(control.ShortType));
+                list.Add(ControlCatalog.AnchorsDescriptor);
             }
             if (info is not null)
                 foreach (var property in info.Properties)
                 {
                     if (property.Name is "Left" or "Top" or "Width" or
-                        "Height" or "Name" or "Index")
+                        "Height" or "Name" or "Index" or "Dock" or
+                        "Anchor")
                         continue;
                     if (CustomPropertyKind(property) is { } kind)
                         list.Add(new PropertyDescriptor(property.Name, kind,
@@ -738,6 +929,8 @@ public sealed class DesignerSession
                 new PropertyDescriptor("Top", PropertyKind.Integer),
                 new PropertyDescriptor("Width", PropertyKind.Integer),
                 new PropertyDescriptor("Height", PropertyKind.Integer),
+                ControlCatalog.DockDescriptor(control.ShortType),
+                ControlCatalog.AnchorsDescriptor,
                 new PropertyDescriptor("Enabled", PropertyKind.Boolean),
                 new PropertyDescriptor("Visible", PropertyKind.Boolean),
                 new PropertyDescriptor("TabIndex", PropertyKind.Integer),
@@ -775,12 +968,21 @@ public sealed class DesignerSession
     /// <summary>Inspector rows: catalog properties first (with current
     /// values or blank), then any extra properties present in the file
     /// that the catalog does not know (kind inferred from the value).</summary>
-    /// <summary>.frm storage name for an inspector property. The
-    /// form Icon row is stored as the VB7 extension property
-    /// VB7Icon = "app.ico" (the VB6 Icon property holds .frx
-    /// binary data, which VB7 does not load).</summary>
+    /// <summary>.frm storage name for an inspector property:
+    /// Icon -> VB7Icon (the VB6 Icon property holds .frx binary
+    /// data, which VB7 does not load), Dock -> VB7Dock (strips
+    /// keep the legacy Dock line), Anchors -> VB7Anchors.</summary>
     private static string StorageName(PropertyDescriptor descriptor) =>
-        descriptor.Kind == PropertyKind.Icon ? "VB7Icon" : descriptor.Name;
+        descriptor.EffectiveStorageName;
+
+    /// <summary>Effective Dock of a control (VB7Dock, else the
+    /// legacy Dock line strips/custom controls stored).</summary>
+    public static VbDock DockOf(FrmControl control) =>
+        DockAnchor.DockOf(control);
+
+    /// <summary>Effective Anchors (VB7Anchors, else Top+Left).</summary>
+    public static VbAnchors AnchorsOf(FrmControl control) =>
+        DockAnchor.AnchorsOf(control);
 
     /// <summary>Form icon state for designer placeholders:
     /// Unset (program icon), Ok (file present), Missing (VB7Icon
@@ -836,9 +1038,29 @@ public sealed class DesignerSession
         {
             known.Add(descriptor.Name);
             known.Add(StorageName(descriptor));
-            var property = control.GetProperty(StorageName(descriptor));
+            // The legacy Dock line is the same property as the
+            // Dock row; never show it as an extra unknown row.
+            if (descriptor.Name == "Dock")
+                known.Add(DockAnchor.LegacyDockStorageName);
+            var property = control.GetProperty(StorageName(descriptor))
+                ?? (descriptor.Name == "Dock"
+                    ? control.GetProperty(
+                        DockAnchor.LegacyDockStorageName)
+                    : null);
             string text;
-            if (descriptor.Kind == PropertyKind.Font)
+            var enabled = true;
+            if (descriptor.Name == "Dock")
+                // Effective value always shown (VS style), even
+                // when no line is stored: "0 - None".
+                text = descriptor.ChoiceText((int)DockOf(control));
+            else if (descriptor.Kind == PropertyKind.Anchors)
+            {
+                text = DockAnchor.AnchorsSummary(AnchorsOf(control));
+                // Dock overrides Anchors (WinForms rule): grey
+                // the row while docked, keep the stored value.
+                enabled = DockOf(control) == VbDock.None;
+            }
+            else if (descriptor.Kind == PropertyKind.Font)
                 text = FormatFont(property);
             else if (descriptor.Kind == PropertyKind.Icon)
             {
@@ -862,7 +1084,7 @@ public sealed class DesignerSession
                 text = property is null ? "" :
                     ControlCatalog.FormatValue(descriptor, property.Value);
             rows.Add(new PropertyRow(descriptor, text,
-                property is not null));
+                property is not null, enabled));
         }
         foreach (var property in control.Properties)
         {
@@ -940,19 +1162,96 @@ public sealed class DesignerSession
             RaiseChanged();
             return;
         }
+        if (descriptor.Name == "Dock")
+        {
+            // Empty / None removes the line (pure VB6 file stays
+            // clean); a docked value writes VB7Dock (strips keep
+            // their legacy Dock name) with the edge as comment,
+            // then the parent relayouts so stored bounds match
+            // the docked layout immediately.
+            var dock = text.Trim().Length == 0
+                ? VbDock.None
+                : (VbDock)(ControlCatalog.ParseValue(descriptor, text)
+                    is FrmValue.Number n
+                    ? Math.Clamp((int)n.Value, 0, 5) : 0);
+            BeforeEdit();
+            if (dock == VbDock.None)
+            {
+                control.RemoveProperty(DockAnchor.DockStorageName);
+                control.RemoveProperty(
+                    DockAnchor.LegacyDockStorageName);
+            }
+            else
+            {
+                var storage = StorageName(descriptor);
+                control.SetProperty(storage,
+                    FrmValue.Number.Of((int)dock));
+                control.GetProperty(storage)!.Comment =
+                    DockAnchor.DockName(dock);
+                // One spelling only: drop the other if present.
+                control.RemoveProperty(
+                    storage == DockAnchor.DockStorageName
+                        ? DockAnchor.LegacyDockStorageName
+                        : DockAnchor.DockStorageName);
+            }
+            if (control.Parent is { } dockParent)
+                RelayoutContainer(dockParent);
+            RaiseChanged();
+            return;
+        }
+        if (descriptor.Kind == PropertyKind.Anchors)
+        {
+            // Empty / the Top+Left default removes the line.
+            var anchors = text.Trim().Length == 0
+                ? DockAnchor.DefaultAnchors
+                : DockAnchor.ParseAnchors(text);
+            BeforeEdit();
+            StoreAnchors(control, anchors);
+            RaiseChanged();
+            return;
+        }
         if (text.Trim().Length == 0 && descriptor.Kind != PropertyKind.Text)
         {
             BeforeEdit();
-            control.RemoveProperty(name);
+            control.RemoveProperty(StorageName(descriptor));
             RaiseChanged();
             return;
         }
         var parsedValue = ControlCatalog.ParseValue(descriptor, text);
         BeforeEdit();
-        control.SetProperty(descriptor.Name, parsedValue);
+        control.SetProperty(StorageName(descriptor), parsedValue);
         if (descriptor.Kind == PropertyKind.Boolean)
-            control.GetProperty(descriptor.Name)!.Comment =
+            control.GetProperty(StorageName(descriptor))!.Comment =
                 parsedValue is FrmValue.Number { Value: not 0 } ? "True" : "False";
+        RaiseChanged();
+    }
+
+    /// <summary>Write VB7Anchors (or remove it at the Top+Left
+    /// default, keeping the file pure VB6). Caller handles undo.</summary>
+    private static void StoreAnchors(FrmControl control,
+        VbAnchors anchors)
+    {
+        if (anchors == DockAnchor.DefaultAnchors)
+        {
+            control.RemoveProperty(DockAnchor.AnchorsStorageName);
+            return;
+        }
+        control.SetProperty(DockAnchor.AnchorsStorageName,
+            FrmValue.Number.Of((int)anchors));
+        control.GetProperty(DockAnchor.AnchorsStorageName)!.Comment =
+            DockAnchor.AnchorsComment(anchors);
+    }
+
+    /// <summary>Toggle one Anchors side (the inspector's expanded
+    /// +/- sub-rows). Undoable; stored like the summary edit.</summary>
+    public void SetAnchorSide(FrmControl control, VbAnchors side,
+        bool anchored)
+    {
+        var anchors = AnchorsOf(control);
+        var updated = anchored ? anchors | side : anchors & ~side;
+        if (updated == anchors) return;
+        BeforeEdit();
+        StoreAnchors(control, updated);
         RaiseChanged();
     }
 
