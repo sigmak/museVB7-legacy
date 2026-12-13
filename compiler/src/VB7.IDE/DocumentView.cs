@@ -46,6 +46,8 @@ internal sealed class DocumentView
             SyncCombosToCaret();
             CaretMoved?.Invoke(this);
         };
+        Editor.OverwriteModeChanged += () =>
+            OverwriteModeChanged?.Invoke(this);
 
         _codePage = new TabPage("Code") { BackColor = Theme.Surface };
         var comboBar = BuildComboBar();
@@ -107,6 +109,7 @@ internal sealed class DocumentView
 
     public event Action<DocumentView>? CodeEdited;
     public event Action<DocumentView>? CaretMoved;
+    public event Action<DocumentView>? OverwriteModeChanged;
     public event Action<DocumentView>? ViewChanged;
     public event Action<DocumentView, FrmControl, string>? HandlerRequested;
 

@@ -1363,6 +1363,292 @@ Check("form icon: WinForms codegen, embedded resource, errors", () =>
 });
 
 
+// ---- Dock / Anchors (2026-12-13 Windows feedback) ---------------------
+Check("dock layout math: edges, Fill remainder, z-order, clamp", () =>
+{
+    var laid = DockLayout.LayoutChildren(4800, 3600, new[]
+    {
+        new DockLayout.Child(VbDock.Top, new TwipRect(100, 100, 900, 600)),
+        new DockLayout.Child(VbDock.Bottom, new TwipRect(0, 0, 900, 300)),
+        new DockLayout.Child(VbDock.Left, new TwipRect(0, 0, 900, 900)),
+        new DockLayout.Child(VbDock.Fill, new TwipRect(0, 0, 100, 100)),
+        new DockLayout.Child(VbDock.None, new TwipRect(240, 240, 900, 375)),
+    });
+    Assert(laid[0] == new TwipRect(0, 0, 4800, 600), "Top strip");
+    Assert(laid[1] == new TwipRect(0, 3300, 4800, 300), "Bottom strip");
+    Assert(laid[2] == new TwipRect(0, 600, 900, 2700), "Left strip");
+    Assert(laid[3] == new TwipRect(900, 600, 3900, 2700),
+        "Fill takes the remainder");
+    Assert(laid[4] == new TwipRect(240, 240, 900, 375),
+        "undocked bounds untouched");
+
+    // .frm order is back-to-front; back-most docks outermost, so
+    // the first Top child wins the top strip, the next stacks
+    // inside it (WinForms dock order).
+    var stacked = DockLayout.LayoutChildren(4800, 3600, new[]
+    {
+        new DockLayout.Child(VbDock.Top, new TwipRect(0, 0, 0, 300)),
+        new DockLayout.Child(VbDock.Top, new TwipRect(0, 0, 0, 600)),
+        new DockLayout.Child(VbDock.Right, new TwipRect(0, 0, 900, 0)),
+    });
+    Assert(stacked[0].Top == 0 && stacked[1].Top == 300,
+        "first docked child is outermost");
+    Assert(stacked[2] == new TwipRect(3900, 900, 900, 2700),
+        "Right strip inside the Top strips");
+
+    // Overfilled parent: later strips squeeze to zero, no
+    // negative sizes.
+    var squeezed = DockLayout.LayoutChildren(1200, 900, new[]
+    {
+        new DockLayout.Child(VbDock.Top, new TwipRect(0, 0, 0, 1200)),
+        new DockLayout.Child(VbDock.Fill, new TwipRect(0, 0, 100, 100)),
+    });
+    Assert(squeezed[0].Height == 900 && squeezed[1].Height == 0,
+        "overfill clamps at zero");
+});
+
+Check("anchor math: stretch, move, float; resize handles per dock", () =>
+{
+    var b = new TwipRect(3600, 3000, 900, 375);
+    // Parent grows 4800x3600 -> 6000x4200 (+1200/+600).
+    Assert(DockLayout.AnchoredBounds(b,
+               VbAnchors.Right | VbAnchors.Bottom,
+               4800, 3600, 6000, 4200) ==
+           new TwipRect(4800, 3600, 900, 375),
+        "Right+Bottom moves with the corner");
+    Assert(DockLayout.AnchoredBounds(b,
+               VbAnchors.Left | VbAnchors.Right |
+               VbAnchors.Top | VbAnchors.Bottom,
+               4800, 3600, 6000, 4200) ==
+           new TwipRect(3600, 3000, 2100, 975),
+        "all sides stretches");
+    Assert(DockLayout.AnchoredBounds(b, DockAnchor.DefaultAnchors,
+               4800, 3600, 6000, 4200) == b,
+        "Top+Left default stays put");
+    Assert(DockLayout.AnchoredBounds(b, VbAnchors.None,
+               4800, 3600, 6000, 4200) ==
+           new TwipRect(4200, 3300, 900, 375),
+        "no anchors floats by half the delta");
+
+    Assert(DockLayout.AllowedResizeHandles(VbDock.Top)
+               .SequenceEqual(new[] { "s" }), "Top: free edge only");
+    Assert(DockLayout.AllowedResizeHandles(VbDock.Bottom)
+               .SequenceEqual(new[] { "n" }), "Bottom: free edge only");
+    Assert(DockLayout.AllowedResizeHandles(VbDock.Left)
+               .SequenceEqual(new[] { "e" }), "Left: free edge only");
+    Assert(DockLayout.AllowedResizeHandles(VbDock.Right)
+               .SequenceEqual(new[] { "w" }), "Right: free edge only");
+    Assert(DockLayout.AllowedResizeHandles(VbDock.Fill).Count == 0,
+        "Fill: no resize handles");
+    Assert(DockLayout.AllowedResizeHandles(VbDock.None).Count == 8,
+        "undocked: all handles");
+    Assert(DockLayout.CanDragMove(VbDock.None) &&
+           !DockLayout.CanDragMove(VbDock.Fill),
+        "docked controls do not drag-move");
+});
+
+Check("inspector model: Dock/Anchors rows, storage, greyed anchors", () =>
+{
+    // Every visual palette type carries both rows; form/menu/
+    // timer/tray/layout-owned types do not.
+    foreach (var item in ControlCatalog.Palette)
+    {
+        var catalogRows = ControlCatalog.PropertiesFor(item.ShortType);
+        var expect = ControlCatalog.HasDockAnchors(item.ShortType);
+        Assert(catalogRows.Any(r => r.Name == "Dock") == expect &&
+               catalogRows.Any(r => r.Name == "Anchors") == expect,
+            $"{item.ShortType} Dock/Anchors rows = {expect}");
+    }
+    Assert(!ControlCatalog.PropertiesFor("Form")
+        .Any(r => r.Name is "Dock" or "Anchors"), "form has neither");
+
+    var session = DesignerSession.NewForm();
+    var button = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!,
+        session.Document.Root, 240, 240);
+    var buttonRows = session.GetPropertyRows(button);
+    var dockRow = buttonRows.Single(r => r.Descriptor.Name == "Dock");
+    var anchorRow = buttonRows.Single(r => r.Descriptor.Name == "Anchors");
+    Assert(dockRow.Text == "0 - None" && !dockRow.IsSet &&
+           dockRow.Enabled, "Dock defaults to None, unset");
+    Assert(anchorRow.Text == "[Top, Left]" && !anchorRow.IsSet &&
+           anchorRow.Enabled, "Anchors default summary, unset");
+    Assert(!session.SaveToString().Contains("VB7Dock") &&
+           !session.SaveToString().Contains("VB7Anchors"),
+        "defaults write no extension lines (pure VB6 file)");
+
+    // Expandable sub-row model: toggle sides through the session.
+    session.SetAnchorSide(button, VbAnchors.Right, true);
+    Assert(button.GetInt("VB7Anchors") == 13 &&
+           button.GetProperty("VB7Anchors")!.Comment ==
+               "Top, Left, Right",
+        "VB7Anchors flags + comment stored");
+    Assert(session.GetPropertyRows(button)
+               .Single(r => r.Descriptor.Name == "Anchors").Text ==
+           "[Top, Left, Right]", "summary follows the sides");
+    session.SetAnchorSide(button, VbAnchors.Right, false);
+    Assert(button.GetProperty("VB7Anchors") is null,
+        "back to default removes the line");
+    session.SetPropertyFromText(button, "Anchors", "[Bottom, Right]");
+    Assert(DesignerSession.AnchorsOf(button) ==
+           (VbAnchors.Bottom | VbAnchors.Right),
+        "summary text parses");
+    AssertThrows<FormatException>(
+        () => session.SetPropertyFromText(button, "Anchors", "[Middle]"),
+        "bad anchor side rejected");
+
+    // Dock set: stored, commented, Anchors greyed but preserved.
+    session.SetPropertyFromText(button, "Dock", "1 - Top");
+    Assert(button.GetInt("VB7Dock") == 1 &&
+           button.GetProperty("VB7Dock")!.Comment == "Top",
+        "VB7Dock stored with edge comment");
+    anchorRow = session.GetPropertyRows(button)
+        .Single(r => r.Descriptor.Name == "Anchors");
+    Assert(!anchorRow.Enabled && anchorRow.Text == "[Bottom, Right]",
+        "Anchors greyed while docked, value preserved");
+    session.SetPropertyFromText(button, "Dock", "0 - None");
+    Assert(button.GetProperty("VB7Dock") is null &&
+           session.GetPropertyRows(button)
+               .Single(r => r.Descriptor.Name == "Anchors").Enabled,
+        "undocking removes the line and re-enables Anchors");
+
+    // Strips keep their legacy plain Dock storage name.
+    var strip = session.AddControl(
+        ControlCatalog.FindPaletteItem("ToolStrip")!,
+        session.Document.Root, 0, 0);
+    Assert(strip.GetInt("Dock") == 1 &&
+           strip.GetProperty("VB7Dock") is null,
+        "ToolStrip still stores plain Dock = 1 (Top)");
+    session.SetPropertyFromText(strip, "Dock", "2 - Bottom");
+    Assert(strip.GetInt("Dock") == 2 &&
+           strip.GetProperty("VB7Dock") is null,
+        "strip Dock edit keeps legacy storage");
+});
+
+Check("dock/anchor session layout: dock, fill, form resize, move skip", () =>
+{
+    var session = DesignerSession.NewForm(); // 4800x3600 client
+    var root = session.Document.Root;
+    var frame = session.AddControl(
+        ControlCatalog.FindPaletteItem("Frame")!, root, 240, 240);
+    session.SetBounds(frame, 240, 240, 2400, 600, snap: false);
+    session.SetPropertyFromText(frame, "Dock", "Top");
+    Assert(session.GetBounds(frame) == new TwipRect(0, 0, 4800, 600),
+        "docking Top relayouts stored bounds");
+    var text = session.AddControl(
+        ControlCatalog.FindPaletteItem("TextBox")!, root, 240, 1200);
+    session.SetPropertyFromText(text, "Dock", "Fill");
+    Assert(session.GetBounds(text) ==
+           new TwipRect(0, 600, 4800, 3000),
+        "Fill takes the remainder under the Top frame");
+
+    // Form resize: docked children follow live.
+    session.SetBounds(root, 0, 0, 6000, 4200, snap: false);
+    Assert(session.GetBounds(frame) == new TwipRect(0, 0, 6000, 600),
+        "Top frame stretches with the form");
+    Assert(session.GetBounds(text) ==
+           new TwipRect(0, 600, 6000, 3600),
+        "Fill follows the form resize");
+
+    // Docked controls do not drag-move.
+    session.Select(text);
+    session.MoveSelection(600, 600);
+    Assert(session.GetBounds(text) ==
+           new TwipRect(0, 600, 6000, 3600),
+        "MoveSelection skips docked controls");
+
+    // Anchored child follows the form corner on resize.
+    var anchored = DesignerSession.NewForm();
+    var button = anchored.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!,
+        anchored.Document.Root, 3600, 3000);
+    anchored.SetBounds(button, 3600, 3000, 900, 375, snap: false);
+    anchored.SetPropertyFromText(button, "Anchors", "[Bottom, Right]");
+    anchored.SetBounds(anchored.Document.Root, 0, 0, 6000, 4200,
+        snap: false);
+    Assert(anchored.GetBounds(button) ==
+           new TwipRect(4800, 3600, 900, 375),
+        "Right+Bottom anchored button follows the corner");
+});
+
+Check("dock/anchors .frm round-trip + WinForms codegen", () =>
+{
+    var frm =
+        "VERSION 5.00\n" +
+        "Begin VB.Form Form1\n" +
+        "   Caption         =   \"Form1\"\n" +
+        "   ClientHeight    =   3600\n" +
+        "   ClientWidth     =   4800\n" +
+        "   Begin VB.Frame Frame1\n" +
+        "      Caption         =   \"Frame1\"\n" +
+        "      Height          =   600\n" +
+        "      Left            =   0\n" +
+        "      Top             =   0\n" +
+        "      Width           =   4800\n" +
+        "      VB7Dock         =   1  'Top\n" +
+        "   End\n" +
+        "   Begin VB.TextBox Text1\n" +
+        "      Height          =   3000\n" +
+        "      Left            =   0\n" +
+        "      Top             =   600\n" +
+        "      Width           =   4800\n" +
+        "      VB7Dock         =   5  'Fill\n" +
+        "      VB7Anchors      =   13  'Top, Left, Right\n" +
+        "   End\n" +
+        "   Begin VB.CommandButton Command1\n" +
+        "      Caption         =   \"Command1\"\n" +
+        "      Height          =   375\n" +
+        "      Left            =   3600\n" +
+        "      Top             =   3000\n" +
+        "      Width           =   900\n" +
+        "      VB7Anchors      =   10  'Bottom, Right\n" +
+        "   End\n" +
+        "   Begin VB7.ToolStrip ToolStrip1\n" +
+        "      Height          =   375\n" +
+        "      Left            =   0\n" +
+        "      Top             =   0\n" +
+        "      Width           =   4800\n" +
+        "      Dock            =   1\n" +
+        "   End\n" +
+        "End\n" +
+        "Attribute VB_Name = \"Form1\"\n";
+    var session = DesignerSession.FromSource(frm);
+    Assert(!session.IsDirty &&
+           session.SaveToString() == frm,
+        "VB7Dock/VB7Anchors lines round-trip byte-identical");
+    Assert(DesignerSession.DockOf(
+               session.Document.FindControl("Frame1")!) == VbDock.Top &&
+           DesignerSession.AnchorsOf(
+               session.Document.FindControl("Command1")!) ==
+               (VbAnchors.Bottom | VbAnchors.Right) &&
+           DesignerSession.DockOf(
+               session.Document.FindControl("ToolStrip1")!) ==
+               VbDock.Top,
+        "dock/anchors parsed (legacy strip Dock included)");
+
+    var result = VbCompiler.CompileProject(
+        new[] { new ModuleInput(frm, "Form1", ModuleKind.Form) },
+        "DockAnchorGen",
+        new CompileOptions(WinForms: true, StartupForm: "Form1"));
+    var code = result.GeneratedCSharp;
+    Assert(code.Contains(
+               "Frame1.Dock = System.Windows.Forms.DockStyle.Top;") &&
+           code.Contains(
+               "Text1.Dock = System.Windows.Forms.DockStyle.Fill;") &&
+           code.Contains(
+               "ToolStrip1.Dock = System.Windows.Forms.DockStyle.Top;"),
+        "Dock assignments generated");
+    Assert(code.Contains(
+               "Command1.Anchor = " +
+               "System.Windows.Forms.AnchorStyles.Bottom | " +
+               "System.Windows.Forms.AnchorStyles.Right;"),
+        "Anchor flags generated");
+    Assert(code.Contains("ignored while Dock is set"),
+        "docked anchors carry the override comment");
+    Assert(result.Dll.Length > 0, "dock/anchor form compiles");
+});
+
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

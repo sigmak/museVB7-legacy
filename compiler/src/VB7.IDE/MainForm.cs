@@ -61,6 +61,14 @@ internal sealed class MainForm : Form
     private readonly ToolStripStatusLabel _status = new();
     private readonly ToolStripStatusLabel _gitStatus = new();
     private readonly ToolStripStatusLabel _caretStatus = new();
+    private readonly ToolStripStatusLabel _insertStatus = new();
+    private readonly ToolStripStatusLabel _eolStatus = new();
+    private readonly ToolStripStatusLabel _encodingStatus = new();
+    private readonly ToolStripStatusLabel _languageStatus = new();
+    private StatusStrip? _statusStrip;
+    /// <summary>Insert/Overwrite is one editor-wide mode, mirrored
+    /// into every document's CodeEditor.</summary>
+    private bool _overwriteMode;
     private readonly GitService _git = new();
     private GitRepoStatus _gitRepo = GitRepoStatus.NotARepository;
     private bool? _gitAvailable;
@@ -123,6 +131,7 @@ internal sealed class MainForm : Form
             BackColor = Theme.Surface,
             Font = Theme.UiSmall,
         };
+        _statusStrip = statusStrip;
         _status.Spring = true;
         _status.TextAlign = ContentAlignment.MiddleLeft;
         statusStrip.Items.Add(_status);
@@ -130,7 +139,29 @@ internal sealed class MainForm : Form
             "Source control: branch and changed-file count " +
             "(Source Control menu)";
         statusStrip.Items.Add(_gitStatus);
+        // VS Code-style editor segments, right side: caret,
+        // insert mode, line endings, encoding, language. The
+        // encoding / line-ending / insert segments are clickable
+        // (convert / toggle), like VS Code.
+        _caretStatus.ToolTipText = "Caret line and column";
         statusStrip.Items.Add(_caretStatus);
+        _insertStatus.ToolTipText =
+            "Insert/Overwrite typing mode (Insert key, or click)";
+        _insertStatus.Click += (_, _) =>
+            SetOverwriteMode(!_overwriteMode);
+        statusStrip.Items.Add(_insertStatus);
+        _eolStatus.ToolTipText =
+            "Line endings of this file (click to convert; " +
+            "preserved on save)";
+        _eolStatus.Click += (_, _) => ShowLineEndingMenu();
+        statusStrip.Items.Add(_eolStatus);
+        _encodingStatus.ToolTipText =
+            "Encoding of this file (click to convert; " +
+            "preserved on save)";
+        _encodingStatus.Click += (_, _) => ShowEncodingMenu();
+        statusStrip.Items.Add(_encodingStatus);
+        _languageStatus.ToolTipText = "Language mode";
+        statusStrip.Items.Add(_languageStatus);
 
         // Left: Project Explorer.
         var leftPanel = new Panel
@@ -656,7 +687,10 @@ internal sealed class MainForm : Form
         {
             view = new DocumentView(document);
             view.CodeEdited += _ => RefreshAll();
-            view.CaretMoved += _ => UpdateCaretStatus();
+            view.CaretMoved += _ => UpdateStatusBar();
+            view.Editor.OverwriteMode = _overwriteMode;
+            view.OverwriteModeChanged += v =>
+                SetOverwriteMode(v.Editor.OverwriteMode);
             view.ViewChanged += _ => UpdateRightPanel();
             view.HandlerRequested += (v, control, eventName) =>
                 v.EnsureHandlerAndJump(control, eventName);
@@ -712,7 +746,7 @@ internal sealed class MainForm : Form
             _activeView.FlushCode();
         _active.Selected(next);
         UpdateRightPanel();
-        UpdateCaretStatus();
+        UpdateStatusBar();
         RefreshExplorer();
     }
 
@@ -799,7 +833,7 @@ internal sealed class MainForm : Form
             _activeView?.Document.Designer is { } designer)
             _snapMenuItem.Checked = designer.SnapEnabled;
         UpdateEmptyHint();
-        UpdateCaretStatus();
+        UpdateStatusBar();
     }
 
     /// <summary>Center empty-state hint while no document tab is
@@ -1709,16 +1743,29 @@ internal sealed class MainForm : Form
                   v => v.HasUnflushedCode) ? " *" : "")}" +
               $"  ({_project.ProjectPath})";
         UpdateEmptyHint();
-        UpdateCaretStatus();
+        UpdateStatusBar();
     }
 
-    private void UpdateCaretStatus()
+    /// <summary>Right-side status segments (VS Code style):
+    /// Ln/Col + selection, Insert/Overwrite, line endings,
+    /// encoding, language — plus the design-tab selection summary
+    /// in the caret segment. Encoding/line endings describe the
+    /// file and show on both tabs; caret/insert/language are
+    /// code-only. Git segment is refreshed separately.</summary>
+    private void UpdateStatusBar()
     {
         if (_activeView is null)
         {
             _caretStatus.Text = "";
+            _insertStatus.Text = "";
+            _eolStatus.Text = "";
+            _encodingStatus.Text = "";
+            _languageStatus.Text = "";
             return;
         }
+        var format = _activeView.Document.Format;
+        _eolStatus.Text = format.LineEndingLabel;
+        _encodingStatus.Text = format.EncodingLabel;
         if (_activeView.IsDesignActive &&
             _activeView.Document.Designer is { } designer)
         {
@@ -1726,15 +1773,113 @@ internal sealed class MainForm : Form
             _caretStatus.Text = primary is null ? "" :
                 $"{primary.Name} ({primary.ShortType})" +
                 (designer.Selection.Count > 1
-                    ? $"  ·  {designer.Selection.Count} selected"
+                    ? $"  \u00b7  {designer.Selection.Count} selected"
                     : "");
+            _insertStatus.Text = "";
+            _languageStatus.Text = "";
         }
         else
         {
-            _caretStatus.Text =
-                $"Ln {_activeView.Editor.CaretLine}, " +
-                $"Col {_activeView.Editor.CaretColumn}";
+            var (line, column, selected) =
+                _activeView.Editor.CaretStatus;
+            _caretStatus.Text = EditorStatus.CaretSegment(
+                line, column, selected);
+            _insertStatus.Text =
+                EditorStatus.InsertSegment(_overwriteMode);
+            _languageStatus.Text = "VB6";
         }
+    }
+
+    private void SetOverwriteMode(bool overwrite)
+    {
+        _overwriteMode = overwrite;
+        foreach (var view in _views.Values)
+            view.Editor.OverwriteMode = overwrite;
+        UpdateStatusBar();
+    }
+
+    private void ShowEncodingMenu()
+    {
+        if (_activeView is null || _statusStrip is null) return;
+        var current = _activeView.Document.Format.Encoding;
+        var menu = new ContextMenuStrip { Font = Theme.Ui };
+        foreach (var kind in new[]
+                 {
+                     SourceEncodingKind.Utf8,
+                     SourceEncodingKind.Utf8Bom,
+                     SourceEncodingKind.Cp949,
+                 })
+        {
+            var item = new ToolStripMenuItem(
+                SourceText.EncodingLabel(kind))
+            {
+                Checked = kind == current,
+            };
+            item.Click += (_, _) => ConvertEncoding(kind);
+            menu.Items.Add(item);
+        }
+        menu.Show(_statusStrip, new Point(
+            _encodingStatus.Bounds.Left, 0),
+            ToolStripDropDownDirection.AboveLeft);
+    }
+
+    private void ConvertEncoding(SourceEncodingKind kind)
+    {
+        if (_activeView is null) return;
+        _activeView.FlushCode();
+        var document = _activeView.Document;
+        if (kind == SourceEncodingKind.Cp949)
+        {
+            var unmappable = SourceText.UnmappableInCp949(
+                document.GetFullText());
+            if (unmappable.Count > 0)
+            {
+                ShowError(
+                    "Cannot convert to ANSI (CP949): these " +
+                    "characters have no CP949 representation:\n" +
+                    string.Join(" ", unmappable.Take(20)) +
+                    "\nRemove or replace them first; nothing " +
+                    "was changed.");
+                return;
+            }
+        }
+        document.SetFormat(document.Format with { Encoding = kind });
+        SetStatus($"Encoding: {SourceText.EncodingLabel(kind)} " +
+                  "(applies on save)");
+        RefreshAll();
+    }
+
+    private void ShowLineEndingMenu()
+    {
+        if (_activeView is null || _statusStrip is null) return;
+        var current = _activeView.Document.Format.LineEnding;
+        var menu = new ContextMenuStrip { Font = Theme.Ui };
+        foreach (var (kind, label) in new[]
+                 {
+                     (LineEndingKind.Crlf, "CRLF (Windows)"),
+                     (LineEndingKind.Lf, "LF (Unix)"),
+                 })
+        {
+            var item = new ToolStripMenuItem(label)
+            {
+                Checked = kind == current,
+            };
+            item.Click += (_, _) =>
+            {
+                if (_activeView is null) return;
+                _activeView.FlushCode();
+                var document = _activeView.Document;
+                document.SetFormat(
+                    document.Format with { LineEnding = kind });
+                SetStatus($"Line endings: {label} " +
+                          "(applies on save)");
+                RefreshAll();
+            };
+            menu.Items.Add(item);
+        }
+        menu.Show(_statusStrip, new Point(
+            _eolStatus.Bounds.Left, 0),
+            ToolStripDropDownDirection.AboveLeft);
     }
 
     private void SetStatus(string text) => _status.Text = text;

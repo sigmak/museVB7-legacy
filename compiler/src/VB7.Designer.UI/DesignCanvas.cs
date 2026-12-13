@@ -959,8 +959,16 @@ public sealed class DesignCanvas : Panel
             // cursor does not exist only on a fleeting 8px island
             // (2026-12-13 Windows test).
             if (control != _session.PrimarySelection) continue;
+            // Docked controls resize by their free edge only
+            // (Fill: no handles at all) — DockLayout rules.
+            var allowedHandles = control.IsForm
+                ? null
+                : DockLayout.AllowedResizeHandles(
+                    DesignerSession.DockOf(control));
             foreach (var (handle, gripRect) in
-                     CanvasOverlay.GripRects(rect, DpiScale))
+                     CanvasOverlay.GripRects(rect, DpiScale)
+                         .Where(g => allowedHandles is null ||
+                                     allowedHandles.Contains(g.Handle)))
             {
                 var grip = new Panel
                 {
@@ -1129,6 +1137,12 @@ public sealed class DesignCanvas : Panel
         var handle = CanvasOverlay.HitTestResize(
             rect, point.X, point.Y, DpiScale);
         if (handle is null) return null;
+        // Docked: only the free edge grabs (Fill grabs nothing),
+        // so the resize cursor never promises a locked edge.
+        if (!primary.IsForm &&
+            !DockLayout.AllowedResizeHandles(
+                DesignerSession.DockOf(primary)).Contains(handle))
+            return null;
         var senderIsAdornment = sender.Tag is string;
         var senderIsPrimary = ReferenceEquals(sender.Tag, primary);
         var outsideRect = point.X < rect.Left || point.X > rect.Right ||
@@ -1258,6 +1272,16 @@ public sealed class DesignCanvas : Panel
             // Menus have no position to drag; selecting is enough
             // (and must not drag the rest of the selection).
             _session.Select(control);
+            return;
+        }
+        if (!DockLayout.CanDragMove(DesignerSession.DockOf(control)))
+        {
+            // Docked controls are positioned by the layout:
+            // clicking selects, it does not start a move drag
+            // (re-dock via the inspector Dock property). The
+            // free-edge resize band was handled above.
+            _session.Select(control);
+            Focus();
             return;
         }
         _dragging = true;

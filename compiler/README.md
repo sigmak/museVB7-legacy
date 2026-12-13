@@ -1,4 +1,4 @@
-# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1 + .NET 도구상자/Object Inspector 현대화 + 외부 DLL/OCX 참조·커스텀 컨트롤 + 프로그램/폼 아이콘)
+# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1 + .NET 도구상자/Object Inspector 현대화 + 외부 DLL/OCX 참조·커스텀 컨트롤 + 프로그램/폼 아이콘 + Dock/Anchors + 상태 표시줄 인코딩/줄바꿈 + 등록된 COM/OCX 목록)
 
 VB6 소스를 C#으로 생성하고 Roslyn으로 컴파일해, 프레임워크 종속
 작은 exe/dll을 만드는 커맨드 라인 컴파일러다. 전체 계획은
@@ -122,13 +122,15 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
 - WinFormsCheck 26/26: 샘플 .frm 11개 + 합성 폼의 파싱→직렬화→재파싱
   왕복 (디자이너 구간 바이트 수준 일치), 샘플 10/10 WinForms 컴파일,
   전 컨트롤 합성 폼 컴파일, apphost 패치 검증.
-- DesignerCheck 37/37: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+- DesignerCheck 42/42: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
   핸들러 스텁 생성(컨트롤 배열 Index 포함), vb7c 명령 구성,
   폼 Icon 행/VB7Icon 왕복·가져오기·누락/깨짐 플레이스홀더·
-  레거시 .frx Icon 교체·생성 코드/임베디드 리소스.
+  레거시 .frx Icon 교체·생성 코드/임베디드 리소스,
+  Dock/Anchors(레이아웃 수학 z-order/Fill, 앵커 크기 수학,
+  인스펙터 행/저장/회색 처리, 세션 재배치, .frm 왕복+코드생성).
 - 크기 (프레임워크 종속): exe(apphost+버전+기본 아이콘 리소스)
   198,144 bytes, Calculator dll 8,192 bytes,
   `VB7.Runtime.dll` 58,368 bytes, `VB7.WinForms.dll`
@@ -141,7 +143,7 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다.
-- IdeCheck 47/47: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+- IdeCheck 54/54: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
@@ -157,7 +159,13 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   으로 전 필드 검증), 아이콘(.ico 파싱/검증, PE 아이콘 스탬프
   + 버전/manifest/번들 보존, VB7Icon .vbp 왕복/가져오기,
   vb7c Make의 프로젝트/시작 폼/기본 아이콘 우선순위와 누락
-  오류, single-file·IDE publish exe 아이콘 PE 파싱 검증).
+  오류, single-file·IDE publish exe 아이콘 PE 파싱 검증),
+  인코딩/줄바꿈(UTF-8 BOM/UTF-8/CP949/UTF-16 감지, CP949 바이트
+  왕복, CRLF/LF 지배값 감지, CP949/CRLF 레거시 프로젝트 저장
+  보존+명시적 변환, 새 파일 기본값), 캐럿 수학(탭 스톱 포함)과
+  상태 표시줄 세그먼트, 등록된 COM 카탈로그(컨트롤 판정/비트수
+  병합/검색 필터/건너뜀)와 등록 항목 추가(Object=/Reference=
+  줄, 중복 방지, .vbp 왕복).
 - IDE 크기 (win-x64 프레임워크 종속 퍼블리시): 폴더 전체
   11,224,979 bytes/16개 파일, 대부분 Roslyn(9,727,568 bytes).
   5단계에서 Release PDB를 제거했다 (11,600,519/23개에서 감소).
@@ -265,6 +273,21 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   자동 들여쓰기, 찾기/바꾸기(Ctrl+F/H), 줄 이동(Ctrl+G),
   개체/프로시저 드롭다운(VB6/델파이식 — 이벤트 선택 시 핸들러 스텁
   생성 후 점프). 디자이너 더블클릭도 같은 경로로 코드 탭에 점프한다.
+- **상태 표시줄** (VS Code식 세그먼트): 오른쪽에 Git 브랜치/변경
+  수, `Ln x, Col y`(선택 시 `(n selected)`, 열은 탭 스톱 4 기준
+  시각 열), Insert/Overwrite(Insert 키 토글, 실제로 덮어쓰기
+  동작; 세그먼트 클릭으로도 토글), 줄바꿈 CRLF/LF, 인코딩
+  (UTF-8/UTF-8 BOM/ANSI (CP949)/UTF-16), 언어 VB6가 표시되고
+  문서/탭 전환을 따라간다. 디자인 탭에서는 캐럿 자리에 선택한
+  컨트롤 요약이 뜨고 인코딩/줄바꿈은 그대로 보인다. 인코딩과
+  줄바꿈은 파일 열 때 감지해 저장 시 보존한다 — CP949/CRLF
+  레거시 VB6 파일을 열어 저장해도 조용히 UTF-8로 바뀌지 않는다
+  (.vbp 포함, vb7c도 CP949 소스를 읽어 컴파일한다). 변환은
+  세그먼트 클릭 메뉴로 명시적으로만 하며 저장 시 적용되고 그전까지
+  더티로 표시된다. CP949로 변환할 수 없는 문자가 있으면 변환을
+  거부하고 문자를 보여 준다(조용한 손실 없음). 새 파일 기본값은
+  UTF-8 + CRLF. 혼합 줄바꿈 파일은 지배적인 쪽으로 표시되고
+  저장 시 그쪽으로 통일된다.
 - **Build/Make/Run**: Save All 후 vb7c 한 번이 전부다. Standalone
   런타임, 수동 퍼블리시 단계가 없다. F5 실행, Ctrl+Shift+B 빌드,
   Make는 폴더를 골라 exe를 만들고 경로/크기를 보고한다
@@ -287,7 +310,7 @@ Object Inspector를 빌려 왔다.
   정렬, z-order, 스냅샷 실행 취소/다시 실행, 더티 추적, 이름 변경 시
   코드 참조와 `<이름>_이벤트` 핸들러 동시 변경, 이벤트 핸들러 스텁
   생성, vb7c 컴파일 명령 구성·실행. WinForms 의존이 없어 Linux에서
-  전부 테스트된다 (DesignerCheck 26/26).
+  전부 테스트된다 (DesignerCheck).
 - **팔레트**: Standard(Label/TextBox/CommandButton/CheckBox/
   OptionButton/ComboBox/ListBox/Frame/PictureBox/Timer/HScrollBar/
   VScrollBar) + Additional(Menu/DataGrid/Shape/Line/Image) +
@@ -322,6 +345,28 @@ Object Inspector를 빌려 왔다.
   그대로: True/False, `&H00BBGGRR&`, `#RRGGBB`, `vbRed`, 열거형
   이름, 폰트는 `Segoe UI, 9, Bold` 형식 텍스트로도 편집된다.
   Events 탭(핸들러 존재 표시, 더블클릭으로 스텁 생성).
+- **Dock/Anchors** (델파이/VS식, 모든 비주얼 컨트롤): Object
+  Inspector Layout 카테고리에 Dock 콤보(None/Top/Bottom/Left/
+  Right/Fill)와 +/-로 접히는 Anchors 행(펼치면 Top/Bottom/Left/
+  Right 체크박스 하위 행, 접힌 상태 요약 `[Top, Left]`, 기본값
+  Top+Left)이 있다. 캔버스가 실시간으로 따른다 — Dock된 컨트롤은
+  z-order 순서대로 가장자리에 붙고 Fill이 나머지를 차지하며, 폼/
+  컨테이너 크기를 바꾸면 재배치되고, Dock된 컨트롤은 드래그 이동이
+  안 되고(선택만, 다시 도킹은 인스펙터에서) 자유로운 쪽 변으로만
+  크기를 바꿀 수 있다(Fill은 핸들 없음). Anchors는 부모 크기
+  변경 시 반대쪽 변이 함께 있으면 늘어나고, 한쪽만 있으면 따라
+  움직이고, 없으면 절반만큼 떠다닌다(WinForms 규칙). Dock이
+  설정되면 Anchors는 무시되며(WinForms 규칙) 인스펙터에서 회색+
+  힌트로 표시된다. 저장 형식은 VB7 확장 줄 `VB7Dock = 1  'Top`,
+  `VB7Anchors = 13  'Top, Left, Right`(WinForms DockStyle/
+  AnchorStyles 숫자)이며 기본값(None, Top+Left)은 줄을 쓰지 않아
+  순수 VB6 .frm은 바이트 그대로다. ToolStrip/StatusStrip은 기존
+  `Dock =` 줄을 그대로 쓴다. 코드생성은 WinForms Dock/Anchor를
+  다른 속성 뒤에 설정한다. 폼 자체·메뉴·Timer·스트립 항목·
+  TabPage/SplitterPanel·트레이 컴포넌트에는 없다. 제한: 드래그로
+  다시 도킹하기(VS식)는 없고, SplitterPanel 안 자식은 디자이너에서
+  재배치되지 않으며(패널 크기를 모델이 모름), TabPage 클라이언트
+  높이는 헤더 360 twips로 근사한다.
 - **툴바/메뉴**: New/Open/Save, Undo/Redo, Duplicate/Delete,
   Bring to Front/Send to Back, Compile(Ctrl+Shift+B)/Run(F5),
   Snap 토글, Zoom. 컴파일 출력은 하단 출력 창에 표시되고, Run은
@@ -398,7 +443,25 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   탐색기 우클릭에서 참조를 관리한다. 대화상자 탭:
   **.NET** (dll 찾아보기 → 어셈블리 이름/버전/타입 수 표시,
   WinForms 컨트롤 체크 → 도구상자 Custom 그룹), **COM / OCX**
-  (.ocx/.dll/.tlb 등록), **Current** (현재 참조 목록/제거).
+  (아래 등록 목록 + 파일 찾아보기), **Current** (현재 참조
+  목록/제거).
+- **등록된 COM/OCX 목록**: COM / OCX 탭이 Windows 레지스트리
+  (HKCR CLSID/TypeLib)를 32비트(WOW6432Node, 대부분의 OCX가
+  여기 있다)와 64비트 뷰 모두에서 읽어 VB6 Components 대화상자
+  처럼 체크박스 목록으로 보여 준다. 이름/버전/비트수(32-bit,
+  64-bit, 32/64-bit)/컨트롤 여부/파일 경로 표시, 이름·ProgID·
+  경로 검색, Controls only 필터(기본 켜짐), 이미 추가된 항목은
+  미리 체크된다. 체크하고 Add Checked를 누르면 찾아보기 없이
+  참조가 추가되고 컨트롤은 도구상자 Custom 그룹에 들어간다
+  (.vbp에는 VB6 형식 `Object={타입라이브러리 GUID}#버전#0;
+  전체경로` 또는 `Reference=*\G{GUID}#...`로 저장). 목록 기준:
+  컨트롤 카테고리/Control 하위 키가 있거나 서버 파일이 .ocx인
+  CLSID, 그리고 타입 라이브러리. 일반 COM 클래스는 나열하지
+  않고(VB6도 타입 라이브러리 단위), .NET COM-visible
+  (mscoree.dll)과 서버 파일 없는 깨진 등록은 건너뛰고 개수를
+  표시한다. 레지스트리 열거는 백그라운드에서 돌고, 카탈로그
+  로직은 IDE.Core에서 픽스처로 헤드리스 테스트된다. 등록되지
+  않은 파일은 기존처럼 Browse로 추가한다.
 - .vbp 저장: VB6의 `Reference=*\G{GUID}#버전#...#경로#설명`과
   `Object={GUID}#버전#...; 파일.ocx` 줄을 파싱·보존한다 (VB6
   프로젝트를 열면 References에 그대로 보인다). VB7 확장은

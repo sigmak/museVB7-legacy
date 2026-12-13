@@ -2118,6 +2118,339 @@ Check("icon: VB7.IDE publish exe carries the default icon", () =>
     finally { Directory.Delete(dir, recursive: true); }
 });
 
+
+// ---- status bar: encoding / line endings / caret (2026-12-13) ------
+
+Check("encoding detection: UTF-8 BOM / UTF-8 / CP949 / UTF-16", () =>
+{
+    var korean = "한글 버튼";
+    var bom = SourceText.Decode(new byte[] { 0xEF, 0xBB, 0xBF }
+        .Concat(System.Text.Encoding.UTF8.GetBytes(korean)).ToArray());
+    Assert(bom.Format.Encoding == SourceEncodingKind.Utf8Bom &&
+           bom.Text == korean &&
+           bom.Format.EncodingLabel == "UTF-8 BOM", "UTF-8 BOM");
+    var utf8 = SourceText.Decode(
+        System.Text.Encoding.UTF8.GetBytes(korean));
+    Assert(utf8.Format.Encoding == SourceEncodingKind.Utf8 &&
+           utf8.Text == korean, "plain UTF-8");
+    // Known CP949 bytes: 한글 = C7 D1 B1 DB.
+    var cp949 = SourceText.Decode(new byte[]
+        { 0xC7, 0xD1, 0xB1, 0xDB, 0x20, 0xC6, 0xFB });
+    Assert(cp949.Format.Encoding == SourceEncodingKind.Cp949 &&
+           cp949.Text == "한글 폼" &&
+           cp949.Format.EncodingLabel == "ANSI (CP949)", "CP949");
+    var ascii = SourceText.Decode(
+        System.Text.Encoding.ASCII.GetBytes("Option Explicit\n"));
+    Assert(ascii.Format.Encoding == SourceEncodingKind.Utf8,
+        "ASCII reads as UTF-8 (byte-identical either way)");
+    var utf16 = SourceText.Decode(new byte[] { 0xFF, 0xFE }
+        .Concat(System.Text.Encoding.Unicode.GetBytes(korean))
+        .ToArray());
+    Assert(utf16.Format.Encoding == SourceEncodingKind.Utf16Le &&
+           utf16.Text == korean, "UTF-16 LE");
+});
+
+Check("CP949 round-trip byte-stable; unmappable reported", () =>
+{
+    var text = "버튼을 클릭하세요\n누룽지탕\n";
+    var format = new SourceFormat(
+        SourceEncodingKind.Cp949, LineEndingKind.Crlf);
+    var bytes = SourceText.Encode(text, format);
+    // 버튼을 = B9 F6 C6 B0 C0 BB, CRLF after the line.
+    Assert(bytes.Take(6).SequenceEqual(
+               new byte[] { 0xB9, 0xF6, 0xC6, 0xB0, 0xC0, 0xBB }),
+        "known CP949 byte sequence");
+    Assert(bytes.Contains((byte)'\r'), "CRLF applied");
+    var back = SourceText.Decode(bytes);
+    Assert(back.Text == text && back.Format == format,
+        "decode(encode) identity incl. format");
+    Assert(SourceText.Encode(back.Text, back.Format)
+               .SequenceEqual(bytes),
+        "re-encode byte-identical");
+    Assert(SourceText.UnmappableInCp949("한글 abc").Count == 0,
+        "Korean + ASCII mappable");
+    Assert(SourceText.UnmappableInCp949("가격 ₩100").Contains('₩'),
+        "won sign reported unmappable (no silent loss)");
+});
+
+Check("line endings: detect dominant, preserve, convert", () =>
+{
+    Assert(SourceText.DetectLineEnding("a\r\nb\r\n") ==
+           LineEndingKind.Crlf, "CRLF");
+    Assert(SourceText.DetectLineEnding("a\nb\n") ==
+           LineEndingKind.Lf, "LF");
+    Assert(SourceText.DetectLineEnding("a\r\nb\nc\r\n") ==
+           LineEndingKind.Crlf, "mixed -> dominant CRLF");
+    Assert(SourceText.DetectLineEnding("no breaks") ==
+           LineEndingKind.Crlf, "no breaks -> CRLF default");
+    var decoded = SourceText.Decode(
+        System.Text.Encoding.UTF8.GetBytes("a\r\nb\r\n"));
+    Assert(decoded.Text == "a\nb\n" &&
+           decoded.Format.LineEnding == LineEndingKind.Crlf &&
+           decoded.Format.LineEndingLabel == "CRLF",
+        "normalized in memory, CRLF remembered");
+    var lfBytes = SourceText.Encode("a\nb\n", new SourceFormat(
+        SourceEncodingKind.Utf8, LineEndingKind.Lf));
+    Assert(!lfBytes.Contains((byte)'\r'), "LF encode has no CR");
+});
+
+Check("project save preserves CP949/CRLF; conversion is explicit", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        var cp949Crlf = new SourceFormat(
+            SourceEncodingKind.Cp949, LineEndingKind.Crlf);
+        SourceText.WriteFile(Path.Combine(dir, "Legacy.vbp"),
+            "Name=Legacy\nType=EXE\nForm=Form1.frm\n" +
+            "Module=Mod1; Mod1.bas\nStartup=Form1\n", cp949Crlf);
+        SourceText.WriteFile(Path.Combine(dir, "Form1.frm"),
+            "VERSION 5.00\nBegin VB.Form Form1\n" +
+            "   Caption         =   \"폼 제목\"\nEnd\n" +
+            "Attribute VB_Name = \"Form1\"\nOption Explicit\n",
+            cp949Crlf);
+        SourceText.WriteFile(Path.Combine(dir, "Mod1.bas"),
+            "Attribute VB_Name = \"Mod1\"\nOption Explicit\n\n" +
+            "Public Sub 인사()\n    MsgBox \"안녕하세요\"\nEnd Sub\n",
+            cp949Crlf);
+
+        var session = ProjectSession.Open(
+            Path.Combine(dir, "Legacy.vbp"));
+        var form = session.Documents.First(d => d.Name == "Form1");
+        var module = session.Documents.First(d => d.Name == "Mod1");
+        Assert(form.Format == cp949Crlf &&
+               module.Format == cp949Crlf,
+            "formats detected on open");
+        Assert(module.GetCodeText().Contains("안녕하세요") &&
+               !module.GetCodeText().Contains('\r'),
+            "Korean decoded, endings normalized in memory");
+        Assert(!session.IsDirty, "clean after open");
+
+        module.SetCodeText(module.GetCodeText() +
+                           "' 주석 추가\n");
+        session.SaveAll();
+        var moduleBytes = File.ReadAllBytes(
+            Path.Combine(dir, "Mod1.bas"));
+        Assert(moduleBytes.Contains((byte)'\r') &&
+               SourceText.Decode(moduleBytes).Format == cp949Crlf,
+            "save preserved CP949 + CRLF (no silent conversion)");
+        var reopened = ProjectSession.Open(
+            Path.Combine(dir, "Legacy.vbp"));
+        Assert(reopened.Documents.First(d => d.Name == "Mod1")
+                   .GetCodeText().Contains("주석 추가"),
+            "edited Korean survives reopen");
+
+        // Explicit conversion: dirty until saved, then BOM + LF.
+        var doc = reopened.Documents.First(d => d.Name == "Mod1");
+        doc.SetFormat(new SourceFormat(
+            SourceEncodingKind.Utf8Bom, LineEndingKind.Lf));
+        Assert(doc.IsDirty, "conversion marks dirty");
+        doc.Save();
+        var converted = File.ReadAllBytes(
+            Path.Combine(dir, "Mod1.bas"));
+        Assert(converted.Take(3).SequenceEqual(
+                   new byte[] { 0xEF, 0xBB, 0xBF }) &&
+               !converted.Contains((byte)'\r') &&
+               !doc.IsDirty,
+            "converted file is UTF-8 BOM + LF, clean after save");
+
+        // New projects: UTF-8 + CRLF default.
+        var fresh = ProjectSession.CreateNew(
+            Path.Combine(dir, "Fresh"), "Fresh");
+        Assert(fresh.Documents.All(d =>
+                   d.Format == SourceFormat.Default),
+            "new documents default UTF-8/CRLF");
+        Assert(File.ReadAllBytes(Path.Combine(
+                   dir, "Fresh", "Form1.frm")).Contains((byte)'\r'),
+            "new .frm written CRLF");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("caret math incl. tabs; status segments", () =>
+{
+    Assert(EditorStatus.CaretPosition("abc", 0) == (1, 1), "start");
+    Assert(EditorStatus.CaretPosition("abc", 3) == (1, 4), "end");
+    Assert(EditorStatus.CaretPosition("ab\ncd", 4) == (2, 2),
+        "second line");
+    Assert(EditorStatus.CaretPosition("ab\r\ncd", 5) == (2, 2),
+        "CRLF text");
+    Assert(EditorStatus.CaretPosition("ab\r\ncd", 3) == (1, 3),
+        "caret inside CRLF stays at line end");
+    // Tab stops of 4: "\tx" -> x at visual column 5, caret after
+    // it at 6; "ab\t" -> tab advances col 3 -> 5.
+    Assert(EditorStatus.CaretPosition("\tx", 2) == (1, 6),
+        "tab to next stop");
+    Assert(EditorStatus.CaretPosition("ab\tc", 4) == (1, 6),
+        "tab mid-line");
+    Assert(EditorStatus.CaretPosition("abcd\tc", 6) == (1, 10),
+        "tab on a stop advances a full width");
+    Assert(EditorStatus.SelectedCharCount("ab\r\ncd") == 5,
+        "selection counts CRLF once");
+    Assert(EditorStatus.CaretSegment(12, 5, 0) == "Ln 12, Col 5",
+        "caret segment");
+    Assert(EditorStatus.CaretSegment(12, 5, 10) ==
+           "Ln 12, Col 5 (10 selected)", "selection segment");
+    var format = new SourceFormat(
+        SourceEncodingKind.Cp949, LineEndingKind.Crlf);
+    Assert(EditorStatus.Segments(false, 3, 7, 0, false, format)
+               .SequenceEqual(new[]
+                   { "Ln 3, Col 7", "Insert", "CRLF",
+                     "ANSI (CP949)", "VB6" }),
+        "code-tab segments");
+    Assert(EditorStatus.Segments(true, 3, 7, 0, true, format)
+               .SequenceEqual(new[] { "CRLF", "ANSI (CP949)" }),
+        "design tab keeps file segments only");
+    Assert(EditorStatus.InsertSegment(true) == "Overwrite",
+        "overwrite label");
+});
+
+
+Check("registered COM catalog: controls, bitness merge, filter", () =>
+{
+    var controlCategory =
+        RegisteredComCatalogBuilder.ControlCategoryGuid;
+    var snapshot = new RegisteredComSnapshot(
+        new RawClsidEntry[]
+        {
+            // 32-bit OCX control with type library (MSCOMCTL-like).
+            new("{7988AC26-EC85-101C-9E65-00AA0044170B}",
+                "Microsoft Windows Common Controls 6.0",
+                "MSComctlLib.TreeView",
+                @"C:\Windows\SysWOW64\MSCOMCTL.OCX",
+                "{831FDD16-0C5C-11D2-A9FC-0000F8754DA1}",
+                null, false, new[] { controlCategory }, true),
+            // Same CLSID also in the 64-bit view: one merged row.
+            new("{7988AC26-EC85-101C-9E65-00AA0044170B}",
+                "Microsoft Windows Common Controls 6.0",
+                "MSComctlLib.TreeView",
+                @"C:\Windows\System32\MSCOMCTL.OCX",
+                "{831FDD16-0C5C-11D2-A9FC-0000F8754DA1}",
+                null, false, new[] { controlCategory }, false),
+            // Control subkey, no category, env-var path.
+            new("{11111111-1111-1111-1111-111111111111}",
+                "Acme Gauge Control", "Acme.Gauge",
+                @"%SystemRoot%\SysWOW64\ACME.OCX",
+                null, "1.0", true, Array.Empty<string>(), true),
+            // Plain coclass: not listed.
+            new("{22222222-2222-2222-2222-222222222222}",
+                "Some COM Class", "Some.Class",
+                @"C:\Windows\System32\some.dll",
+                null, null, false, Array.Empty<string>(), false),
+            // .NET COM-visible control: skipped (use .NET tab).
+            new("{33333333-3333-3333-3333-333333333333}",
+                "DotNet Control", "DotNet.Control",
+                @"C:\Windows\Microsoft.NET\Framework\mscoree.dll",
+                null, null, true, Array.Empty<string>(), true),
+            // Control with no server file: skipped.
+            new("{44444444-4444-4444-4444-444444444444}",
+                "Broken Control", "Broken.Control",
+                null, null, null, true, Array.Empty<string>(), true),
+        },
+        new RawTypeLibEntry[]
+        {
+            new("{831FDD16-0C5C-11D2-A9FC-0000F8754DA1}", "2.0",
+                "Microsoft Windows Common Controls 6.0",
+                @"C:\Windows\SysWOW64\MSCOMCTL.OCX", null, true),
+            // Standalone type library (References-dialog material).
+            new("{00020430-0000-0000-C000-000000000046}", "2.0",
+                "OLE Automation", null,
+                @"C:\Windows\System32\stdole2.tlb", false),
+            new("{00020430-0000-0000-C000-000000000046}", "1.0",
+                "OLE Automation (old)", null,
+                @"C:\Windows\System32\stdole.tlb", false),
+        });
+    var catalog = RegisteredComCatalogBuilder.Build(snapshot,
+        v => v.Replace("%SystemRoot%", @"C:\Windows"));
+    Assert(catalog.Components.Count == 3,
+        "3 listable (2 controls + 1 library), got " +
+        catalog.Components.Count + ": " +
+        string.Join(" | ", catalog.Components.Select(
+            c => c.Name + "/" + c.FilePath)));
+    Assert(catalog.SkippedCount == 2,
+        "mscoree + broken skipped");
+    var mscomctl = catalog.Components.First(
+        c => c.Name.Contains("Common Controls"));
+    Assert(mscomctl.IsControl && mscomctl.Is32Bit &&
+           mscomctl.Is64Bit &&
+           mscomctl.BitnessLabel == "32/64-bit",
+        "both views merged into one row");
+    Assert(mscomctl.Version == "2.0" &&
+           mscomctl.TypeLibGuid ==
+               "{831FDD16-0C5C-11D2-A9FC-0000F8754DA1}",
+        "version/GUID from type library");
+    var acme = catalog.Components.First(c => c.Name.Contains("Acme"));
+    Assert(acme.FilePath == @"C:\Windows\SysWOW64\ACME.OCX" &&
+           acme.BitnessLabel == "32-bit",
+        "env var expanded, 32-bit noted");
+    var ole = catalog.Components.First(
+        c => c.Name.Contains("OLE Automation"));
+    Assert(!ole.IsControl && ole.Version == "2.0" &&
+           ole.FilePath.EndsWith("stdole2.tlb"),
+        "standalone library, highest version wins");
+    Assert(catalog.Filter(null, controlsOnly: true).Count == 2,
+        "controls-only filter");
+    Assert(catalog.Filter("treeview", false).Count == 1,
+        "search by ProgID");
+    Assert(catalog.Filter("acme gauge", false).Count == 1,
+        "multi-term search");
+    Assert(catalog.Filter("nonexistent", false).Count == 0,
+        "no match");
+    Assert(catalog.Components[0].Name.StartsWith("Acme"),
+        "sorted by name");
+});
+
+Check("registered COM add: Object=/Reference= lines, dedup", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "RegTest");
+        var control = new RegisteredComComponent(
+            "Microsoft Windows Common Controls 6.0",
+            "{7988AC26-EC85-101C-9E65-00AA0044170B}",
+            "MSComctlLib.TreeView",
+            "{831FDD16-0C5C-11D2-A9FC-0000F8754DA1}", "2.0",
+            @"C:\Windows\SysWOW64\MSCOMCTL.OCX",
+            IsControl: true, Is32Bit: true, Is64Bit: false);
+        Assert(!session.IsRegisteredComAdded(control),
+            "not added yet");
+        var reference = session.AddRegisteredCom(control);
+        Assert(reference.Kind == ReferenceKind.OcxControl &&
+               reference.ToVbpLine() ==
+                   "Object={831FDD16-0C5C-11D2-A9FC-0000F8754DA1}" +
+                   @"#2.0#0; C:\Windows\SysWOW64\MSCOMCTL.OCX",
+            "VB6 Object= line with full path");
+        Assert(session.IsRegisteredComAdded(control),
+            "pre-check sees it");
+        session.AddRegisteredCom(control);
+        Assert(session.Project.References.Count(
+                   r => r.Kind == ReferenceKind.OcxControl) == 1,
+            "duplicate add ignored");
+        Assert(session.CustomPaletteItems().Any(
+                   i => i.DisplayName.Contains("MSCOMCTL")),
+            "toolbox Custom entry without browsing");
+
+        var library = new RegisteredComComponent(
+            "OLE Automation", null, null,
+            "{00020430-0000-0000-C000-000000000046}", "2.0",
+            @"C:\Windows\System32\stdole2.tlb",
+            IsControl: false, Is32Bit: false, Is64Bit: true);
+        var libRef = session.AddRegisteredCom(library);
+        Assert(libRef.Kind == ReferenceKind.ComTypeLibrary &&
+               libRef.ToVbpLine().StartsWith(
+                   @"Reference=*\G{00020430-"),
+            "VB6 Reference= line");
+        session.SaveAll();
+        var reopened = ProjectSession.Open(
+            Path.Combine(dir, "RegTest.vbp"));
+        Assert(reopened.Project.References.Count == 2 &&
+               reopened.IsRegisteredComAdded(control),
+            "round-trips through .vbp");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
 static string FindCompilerFile(string relative)
 {
     var dir = new DirectoryInfo(AppContext.BaseDirectory);

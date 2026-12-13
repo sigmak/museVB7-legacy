@@ -23,6 +23,7 @@ public enum PropertyKind
     Enum,      // integer with named choices
     Font,      // BeginProperty Font block; edited via font picker
     Icon,      // .ico file path (form VB7Icon); edited via file picker
+    Anchors,   // Top/Bottom/Left/Right flags; expandable +/- row
 }
 
 /// <summary>One editable property of a control type.</summary>
@@ -30,8 +31,14 @@ public sealed record PropertyDescriptor(
     string Name,
     PropertyKind Kind,
     string[]? Choices = null,
-    string? Category = null)
+    string? Category = null,
+    // .frm storage name when it differs from the inspector name
+    // (Dock -> VB7Dock, Anchors -> VB7Anchors, Icon -> VB7Icon).
+    string? StorageName = null)
 {
+    /// <summary>Name as written in the .frm file.</summary>
+    public string EffectiveStorageName => StorageName ?? Name;
+
     /// <summary>Object Inspector category (Delphi/VS-style grouping).
     /// Explicit Category wins; otherwise derived from the name.</summary>
     public string EffectiveCategory =>
@@ -179,6 +186,7 @@ public static class ControlCatalog
         "left" or "top" or "width" or "height" or "x1" or "y1" or
         "x2" or "y2" or "clientwidth" or "clientheight" or
         "tabindex" or "tabstop" or "index" or "dock" or
+        "anchors" or "vb7dock" or "vb7anchors" or
         "alignment" or "splitterdistance" or "splitterwidth" or
         "panel1minsize" or "panel2minsize" or "fixedpanel" or
         "orientation" or "updownalign" or "textalign" or "spring"
@@ -231,6 +239,35 @@ public static class ControlCatalog
     private static readonly PropertyDescriptor FontDescriptor =
         new("Font", PropertyKind.Font);
 
+    /// <summary>Dock row (combo: None/Top/Bottom/Left/Right/Fill).
+    /// Stored as the VB7 extension line VB7Dock, except strips,
+    /// which already stored a plain Dock line before Dock became
+    /// a general property — their storage name stays Dock so
+    /// existing files keep round-tripping.</summary>
+    public static PropertyDescriptor DockDescriptor(string shortType) =>
+        new("Dock", PropertyKind.Enum, DockAnchor.DockChoices,
+            StorageName: shortType is "ToolStrip" or "StatusStrip"
+                ? DockAnchor.LegacyDockStorageName
+                : DockAnchor.DockStorageName);
+
+    /// <summary>Anchors row: expandable +/- row in the inspector,
+    /// stored as VB7Anchors flags, default Top+Left (no line).</summary>
+    public static readonly PropertyDescriptor AnchorsDescriptor =
+        new("Anchors", PropertyKind.Anchors,
+            StorageName: DockAnchor.AnchorsStorageName);
+
+    /// <summary>True for types that carry Dock/Anchors rows: every
+    /// visual control with canvas geometry. Menus, strip items,
+    /// TabPage/SplitterPanel (parent layout owns their bounds),
+    /// tray components and the form itself do not.</summary>
+    public static bool HasDockAnchors(string shortType) =>
+        shortType.ToLowerInvariant() is not
+            ("form" or "menu" or "timer" or "tabpage" or
+             "splitterpanel" or "toolstripbutton" or
+             "toolstripstatuslabel" or "notifyicon" or
+             "openfiledialog" or "savefiledialog" or
+             "folderbrowserdialog" or "colordialog" or "fontdialog");
+
     private static readonly PropertyDescriptor[] Geometry =
         { I("Left"), I("Top"), I("Width"), I("Height") };
 
@@ -260,7 +297,8 @@ public static class ControlCatalog
                     E("StartUpPosition", "Manual", "CenterOwner",
                         "CenterScreen", "Windows Default"),
                     E("WindowState", "Normal", "Minimized", "Maximized"),
-                    new PropertyDescriptor("Icon", PropertyKind.Icon),
+                    new PropertyDescriptor("Icon", PropertyKind.Icon,
+                        StorageName: "VB7Icon"),
                     I("ScaleMode"), FontDescriptor, T("Tag"),
                     I("MousePointer"),
                 });
@@ -282,6 +320,7 @@ public static class ControlCatalog
                     I("BorderWidth"), E("BorderStyle", "Transparent", "Solid",
                         "Dash", "Dot", "Dash-Dot", "Dash-Dot-Dot", "Inside Solid"),
                     B("Visible"), I("Index"),
+                    DockDescriptor(shortType), AnchorsDescriptor,
                 });
                 break;
             case "tabpage":
@@ -354,6 +393,10 @@ public static class ControlCatalog
                 break;
             default:
                 list.AddRange(Geometry);
+                // Dock/Anchors on every visual control (Layout
+                // category, right after the geometry rows).
+                list.Add(DockDescriptor(shortType));
+                list.Add(AnchorsDescriptor);
                 switch (shortType.ToLowerInvariant())
                 {
                     case "label":
@@ -569,10 +612,11 @@ public static class ControlCatalog
                         });
                         break;
                     case "toolstrip":
+                        // Dock row comes from the common Dock/
+                        // Anchors pair above (storage stays the
+                        // legacy plain Dock line for strips).
                         list.AddRange(new[]
                         {
-                            E("Dock", "None", "Top", "Bottom", "Left",
-                                "Right", "Fill"),
                             E("GripStyle", "Hidden", "Visible"),
                             B("ShowItemToolTips"),
                         });
@@ -580,8 +624,6 @@ public static class ControlCatalog
                     case "statusstrip":
                         list.AddRange(new[]
                         {
-                            E("Dock", "None", "Top", "Bottom", "Left",
-                                "Right", "Fill"),
                             B("SizingGrip"), B("ShowItemToolTips"),
                         });
                         break;
@@ -787,6 +829,8 @@ public static class ControlCatalog
                 FormatColor((int)n.Value),
             PropertyKind.Enum when value is FrmValue.Number n =>
                 descriptor.ChoiceText((int)n.Value),
+            PropertyKind.Anchors when value is FrmValue.Number n =>
+                DockAnchor.AnchorsSummary((VbAnchors)((int)n.Value & 0xF)),
             _ => value switch
             {
                 FrmValue.String s => s.Value,
@@ -841,6 +885,9 @@ public static class ControlCatalog
                 throw new FormatException(
                     $"{descriptor.Name}: '{text}' is not a valid choice");
             }
+            case PropertyKind.Anchors:
+                return FrmValue.Number.Of(
+                    (int)DockAnchor.ParseAnchors(text));
             case PropertyKind.Integer:
                 if (TryParseVbNumber(text, out var integer) &&
                     integer == Math.Truncate(integer))
