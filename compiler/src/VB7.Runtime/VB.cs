@@ -10,10 +10,15 @@ public sealed class VBArray<T>
     public int Lower { get; private set; }
     public int Upper => Lower + _items.Length - 1;
     public int Length => _items.Length;
+    /// <summary>False for a dynamic array never ReDim'ed (or Erase'd):
+    /// UBound/LBound then raise error 9, unlike an allocated empty
+    /// array (e.g. from .NET Array.Empty) whose UBound is -1.</summary>
+    public bool Allocated { get; private set; }
 
-    public VBArray(int lower, int upper)
+    public VBArray(int lower, int upper, bool allocated = true)
     {
         Lower = lower;
+        Allocated = allocated;
         _items = upper < lower ? Array.Empty<T>() : new T[upper - lower + 1];
         for (var i = 0; i < _items.Length; i++)
             _items[i] = DefaultOf();
@@ -48,6 +53,7 @@ public sealed class VBArray<T>
         var old = _items;
         var oldLower = Lower;
         Lower = lower;
+        Allocated = true;
         _items = upper < lower ? Array.Empty<T>() : new T[upper - lower + 1];
         for (var i = 0; i < _items.Length; i++)
             _items[i] = DefaultOf();
@@ -142,13 +148,23 @@ public static class VB
     };
 
     /// <summary>VB6 / division: zero divisor is error 11 (unlike .NET
-    /// floating point, and unlike the interpreter's documented limit).</summary>
-    public static double Div(object? a, object? b)
+    /// floating point, and unlike the interpreter's documented limit).
+    /// Null propagates: Null / 2 = Null (VB6).</summary>
+    public static object? Div(object? a, object? b)
     {
+        if (a is null || b is null) return null;
         var divisor = ToDouble(b);
         if (divisor == 0) throw new VBRuntimeException(11);
         return ToDouble(a) / divisor;
     }
+
+    /// <summary>Guard for conversion to a typed (non-Variant) value:
+    /// assigning Null to a typed variable / explicit conversion of
+    /// Null is VB6 run-time error 94 (Invalid use of Null). Generated
+    /// code wraps Variant/Object sources with this; the lenient
+    /// CStr/CLng/... below stay usable internally (Concat, printing).</summary>
+    public static object NonNull(object? v) =>
+        v ?? throw new VBRuntimeException(94);
 
     // ---- conversions -------------------------------------------------
     public static double ToDouble(object? v) => v switch
@@ -522,22 +538,29 @@ public static class VB
     public static void Randomize(object? seed = null) =>
         _rnd = seed is null ? new Random() : new Random(CLng(seed));
 
-    public static double IDiv(object? a, object? b)
+    public static object? IDiv(object? a, object? b)
     {
+        if (a is null || b is null) return null;
         var divisor = Math.Truncate(ToDouble(b));
         if (divisor == 0) throw new VBRuntimeException(11);
         return Math.Truncate(Math.Truncate(ToDouble(a)) / divisor);
     }
 
-    public static double Mod(object? a, object? b)
+    public static object? Mod(object? a, object? b)
     {
+        if (a is null || b is null) return null;
         var divisor = Math.Round(ToDouble(b), MidpointRounding.ToEven);
         if (divisor == 0) throw new VBRuntimeException(11);
         return Math.Round(ToDouble(a), MidpointRounding.ToEven) % divisor;
     }
 
-    public static object Add(object? a, object? b)
+    /// <summary>VB6 ^ operator with Null propagation.</summary>
+    public static object? Pow(object? a, object? b) =>
+        a is null || b is null ? null : Math.Pow(ToDouble(a), ToDouble(b));
+
+    public static object? Add(object? a, object? b)
     {
+        if (a is null || b is null) return null;
         if ((a is string || b is string)
             && (a is string or VBEmpty) && (b is string or VBEmpty))
             return CStr(a) + CStr(b);
@@ -547,15 +570,17 @@ public static class VB
         return ToDouble(a) + ToDouble(b);
     }
 
-    public static object Sub(object? a, object? b)
+    public static object? Sub(object? a, object? b)
     {
+        if (a is null || b is null) return null;
         if (a is DateTime && b is DateTime) return (CDate(a) - CDate(b)).TotalDays;
         if (a is DateTime) return CDate(a).AddDays(-ToDouble(b));
         return ToDouble(a) - ToDouble(b);
     }
 
-    public static double Mul(object? a, object? b) => ToDouble(a) * ToDouble(b);
-    public static double Neg(object? a) => -ToDouble(a);
+    public static object? Mul(object? a, object? b) =>
+        a is null || b is null ? null : ToDouble(a) * ToDouble(b);
+    public static object? Neg(object? a) => a is null ? null : -ToDouble(a);
 
     /// <summary>VB6 &amp;: Null &amp; "x" = "x", but Null &amp; Null = Null.</summary>
     public static object? Concat(object? a, object? b) =>
@@ -818,9 +843,41 @@ public static class VB
 
     // ---- arrays --------------------------------------------------------
     public static int UBound<T>(VBArray<T> a, object? dim = null) =>
-        a is null || a.Length == 0 ? throw new VBRuntimeException(9) : a.Upper;
+        a is null || !a.Allocated ? throw new VBRuntimeException(9) : a.Upper;
     public static int LBound<T>(VBArray<T> a, object? dim = null) =>
-        a is null || a.Length == 0 ? throw new VBRuntimeException(9) : a.Lower;
+        a is null || !a.Allocated ? throw new VBRuntimeException(9) : a.Lower;
+
+    /// <summary>VB array -> .NET array (DotNet.Call params/array args,
+    /// e.g. String.Join("-", parts)).</summary>
+    public static T[] ToNetArray<T>(VBArray<T> a) =>
+        Enumerable.Range(0, a.Length).Select(i => a[a.Lower + i]).ToArray();
+
+    /// <summary>VB array of any element type -> .NET T[] (DotNet.Call
+    /// array argument whose element type differs, e.g. Variant array
+    /// to string[]).</summary>
+    public static T[] ConvertArray<T>(object? value) =>
+        ToNetArray(FromNetArray<T>(value));
+
+    /// <summary>.NET array / VB array / enumerable -> VB array with
+    /// lower bound 0 (DotNet.CallGeneric ToArray, Array.Empty, ...).
+    /// An empty result is allocated, so UBound is -1.</summary>
+    public static VBArray<T> FromNetArray<T>(object? value)
+    {
+        if (value is VBArray<T> already) return already;
+        var items = value switch
+        {
+            null => throw new VBRuntimeException(94),
+            T[] arr => arr,
+            VBArray<object> oa => Enumerable.Range(0, oa.Length)
+                .Select(i => ConvertTo<T>(oa[oa.Lower + i])).ToArray(),
+            System.Collections.IEnumerable seq => seq.Cast<object?>()
+                .Select(ConvertTo<T>).ToArray(),
+            _ => throw new VBRuntimeException(13),
+        };
+        var a = new VBArray<T>(0, items.Length - 1);
+        for (var i = 0; i < items.Length; i++) a[i] = items[i];
+        return a;
+    }
     public static int UBound<T>(VBArray2<T> a, object? dim = null) => dim is not null && CLng(dim) == 2 ? a.Upper2 : a.Upper1;
     public static int LBound<T>(VBArray2<T> a, object? dim = null) => dim is not null && CLng(dim) == 2 ? a.Lower2 : a.Lower1;
     public static int UBound(object? a, object? dim = null) =>
@@ -888,6 +945,14 @@ public static class VB
 
     public static void DebugPrint(params object?[] args) =>
         Console.WriteLine(string.Join(" ", args.Select(CStr)));
+}
+
+/// <summary>The VB6 Debug object, for With Debug ... .Print.</summary>
+public sealed class VBDebug
+{
+    public static readonly VBDebug Instance = new();
+    private VBDebug() { }
+    public void Print(params object?[] args) => VB.DebugPrint(args);
 }
 
 /// <summary>VB6 two-dimensional array with arbitrary lower bounds.</summary>

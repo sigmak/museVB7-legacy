@@ -155,14 +155,58 @@ public sealed class DesignCanvas : Panel
             Size = new Size(clientW + 2, 30),
             BackColor = Theme.Accent,
         };
+        // Form icon in the title bar, as at runtime: the form's
+        // VB7Icon when set and loadable, the VB7 default when
+        // unset, and a "?" placeholder when the file is
+        // missing/invalid (never a crash, never silent).
+        var iconBox = new PictureBox
+        {
+            Location = new Point(7, 7),
+            Size = new Size(16, 16),
+            SizeMode = PictureBoxSizeMode.StretchImage,
+            BackColor = Color.Transparent,
+        };
+        var iconState = _session.IconState(root);
+        try
+        {
+            var iconBytes = iconState == DesignerSession.FormIconState.Ok
+                ? File.ReadAllBytes(_session.FormIconPath(root)!)
+                : iconState == DesignerSession.FormIconState.Unset
+                    ? DefaultIcon.Bytes
+                    : null;
+            if (iconBytes is not null)
+            {
+                using var iconStream = new MemoryStream(iconBytes);
+                using var icon = new Icon(iconStream, 16, 16);
+                iconBox.Image = icon.ToBitmap();
+            }
+        }
+        catch
+        {
+            iconState = DesignerSession.FormIconState.Invalid;
+        }
+        if (iconBox.Image is null)
+        {
+            iconBox.BackColor = Color.FromArgb(120, 255, 255, 255);
+            var placeholder = new Label
+            {
+                Text = "?",
+                ForeColor = Color.White,
+                Font = Theme.UiBold,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Dock = DockStyle.Fill,
+            };
+            iconBox.Controls.Add(placeholder);
+            iconBox.Tag = iconState; // Missing/Invalid placeholder
+        }
         var title = new Label
         {
             Text = root.GetString("Caption") ?? root.Name,
             ForeColor = Color.White,
             Font = Theme.UiBold,
             AutoSize = false,
-            Location = new Point(10, 6),
-            Size = new Size(Math.Max(40, clientW - 90), 18),
+            Location = new Point(29, 6),
+            Size = new Size(Math.Max(40, clientW - 109), 18),
         };
         var windowButtons = new Label
         {
@@ -174,13 +218,17 @@ public sealed class DesignCanvas : Panel
             Location = new Point(clientW - 78, 6),
             Size = new Size(72, 18),
         };
+        _header.Controls.Add(iconBox);
         _header.Controls.Add(title);
         _header.Controls.Add(windowButtons);
         _header.MouseDown += (s, e) =>
             OnSurfaceMouseDown((Control)s!, e, root, rubberBand: false);
         title.MouseDown += (s, e) =>
             OnSurfaceMouseDown((Control)s!, e, root, rubberBand: false);
-        foreach (var part in new Control[] { _header, title, windowButtons })
+        iconBox.MouseDown += (s, e) =>
+            OnSurfaceMouseDown((Control)s!, e, root, rubberBand: false);
+        foreach (var part in new Control[]
+                 { _header, title, windowButtons, iconBox })
         {
             part.MouseMove += OnMouseMove;
             part.MouseUp += OnMouseUp;

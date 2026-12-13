@@ -7,7 +7,10 @@ using System.Text;
 namespace VB7.Compiler;
 
 // --------------------------------------------------------------------
-// Win32 VERSIONINFO resource stamping for the produced exe (and dll).
+// Win32 VERSIONINFO + icon resource stamping for the produced exe
+// (and dll). Icon stamping (2026-12-13) reuses the same tree
+// rebuild: RT_ICON entries + one RT_GROUP_ICON replace any existing
+// icon while version/manifest resources are preserved.
 //
 // Why this exists: the framework-mode exe is a copy of the generic
 // .NET apphost template, which has no resource directory at all, and
@@ -45,30 +48,63 @@ public sealed record PeVersionInfo(
     uint EntryPointRva,
     ushort Subsystem);
 
+/// <summary>Icon resources read back from a PE file (the exe icon
+/// Explorer/taskbar show). Sizes come from the RT_GROUP_ICON
+/// directory; ImageCount is the number of RT_ICON entries.</summary>
+public sealed record PeIconInfo(
+    IReadOnlyList<string> Sizes,
+    int ImageCount,
+    IReadOnlyList<int> ResourceTypes,
+    IReadOnlyList<string> Sections,
+    uint EntryPointRva,
+    ushort Subsystem);
+
 public static class PeVersionResource
 {
+    private const int RtIcon = 3;
+    private const int RtGroupIcon = 14;
     private const int RtVersion = 16;
 
     /// <summary>Return a copy of <paramref name="pe"/> whose
-    /// VERSIONINFO resource carries <paramref name="version"/>.
-    /// <paramref name="fileName"/> is the final exe/dll file name
-    /// (InternalName/OriginalFilename — for Make this is the
-    /// ExeName the IDE renames to, not necessarily the name vb7c
-    /// writes). Existing non-version resources are preserved.</summary>
+    /// VERSIONINFO resource carries <paramref name="version"/>
+    /// and, when <paramref name="icon"/> (.ico bytes) is given,
+    /// whose RT_ICON/RT_GROUP_ICON resources carry that icon
+    /// (replacing any existing icon, e.g. the SDK publish
+    /// default). <paramref name="fileName"/> is the final exe/dll
+    /// file name (InternalName/OriginalFilename — for Make this
+    /// is the ExeName the IDE renames to, not necessarily the
+    /// name vb7c writes). Other resources (manifest, …) are
+    /// preserved.</summary>
     public static byte[] Stamp(byte[] pe, VersionInfo version,
-        string fileName, string assemblyName)
+        string fileName, string assemblyName, byte[]? icon = null)
     {
         var image = PeImage.Parse(pe);
         var entries = image.ReadResources()
-            .Where(e => e.TypeId != RtVersion)
+            .Where(e => e.TypeId != RtVersion &&
+                        (icon is null ||
+                         e.TypeId is not (RtIcon or RtGroupIcon)))
             .ToList();
         entries.Add(new ResourceEntry(
             TypeName: null, TypeId: RtVersion,
             Name: null, Id: 1, Lang: 0, CodePage: 0,
             Data: BuildVersionBlob(version, fileName, assemblyName)));
+        if (icon is not null)
+        {
+            var ico = IcoFile.Parse(icon, "exe icon");
+            for (var i = 0; i < ico.Entries.Count; i++)
+                entries.Add(new ResourceEntry(
+                    TypeName: null, TypeId: RtIcon,
+                    Name: null, Id: i + 1, Lang: 0, CodePage: 0,
+                    Data: ico.Entries[i].Data));
+            entries.Add(new ResourceEntry(
+                TypeName: null, TypeId: RtGroupIcon,
+                Name: null, Id: 1, Lang: 0, CodePage: 0,
+                Data: ico.GroupIconData()));
+        }
 
         var bytes = image.WithoutCertificateTable(pe);
-        var treeLength = ResourceTree.Length(entries);
+        var treeLength = ResourceTree.Length(entries,
+            referenceExisting: false);
 
         // In place when the existing resource section holds nothing
         // but the resource tree and the new tree fits its raw size:
@@ -79,7 +115,8 @@ public static class PeVersionResource
             existing.VirtualSize <= image.ResourceDirectorySize &&
             treeLength <= existing.RawSize)
         {
-            var blob = ResourceTree.Build(entries, existing.VirtualAddress);
+            var blob = ResourceTree.Build(entries, existing.VirtualAddress,
+                referenceExisting: false);
             Array.Clear(bytes, (int)existing.RawPointer,
                 (int)existing.RawSize);
             blob.CopyTo(bytes, (int)existing.RawPointer);
@@ -89,7 +126,13 @@ public static class PeVersionResource
         }
         else
         {
-            bytes = image.AppendResourceSection(bytes, entries, treeLength);
+            // Append path: existing resource data stays where it
+            // is (data entries keep pointing at its RVA); only the
+            // directory tree + new version/icon blobs are written.
+            // Materializing everything would duplicate a publish
+            // exe's whole .rsrc (1.3 MB in self-contained output).
+            bytes = image.AppendResourceSection(bytes, entries,
+                ResourceTree.Length(entries, referenceExisting: true));
         }
         image.ClearSecurityDirectory(bytes);
         image.WriteChecksum(bytes);
@@ -98,9 +141,50 @@ public static class PeVersionResource
 
     /// <summary>Stamp a PE file on disk in place.</summary>
     public static void StampFile(string path, VersionInfo version,
-        string fileName, string assemblyName) =>
+        string fileName, string assemblyName, byte[]? icon = null) =>
         File.WriteAllBytes(path,
-            Stamp(File.ReadAllBytes(path), version, fileName, assemblyName));
+            Stamp(File.ReadAllBytes(path), version, fileName,
+                assemblyName, icon));
+
+    /// <summary>Read the icon resources back, or null when the PE
+    /// has no RT_GROUP_ICON. Used by the checks to verify the
+    /// stamped exe icon headlessly (Explorer/taskbar rendering
+    /// itself needs Windows).</summary>
+    public static PeIconInfo? TryReadIcon(byte[] pe)
+    {
+        PeImage image;
+        List<ResourceEntry> entries;
+        try
+        {
+            image = PeImage.Parse(pe);
+            entries = image.ReadResources();
+        }
+        catch (CompileException)
+        {
+            return null;
+        }
+        var group = entries.FirstOrDefault(e => e.TypeId == RtGroupIcon);
+        if (group is null) return null;
+        var sizes = new List<string>();
+        if (group.Data.Length >= 6)
+        {
+            var count = BitConverter.ToUInt16(group.Data, 4);
+            for (var i = 0; i < count &&
+                 6 + i * 14 + 2 <= group.Data.Length; i++)
+            {
+                var o = 6 + i * 14;
+                var w = group.Data[o] == 0 ? 256 : group.Data[o];
+                var h = group.Data[o + 1] == 0 ? 256 : group.Data[o + 1];
+                sizes.Add($"{w}x{h}");
+            }
+        }
+        return new PeIconInfo(
+            sizes,
+            entries.Count(e => e.TypeId == RtIcon),
+            entries.Select(e => e.TypeId).Distinct().OrderBy(t => t).ToList(),
+            image.Sections.Select(s => s.Name).ToList(),
+            image.EntryPointRva, image.Subsystem);
+    }
 
     /// <summary>Read the VERSIONINFO resource back, or null when the
     /// PE has none. Used by the checks to verify stamped output
@@ -303,7 +387,11 @@ public static class PeVersionResource
 
     internal sealed record ResourceEntry(
         string? TypeName, int TypeId, string? Name, int Id,
-        int Lang, uint CodePage, byte[] Data);
+        int Lang, uint CodePage, byte[] Data,
+        // RVA of the data in the source PE (0 for new entries).
+        // The append path references existing data in place
+        // instead of copying it into the new section.
+        uint ExistingRva = 0);
 
     private static class ResourceTree
     {
@@ -333,13 +421,14 @@ public static class PeVersionResource
                         .ToList()))
                 .ToList();
 
-        public static int Length(IReadOnlyList<ResourceEntry> entries) =>
-            Layout(entries).TotalLength;
+        public static int Length(IReadOnlyList<ResourceEntry> entries,
+            bool referenceExisting) =>
+            Layout(entries, referenceExisting).TotalLength;
 
         public static byte[] Build(IReadOnlyList<ResourceEntry> entries,
-            uint sectionVirtualAddress)
+            uint sectionVirtualAddress, bool referenceExisting)
         {
-            var layout = Layout(entries);
+            var layout = Layout(entries, referenceExisting);
             var bytes = new byte[layout.TotalLength];
             void U16(int offset, int value) =>
                 BitConverter.GetBytes((ushort)value).CopyTo(bytes, offset);
@@ -389,11 +478,19 @@ public static class PeVersionResource
             foreach (var entry in entries)
             {
                 var dataEntry = layout.DataEntryOffsets[entry];
-                var dataOffset = layout.DataOffsets[entry];
-                U32(dataEntry, sectionVirtualAddress + (uint)dataOffset);
                 U32(dataEntry + 4, (uint)entry.Data.Length);
                 U32(dataEntry + 8, entry.CodePage);
-                entry.Data.CopyTo(bytes, dataOffset);
+                if (referenceExisting && entry.ExistingRva != 0)
+                {
+                    U32(dataEntry, entry.ExistingRva);
+                }
+                else
+                {
+                    var dataOffset = layout.DataOffsets[entry];
+                    U32(dataEntry,
+                        sectionVirtualAddress + (uint)dataOffset);
+                    entry.Data.CopyTo(bytes, dataOffset);
+                }
             }
             return bytes;
         }
@@ -407,7 +504,8 @@ public static class PeVersionResource
             Dictionary<string, int> NameOffsets,
             int TotalLength);
 
-        private static LayoutResult Layout(IReadOnlyList<ResourceEntry> entries)
+        private static LayoutResult Layout(
+            IReadOnlyList<ResourceEntry> entries, bool referenceExisting)
         {
             var groups = GroupEntries(entries);
             var offset = 16 + 8 * groups.Count;
@@ -443,6 +541,8 @@ public static class PeVersionResource
             var dataOffsets = new Dictionary<ResourceEntry, int>();
             foreach (var entry in entries)
             {
+                if (referenceExisting && entry.ExistingRva != 0)
+                    continue; // data stays in its original section
                 offset = Align4(offset);
                 dataOffsets[entry] = offset;
                 offset += entry.Data.Length;
@@ -635,7 +735,7 @@ public static class PeVersionResource
                         Array.Copy(pe, dataOffset, data, 0, (int)dataSize);
                         entries.Add(new ResourceEntry(
                             typeName, typeId, name, id,
-                            entryId, codePage, data));
+                            entryId, codePage, data, dataRva));
                     }
                 }
             }
@@ -693,7 +793,8 @@ public static class PeVersionResource
             var rawSize = Align((uint)treeLength, _fileAlignment);
             var result = new byte[rawPointer + rawSize];
             bytes.CopyTo(result, 0);
-            var blob = ResourceTree.Build(entries, virtualAddress);
+            var blob = ResourceTree.Build(entries, virtualAddress,
+                referenceExisting: true);
             blob.CopyTo(result, (int)rawPointer);
 
             Encoding.ASCII.GetBytes(".rsrc").CopyTo(result, headerSlot);

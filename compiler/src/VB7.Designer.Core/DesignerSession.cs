@@ -775,6 +775,59 @@ public sealed class DesignerSession
     /// <summary>Inspector rows: catalog properties first (with current
     /// values or blank), then any extra properties present in the file
     /// that the catalog does not know (kind inferred from the value).</summary>
+    /// <summary>.frm storage name for an inspector property. The
+    /// form Icon row is stored as the VB7 extension property
+    /// VB7Icon = "app.ico" (the VB6 Icon property holds .frx
+    /// binary data, which VB7 does not load).</summary>
+    private static string StorageName(PropertyDescriptor descriptor) =>
+        descriptor.Kind == PropertyKind.Icon ? "VB7Icon" : descriptor.Name;
+
+    /// <summary>Form icon state for designer placeholders:
+    /// Unset (program icon), Ok (file present), Missing (VB7Icon
+    /// set but file absent), Invalid (file is not a usable .ico).</summary>
+    public enum FormIconState { Unset, Ok, Missing, Invalid }
+
+    public FormIconState IconState(FrmControl form)
+    {
+        var path = FormIconPath(form);
+        if (path is null) return FormIconState.Unset;
+        if (!File.Exists(path)) return FormIconState.Missing;
+        try { IcoFile.Parse(File.ReadAllBytes(path), path); }
+        catch (CompileException) { return FormIconState.Invalid; }
+        return FormIconState.Ok;
+    }
+
+    /// <summary>Full path of the form's VB7Icon, resolved against
+    /// the .frm folder, or null when unset.</summary>
+    public string? FormIconPath(FrmControl form)
+    {
+        var relative = form.GetString("VB7Icon");
+        if (string.IsNullOrWhiteSpace(relative)) return null;
+        if (Path.IsPathRooted(relative)) return relative;
+        var anchor = FilePath is null
+            ? Environment.CurrentDirectory
+            : Path.GetDirectoryName(FilePath)!;
+        return Path.GetFullPath(Path.Combine(anchor,
+            relative.Replace('\\', Path.DirectorySeparatorChar)));
+    }
+
+    /// <summary>Choose a form icon file: validate it, copy it
+    /// into the form's folder, and store VB7Icon = "&lt;name&gt;".
+    /// Throws IOException on a same-name conflict unless
+    /// overwrite (the shell asks first).</summary>
+    public string ImportFormIcon(FrmControl form, string sourcePath,
+        bool overwrite = false)
+    {
+        if (FilePath is null)
+            throw new InvalidOperationException(
+                "Save the form first, then choose its icon " +
+                "(the .ico is copied next to the .frm).");
+        var fileName = IconImport.CopyInto(sourcePath,
+            Path.GetDirectoryName(FilePath)!, overwrite);
+        SetPropertyFromText(form, "Icon", fileName);
+        return fileName;
+    }
+
     public IReadOnlyList<PropertyRow> GetPropertyRows(FrmControl control)
     {
         var rows = new List<PropertyRow>();
@@ -782,10 +835,31 @@ public sealed class DesignerSession
         foreach (var descriptor in PropertyDescriptorsFor(control))
         {
             known.Add(descriptor.Name);
-            var property = control.GetProperty(descriptor.Name);
-            var text = descriptor.Kind == PropertyKind.Font
-                ? FormatFont(property)
-                : property is null ? "" :
+            known.Add(StorageName(descriptor));
+            var property = control.GetProperty(StorageName(descriptor));
+            string text;
+            if (descriptor.Kind == PropertyKind.Font)
+                text = FormatFont(property);
+            else if (descriptor.Kind == PropertyKind.Icon)
+            {
+                // Placeholder text for missing/invalid files and
+                // for a legacy .frx Icon; SetPropertyFromText
+                // strips these suffixes back off.
+                text = property is null
+                    ? control.GetProperty("Icon") is { } legacy
+                        ? ControlCatalog.FormatValue(descriptor,
+                              legacy.Value) + " (.frx, not loaded)"
+                        : ""
+                    : ControlCatalog.FormatValue(descriptor,
+                          property.Value) + IconState(control) switch
+                      {
+                          FormIconState.Missing => " (not found)",
+                          FormIconState.Invalid => " (invalid .ico)",
+                          _ => "",
+                      };
+            }
+            else
+                text = property is null ? "" :
                     ControlCatalog.FormatValue(descriptor, property.Value);
             rows.Add(new PropertyRow(descriptor, text,
                 property is not null));
@@ -841,6 +915,31 @@ public sealed class DesignerSession
                 Has("Underline"), Has("Strikethrough"));
             return;
         }
+        if (descriptor.Kind == PropertyKind.Icon)
+        {
+            // Strip the placeholder suffixes GetPropertyRows adds.
+            var path = text.Trim();
+            foreach (var suffix in new[]
+                     { " (not found)", " (invalid .ico)",
+                       " (.frx, not loaded)" })
+                if (path.EndsWith(suffix,
+                        StringComparison.OrdinalIgnoreCase))
+                    path = path[..^suffix.Length].Trim();
+            BeforeEdit();
+            if (path.Length == 0)
+            {
+                control.RemoveProperty("VB7Icon");
+            }
+            else
+            {
+                var value = ControlCatalog.ParseValue(descriptor, path);
+                control.SetProperty("VB7Icon", value);
+                // The VB7 icon supersedes a legacy .frx Icon.
+                control.RemoveProperty("Icon");
+            }
+            RaiseChanged();
+            return;
+        }
         if (text.Trim().Length == 0 && descriptor.Kind != PropertyKind.Text)
         {
             BeforeEdit();
@@ -848,12 +947,12 @@ public sealed class DesignerSession
             RaiseChanged();
             return;
         }
-        var value = ControlCatalog.ParseValue(descriptor, text);
+        var parsedValue = ControlCatalog.ParseValue(descriptor, text);
         BeforeEdit();
-        control.SetProperty(descriptor.Name, value);
+        control.SetProperty(descriptor.Name, parsedValue);
         if (descriptor.Kind == PropertyKind.Boolean)
             control.GetProperty(descriptor.Name)!.Comment =
-                value is FrmValue.Number { Value: not 0 } ? "True" : "False";
+                parsedValue is FrmValue.Number { Value: not 0 } ? "True" : "False";
         RaiseChanged();
     }
 

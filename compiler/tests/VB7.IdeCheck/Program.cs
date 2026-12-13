@@ -1743,5 +1743,407 @@ Check("references: DotNet.Call/New on referenced assembly types", () =>
         $"referenced static + instance calls ran (got: {output.Trim()})");
 });
 
+
+// ---- icons (2026-12-13) -------------------------------------------------
+//
+// Project icon (VB7Icon= in .vbp), form icon (VB7Icon property in
+// .frm), exe RT_ICON/RT_GROUP_ICON stamping in every deployment
+// mode, shipped default icon, IDE ApplicationIcon. Verified by
+// parsing PE resources headlessly.
+
+static byte[] MakeTestIco(int size, byte r, byte g, byte b)
+{
+    // One BMP/DIB entry: BITMAPINFOHEADER (height doubled) +
+    // BGRA XOR mask (bottom-up) + zero AND mask.
+    var xor = new byte[size * size * 4];
+    for (var i = 0; i < size * size; i++)
+    {
+        xor[i * 4] = b; xor[i * 4 + 1] = g;
+        xor[i * 4 + 2] = r; xor[i * 4 + 3] = 255;
+    }
+    var maskRow = (size + 31) / 32 * 4;
+    var dib = new byte[40 + xor.Length + maskRow * size];
+    BitConverter.GetBytes(40).CopyTo(dib, 0);
+    BitConverter.GetBytes(size).CopyTo(dib, 4);
+    BitConverter.GetBytes(size * 2).CopyTo(dib, 8);
+    BitConverter.GetBytes((ushort)1).CopyTo(dib, 12);
+    BitConverter.GetBytes((ushort)32).CopyTo(dib, 14);
+    xor.CopyTo(dib, 40);
+    var ico = new byte[6 + 16 + dib.Length];
+    BitConverter.GetBytes((ushort)1).CopyTo(ico, 2);
+    BitConverter.GetBytes((ushort)1).CopyTo(ico, 4);
+    ico[6] = (byte)(size == 256 ? 0 : size);
+    ico[7] = (byte)(size == 256 ? 0 : size);
+    BitConverter.GetBytes((ushort)1).CopyTo(ico, 10);
+    BitConverter.GetBytes((ushort)32).CopyTo(ico, 12);
+    BitConverter.GetBytes((uint)dib.Length).CopyTo(ico, 14);
+    BitConverter.GetBytes(22u).CopyTo(ico, 18);
+    dib.CopyTo(ico, 22);
+    return ico;
+}
+
+Check("icon: .ico parse/validate, default icon sizes", () =>
+{
+    var parsed = IcoFile.Parse(DefaultIcon.Bytes, "default");
+    Assert(parsed.SizeList ==
+           "16x16, 24x24, 32x32, 48x48, 64x64, 128x128, 256x256",
+        "default icon is multi-size incl. 256 PNG: " + parsed.SizeList);
+    Assert(parsed.Entries.All(e => e.IsPng), "default entries are PNG");
+    var custom = IcoFile.Parse(MakeTestIco(32, 255, 0, 0), "custom");
+    Assert(custom.SizeList == "32x32" && !custom.Entries[0].IsPng,
+        "BMP/DIB entry parses");
+    AssertThrows<CompileException>(
+        () => IcoFile.Parse(new byte[] { 1, 2, 3 }, "tiny"),
+        "tiny file rejected");
+    AssertThrows<CompileException>(
+        () => IcoFile.Parse(
+            System.Text.Encoding.ASCII.GetBytes("not an icon at all"),
+            "text"),
+        "non-icon rejected");
+    var cursor = MakeTestIco(32, 0, 0, 0);
+    BitConverter.GetBytes((ushort)2).CopyTo(cursor, 2);
+    AssertThrows<CompileException>(
+        () => IcoFile.Parse(cursor, "cursor"), "cursor rejected");
+    var truncated = DefaultIcon.Bytes[..100];
+    AssertThrows<CompileException>(
+        () => IcoFile.Parse(truncated, "truncated"),
+        "truncated icon rejected");
+    try
+    {
+        IcoFile.Load("/nonexistent/nope.ico", "Project icon");
+        throw new InvalidOperationException("missing icon accepted");
+    }
+    catch (CompileException ex)
+    {
+        Assert(ex.Message.Contains("Project icon not found"),
+            "missing icon message is clear: " + ex.Message);
+    }
+});
+
+Check("icon: stamped into framework apphost, version preserved", () =>
+{
+    var plain = VbCompiler.CreateAppHost("Project1.dll");
+    Assert(PeVersionResource.TryReadIcon(plain) is null,
+        "bare apphost has no icon (the generic-icon bug)");
+    var stamped = VbCompiler.CreateAppHost(
+        "Project1.dll", SampleVersion(), "Project1.exe",
+        DefaultIcon.Bytes);
+    var icon = PeVersionResource.TryReadIcon(stamped);
+    Assert(icon is not null && icon.ImageCount == 7,
+        "7 RT_ICON entries stamped");
+    Assert(icon!.Sizes.Contains("16x16") &&
+           icon.Sizes.Contains("256x256"),
+        "group directory lists sizes: " + string.Join(",", icon.Sizes));
+    Assert(icon.ResourceTypes.Contains(3) &&
+           icon.ResourceTypes.Contains(14) &&
+           icon.ResourceTypes.Contains(16),
+        "icon + group + version resources coexist");
+    AssertSampleVersion(PeVersionResource.TryRead(stamped),
+        "Project1.exe");
+    Assert(System.Text.Encoding.UTF8.GetString(stamped)
+               .Contains("Project1.dll\0"),
+        "embedded dll name intact");
+    // Re-stamp with a different icon replaces, never duplicates,
+    // and a bundle overlay after the sections does not move.
+    var overlay = new byte[50_000];
+    for (var i = 0; i < overlay.Length; i++)
+        overlay[i] = (byte)(i % 241);
+    var withOverlay = stamped.Concat(overlay).ToArray();
+    var restamped = PeVersionResource.Stamp(withOverlay,
+        SampleVersion(), "Project1.exe", "Project1",
+        MakeTestIco(48, 0, 255, 0));
+    var reIcon = PeVersionResource.TryReadIcon(restamped);
+    Assert(reIcon is { ImageCount: 1 } &&
+           reIcon.Sizes.SequenceEqual(new[] { "48x48" }),
+        "re-stamp replaces the icon");
+    Assert(restamped.AsSpan(stamped.Length, overlay.Length)
+               .SequenceEqual(overlay),
+        "bundle overlay bytes unmoved by icon stamp");
+    AssertSampleVersion(PeVersionResource.TryRead(restamped),
+        "Project1.exe");
+});
+
+Check("icon: VB7Icon .vbp key round-trip + session import", () =>
+{
+    var text = "Type=Exe\nForm=Form1.frm\n" +
+               "VB7Icon=app.ico\nName=\"Project1\"\n" +
+               "Startup=\"Form1\"\n";
+    var project = VbpProject.Parse(text);
+    Assert(project.Icon == "app.ico", "VB7Icon parsed");
+    Assert(project.Serialize() == text,
+        "unmodified .vbp with VB7Icon round-trips byte-identical");
+    project.Icon = null;
+    Assert(!project.Serialize().Contains("VB7Icon"),
+        "clearing the icon drops the key");
+    project.Icon = "other.ico";
+    Assert(project.Serialize().Contains("VB7Icon=other.ico"),
+        "setting the icon writes the key");
+    Assert(!new VbpProject().Serialize().Contains("VB7Icon"),
+        "default project writes no icon key (plain VB6)");
+
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "IconApp");
+        var sourceDir = NewTempDir();
+        try
+        {
+            var source = Path.Combine(sourceDir, "mine.ico");
+            File.WriteAllBytes(source, MakeTestIco(32, 255, 0, 0));
+            var name = session.ImportProjectIcon(source);
+            Assert(name == "mine.ico" &&
+                   File.Exists(Path.Combine(dir, "mine.ico")) &&
+                   session.Project.Icon == "mine.ico",
+                "icon copied into project folder, relative name kept");
+            // Same name, different content: conflict, then overwrite.
+            File.WriteAllBytes(source, MakeTestIco(48, 0, 0, 255));
+            AssertThrows<IOException>(
+                () => session.ImportProjectIcon(source),
+                "same-name different icon conflicts");
+            session.ImportProjectIcon(source, overwrite: true);
+            Assert(IcoFile.Parse(
+                       File.ReadAllBytes(Path.Combine(dir, "mine.ico")),
+                       "mine").SizeList == "48x48",
+                "overwrite replaces the copied icon");
+            // Invalid icon never enters the project.
+            var bad = Path.Combine(sourceDir, "bad.ico");
+            File.WriteAllText(bad, "hello");
+            AssertThrows<CompileException>(
+                () => session.ImportProjectIcon(bad),
+                "invalid .ico rejected at import");
+            Assert(!File.Exists(Path.Combine(dir, "bad.ico")),
+                "invalid .ico not copied");
+            session.SaveAll();
+            Assert(File.ReadAllText(session.ProjectPath)
+                       .Contains("VB7Icon=mine.ico"),
+                "VB7Icon persisted in .vbp");
+            var reopened = ProjectSession.Open(session.ProjectPath);
+            Assert(reopened.Project.Icon == "mine.ico",
+                "icon survives reopen");
+        }
+        finally { Directory.Delete(sourceDir, recursive: true); }
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("icon: vb7c Make stamps project/startup-form/default icon", () =>
+{
+    var vb7c = FindVb7c();
+    // 1. Project icon wins.
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "IconMake");
+        var source = Path.Combine(dir, "src.ico");
+        File.WriteAllBytes(source, MakeTestIco(48, 255, 0, 0));
+        session.ImportProjectIcon(source);
+        session.SetVersionInfo(SampleVersion(), autoIncrement: false);
+        session.SaveAll();
+        var service = new BuildService();
+        var (exitCode, output) = service.RunAsync(
+                service.BuildCommand(session, vb7c))
+            .GetAwaiter().GetResult();
+        Assert(exitCode == 0, "Make with project icon: " +
+               output.Replace("\n", " / "));
+        var exe = File.ReadAllBytes(Path.Combine(
+            session.DefaultOutputDirectory, "IconMake.exe"));
+        var icon = PeVersionResource.TryReadIcon(exe);
+        Assert(icon is { ImageCount: 1 } &&
+               icon.Sizes.SequenceEqual(new[] { "48x48" }),
+            "exe carries the project icon");
+        AssertSampleVersion(PeVersionResource.TryRead(exe),
+            "IconMake.exe");
+        Assert(output.Contains("icon:"), "vb7c reports the icon");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+
+    // 2. No project icon: startup form icon, else VB7 default.
+    dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "FormIconMake");
+        var form = session.Documents.First(
+            d => d.Item.Kind == ProjectItemKind.Form);
+        var source = Path.Combine(dir, "form.ico");
+        File.WriteAllBytes(source, MakeTestIco(32, 0, 255, 0));
+        form.Designer!.ImportFormIcon(
+            form.Designer.Document.Root, source);
+        session.SaveAll();
+        var service = new BuildService();
+        var (exitCode, output) = service.RunAsync(
+                service.BuildCommand(session, vb7c))
+            .GetAwaiter().GetResult();
+        Assert(exitCode == 0, "Make with form icon: " +
+               output.Replace("\n", " / "));
+        var exe = File.ReadAllBytes(Path.Combine(
+            session.DefaultOutputDirectory, "FormIconMake.exe"));
+        var icon = PeVersionResource.TryReadIcon(exe);
+        Assert(icon is { ImageCount: 1 } &&
+               icon.Sizes.SequenceEqual(new[] { "32x32" }),
+            "exe carries the startup form icon (IconForm behavior)");
+        var dll = File.ReadAllBytes(Path.Combine(
+            session.DefaultOutputDirectory, "FormIconMake.dll"));
+        Assert(System.Text.Encoding.UTF8.GetString(dll)
+                   .Contains("VB7.FormIcon.Form1.ico"),
+            "form icon embedded as manifest resource in dll");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+
+    // 3. No icon anywhere: shipped default, never generic.
+    dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "DefaultIconMake");
+        session.SaveAll();
+        var service = new BuildService();
+        var (exitCode, output) = service.RunAsync(
+                service.BuildCommand(session, vb7c))
+            .GetAwaiter().GetResult();
+        Assert(exitCode == 0, "Make with default icon: " +
+               output.Replace("\n", " / "));
+        var exe = File.ReadAllBytes(Path.Combine(
+            session.DefaultOutputDirectory, "DefaultIconMake.exe"));
+        var icon = PeVersionResource.TryReadIcon(exe);
+        Assert(icon is { ImageCount: 7 } &&
+               icon.Sizes.Contains("256x256"),
+            "exe carries the VB7 default icon");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+
+    // 4. Missing project icon: clear failure, no silent wrong icon.
+    dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "MissingIconMake");
+        session.SetProjectIcon("gone.ico");
+        session.SaveAll();
+        var service = new BuildService();
+        var (exitCode, output) = service.RunAsync(
+                service.BuildCommand(session, vb7c))
+            .GetAwaiter().GetResult();
+        Assert(exitCode != 0 && output.Contains("gone.ico"),
+            "missing project icon fails clearly: " +
+            output.Replace("\n", " / "));
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("icon: single-file publish exe icon + version + manifest", () =>
+{
+    var vb7c = FindVb7c();
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "SingleIcon");
+        var source = Path.Combine(dir, "app.ico");
+        File.WriteAllBytes(source, MakeTestIco(64, 0, 0, 255));
+        session.ImportProjectIcon(source);
+        var form = session.Documents.First(
+            d => d.Item.Kind == ProjectItemKind.Form);
+        var formSource = Path.Combine(dir, "form.ico");
+        File.WriteAllBytes(formSource, MakeTestIco(32, 255, 255, 0));
+        form.Designer!.ImportFormIcon(
+            form.Designer.Document.Root, formSource);
+        session.SetVersionInfo(SampleVersion(), autoIncrement: false);
+        session.SetDeployment(DeploymentMode.SingleFile);
+        session.SaveAll();
+        var service = new BuildService();
+        var (exitCode, output) = service.RunAsync(
+                service.BuildCommand(session, vb7c))
+            .GetAwaiter().GetResult();
+        Assert(exitCode == 0, "single-file Make with icons: " +
+               output.Replace("\n", " / "));
+        var exe = File.ReadAllBytes(Path.Combine(
+            session.DefaultOutputDirectory, "SingleIcon.exe"));
+        var icon = PeVersionResource.TryReadIcon(exe);
+        Assert(icon is { ImageCount: 1 } &&
+               icon.Sizes.SequenceEqual(new[] { "64x64" }),
+            "single-file exe carries the project icon");
+        Assert(icon!.ResourceTypes.Contains(24),
+            "manifest preserved through icon stamp");
+        Assert(exe.Length < 2_000_000,
+            "icon stamp does not duplicate the publish .rsrc " +
+            $"({exe.Length:N0} bytes)");
+        AssertSampleVersion(PeVersionResource.TryRead(exe),
+            "SingleIcon.exe");
+        var exeText = System.Text.Encoding.UTF8.GetString(exe);
+        Assert(exeText.Contains("VB7.ProjectIcon.ico") &&
+               exeText.Contains("VB7.FormIcon.Form1.ico"),
+            "icon manifest resources embedded in publish dll");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("icon: VB7.IDE publish exe carries the default icon", () =>
+{
+    // ApplicationIcon generated at build time from the base64
+    // bytes in DefaultIcon.cs (src/DefaultIcon.targets, no
+    // binary .ico in the repo): the published IDE exe
+    // (framework-dependent, the release form) must show the VB7
+    // icon in Explorer/taskbar.
+    var ideProject = FindCompilerFile(
+        "src/VB7.IDE/VB7.IDE.csproj");
+    var dir = NewTempDir();
+    try
+    {
+        var publishDir = Path.Combine(dir, "publish");
+        var dotnet = FindDotnetForTest();
+        var start = new System.Diagnostics.ProcessStartInfo(dotnet)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var arg in new[]
+                 {
+                     "publish", ideProject, "-c", "Release",
+                     "-r", "win-x64", "--self-contained", "false",
+                     "-o", publishDir,
+                 })
+            start.ArgumentList.Add(arg);
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEnd() +
+                     process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert(process.ExitCode == 0,
+            "IDE publish succeeds: " +
+            string.Join(" / ", output.Split('\n').TakeLast(5)));
+        var exe = File.ReadAllBytes(
+            Path.Combine(publishDir, "VB7.IDE.exe"));
+        var icon = PeVersionResource.TryReadIcon(exe);
+        Assert(icon is { ImageCount: 7 } &&
+               icon.Sizes.Contains("256x256"),
+            "VB7.IDE.exe carries the VB7 default icon");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+static string FindCompilerFile(string relative)
+{
+    var dir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (dir is not null)
+    {
+        foreach (var candidate in new[]
+                 {
+                     Path.Combine(dir.FullName, "compiler", relative),
+                     Path.Combine(dir.FullName, relative),
+                 })
+            if (File.Exists(candidate)) return candidate;
+        dir = dir.Parent;
+    }
+    throw new FileNotFoundException(
+        relative + " not found above " + AppContext.BaseDirectory);
+}
+
+static string FindDotnetForTest()
+{
+    var home = Environment.GetFolderPath(
+        Environment.SpecialFolder.UserProfile);
+    var candidate = Path.Combine(home, ".dotnet", "dotnet");
+    if (File.Exists(candidate)) return candidate;
+    return "dotnet";
+}
+
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;

@@ -118,6 +118,12 @@ public sealed class VbpProject
     /// checkbox). Default off: no key written.</summary>
     public bool AutoIncrementVersion { get; set; }
 
+    /// <summary>Project icon .ico path relative to the project
+    /// folder (VB7Icon= extension key), or null when unset —
+    /// vb7c then stamps the startup form's icon, else the VB7
+    /// default. Null writes no key (plain VB6 .vbp).</summary>
+    public string? Icon { get; set; }
+
     // Set when the version fields were edited in the IDE, so even
     // values equal to the defaults get written on save.
     private bool _versionTouched;
@@ -254,6 +260,12 @@ public sealed class VbpProject
                     line.Key = "VB7AutoIncrementVersion";
                     line.OriginalValue = unquoted;
                     project.AutoIncrementVersion = autoIncrement;
+                    break;
+                case "vb7icon" when seenKeys.Add(key):
+                    line.Key = "VB7Icon";
+                    line.OriginalValue = unquoted;
+                    line.Quoted = value.StartsWith('"');
+                    project.Icon = unquoted.Length == 0 ? null : unquoted;
                     break;
                 case "name" or "startup" or "exename32"
                     when seenKeys.Add(key):
@@ -429,6 +441,7 @@ public sealed class VbpProject
                     "VB7ProductVersion" => NullIfEmpty(Version.ProductVersion),
                     "VB7AutoIncrementVersion" =>
                         AutoIncrementVersion ? "1" : null,
+                    "VB7Icon" => NullIfEmpty(Icon),
                     _ => ExeName,
                 };
                 if (current is not null)
@@ -466,6 +479,10 @@ public sealed class VbpProject
             !emittedKeys.Contains("VB7AutoIncrementVersion") &&
             !_lines.Any(l => l.Key == "VB7AutoIncrementVersion"))
             output.Add("VB7AutoIncrementVersion=1");
+        if (!string.IsNullOrEmpty(Icon) &&
+            !emittedKeys.Contains("VB7Icon") &&
+            !_lines.Any(l => l.Key == "VB7Icon"))
+            output.Add("VB7Icon=" + FormatValue(Icon, quoted: false));
         // Version keys: written when edited in the IDE or when any
         // value differs from the 1.0.0/no-strings default.
         if (_versionTouched || !Version.IsDefault)

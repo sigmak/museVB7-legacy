@@ -15,7 +15,13 @@ public sealed record CodeGenOptions(
     // join the DotNet allow-list (the project opted in by adding the
     // reference) and their controls can appear on forms.
     IReadOnlyList<string>? ReferenceAssemblies = null,
-    IReadOnlyList<CustomControlInfo>? CustomControls = null);
+    IReadOnlyList<CustomControlInfo>? CustomControls = null,
+    // Icons embedded as manifest resources by the compiler:
+    // HasProjectIcon = VB7.ProjectIcon.ico present (forms without
+    // their own icon use it); FormIconForms = form names with a
+    // VB7.FormIcon.<Form>.ico resource (VB7Icon .frm property).
+    bool HasProjectIcon = false,
+    IReadOnlyCollection<string>? FormIconForms = null);
 
 /// <summary>
 /// Semantic analysis + C# code generation, roadmap phases 1-2.
@@ -68,6 +74,7 @@ public sealed partial class CodeGen
         public Dictionary<string, Symbol> Scope = new(StringComparer.OrdinalIgnoreCase);
         public List<(string Temp, Symbol Sym)> WithStack = new();
         public bool UsesErrorHandling;
+        public bool SubCallAllowed;
         public Dictionary<string, int> Labels = new(StringComparer.OrdinalIgnoreCase);
     }
 
@@ -321,7 +328,7 @@ public sealed partial class CodeGen
     private string NewArray(VbType elem, List<(Expr? Lower, Expr Upper)> bounds, Ctx ctx)
     {
         if (bounds.Count == 0)
-            return $"new {CsType(elem, 1)}(0, -1)";
+            return $"new {CsType(elem, 1)}(0, -1, false)";
         if (bounds.Count == 1)
         {
             var (lo, hi) = bounds[0];
@@ -448,17 +455,24 @@ public sealed partial class CodeGen
     /// which also lets callers pass expressions/properties directly
     /// (DivideOrError(CLng(x), CLng(y), errNo)).
     /// </summary>
-    private static HashSet<string> AssignedParams(ProcDecl proc)
+    private HashSet<string> AssignedParams(ProcDecl proc, ModuleAst module)
     {
         var assigned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ctx = new Ctx { Module = module, Proc = proc };
         void Scan(List<Stmt> body)
         {
             foreach (var stmt in body)
             {
                 switch (stmt)
                 {
-                    case AssignStmt a when a.Target is NameExpr n: assigned.Add(n.Name); break;
-                    case SetStmt a when a.Target is NameExpr n: assigned.Add(n.Name); break;
+                    case AssignStmt a:
+                        if (a.Target is NameExpr n) assigned.Add(n.Name);
+                        ScanExpr(a.Value);
+                        break;
+                    case SetStmt a:
+                        if (a.Target is NameExpr n2) assigned.Add(n2.Name);
+                        ScanExpr(a.Value);
+                        break;
                     case IfStmt i:
                         foreach (var (_, b) in i.Branches) Scan(b);
                         if (i.Else is not null) Scan(i.Else);
@@ -470,11 +484,97 @@ public sealed partial class CodeGen
                         foreach (var clause in sel.Cases) Scan(clause.Body);
                         break;
                     case WithStmt w: Scan(w.Body); break;
+                    case CallStmt call: ScanExpr(call.Call); break;
                 }
+            }
+        }
+        // A parameter passed onward counts as assigned only where the
+        // callee can actually write back: a user ByRef parameter, a
+        // .NET ref/out parameter, or an unresolved member call.
+        // Passing it to File.Copy / a builtin / a ByVal parameter
+        // must not force a ref signature (sample 05 regression).
+        void ScanExpr(Expr e)
+        {
+            switch (e)
+            {
+                case CallExpr c:
+                {
+                    var refArgs = RefArgPositions(c, ctx);
+                    for (var i = 0; i < c.Args.Count; i++)
+                    {
+                        var arg = c.Args[i];
+                        if (arg.Value is NameExpr n && !arg.ForceByVal
+                            && (refArgs is null || refArgs.Contains(i)))
+                            assigned.Add(n.Name);
+                        if (arg.Value is not null) ScanExpr(arg.Value);
+                    }
+                    ScanExpr(c.Target);
+                    break;
+                }
+                case BinaryExpr b: ScanExpr(b.Left); ScanExpr(b.Right); break;
+                case UnaryExpr u: ScanExpr(u.Operand); break;
+                case MemberExpr m:
+                    if (m.Target is not null) ScanExpr(m.Target);
+                    break;
             }
         }
         Scan(proc.Body);
         return assigned;
+    }
+
+    /// <summary>Arg positions of a call that can write back, or null
+    /// when unresolved (conservative: every position).</summary>
+    private HashSet<int>? RefArgPositions(CallExpr c, Ctx ctx)
+    {
+        if (c.Target is NameExpr n)
+        {
+            if (BuiltIns.Contains(n.Name)) return new HashSet<int>();
+            var found = FindProc(n.Name, ctx);
+            if (found is null) return null;
+            var positions = new HashSet<int>();
+            for (var i = 0; i < found.Value.Proc.Params.Count && i < c.Args.Count; i++)
+                if (found.Value.Proc.Params[i].ByRef
+                    && !found.Value.Proc.Params[i].ParamArray)
+                    positions.Add(i);
+            return positions;
+        }
+        if (c.Target is MemberExpr m
+            && m.Target is NameExpr dn
+            && string.Equals(dn.Name, "DotNet", StringComparison.OrdinalIgnoreCase))
+        {
+            // DotNet.Call("Type", "Method", args...): resolve the
+            // literal target and inspect ref/out parameters.
+            if (string.Equals(m.Name, "Call", StringComparison.OrdinalIgnoreCase)
+                && c.Args.Count >= 2
+                && c.Args[0].Value is LiteralExpr { Value: string typeName }
+                && c.Args[1].Value is LiteralExpr { Value: string methodName })
+            {
+                try
+                {
+                    var type = ResolveDotNetType(typeName);
+                    var positions = new HashSet<int>();
+                    foreach (var method in type.GetMethods()
+                        .Where(mi => string.Equals(mi.Name, methodName,
+                            StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var parms = method.GetParameters();
+                        for (var i = 0; i < parms.Length && i + 2 < c.Args.Count; i++)
+                            if (parms[i].ParameterType.IsByRef)
+                                positions.Add(i + 2);
+                    }
+                    return positions;
+                }
+                catch { return null; }
+            }
+            if (string.Equals(m.Name, "New", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(m.Name, "JsonSerialize", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(m.Name, "JsonDeserialize", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(m.Name, "HttpGet", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(m.Name, "HttpPost", StringComparison.OrdinalIgnoreCase))
+                return new HashSet<int>();
+            return null; // Invoke / CallGeneric: conservative
+        }
+        return null;
     }
 
     private bool ParamNeedsRef(ProcDecl proc, ModuleAst module, ParamDecl param)
@@ -493,7 +593,7 @@ public sealed partial class CodeGen
                     string.Equals(f.Name, prefix, StringComparison.OrdinalIgnoreCase)))
                 return true;
         }
-        return AssignedParams(proc).Contains(param.Name);
+        return AssignedParams(proc, module).Contains(param.Name);
     }
 
     private string ParamList(ProcDecl proc, ModuleAst module, bool forInterface = false)
@@ -1491,10 +1591,15 @@ public sealed partial class CodeGen
                         throw new CompileException("Erase target must be an array variable");
                     var sym = Lookup(name.Name, ctx)
                         ?? throw new CompileException($"Undeclared array '{name.Name}'");
+                    if (sym.Dims == 0)
+                    {
+                        sb.AppendLine($"{pad}throw new VB7.VBRuntimeException(13);");
+                        continue;
+                    }
                     var decl = FindLocalDecl(ctx.Proc.Body, name.Name);
                     var isDynamic = decl is not null && (decl.Bounds is null || decl.Bounds.Count == 0);
                     sb.AppendLine(isDynamic
-                        ? $"{pad}{name.Name} = new {CsType(sym.Type, 1)}(0, -1);"
+                        ? $"{pad}{name.Name} = new {CsType(sym.Type, 1)}(0, -1, false);"
                         : $"{pad}{name.Name}.Erase();");
                 }
                 break;
@@ -1509,6 +1614,14 @@ public sealed partial class CodeGen
                     sb.AppendLine($"{pad}var {tmp} = new {with.NewType}();");
                     sym = new Symbol(tmp, new VbType(VbTypeKind.UserType, with.NewType),
                         0, "with", with.NewType);
+                }
+                else if (with.Target is NameExpr debugName &&
+                    string.Equals(debugName.Name, "Debug", StringComparison.OrdinalIgnoreCase) &&
+                    Lookup(debugName.Name, ctx) is null)
+                {
+                    // With Debug ... .Print "x" (interpreter shape).
+                    sb.AppendLine($"{pad}var {tmp} = VB7.VBDebug.Instance;");
+                    sym = new Symbol(tmp, VbType.Object, 0, "with", "debug");
                 }
                 else
                 {
@@ -1654,6 +1767,18 @@ public sealed partial class CodeGen
             {
                 var sym = Lookup(redim.Name, ctx)
                     ?? throw new CompileException($"ReDim of undeclared array '{redim.Name}'");
+                var decl = FindLocalDecl(ctx.Proc.Body, redim.Name);
+                var isFixed = decl is not null && decl.Bounds is { Count: > 0 };
+                if (isFixed)
+                {
+                    sb.AppendLine($"{pad}throw new VB7.VBRuntimeException(10);");
+                    break;
+                }
+                if (redim.Preserve && sym.Dims > 0 && redim.Bounds.Count != sym.Dims)
+                {
+                    sb.AppendLine($"{pad}throw new VB7.VBRuntimeException(9);");
+                    break;
+                }
                 var args = new List<string>();
                 foreach (var (lo, hi) in redim.Bounds)
                 {
@@ -1727,15 +1852,50 @@ public sealed partial class CodeGen
         if (target is CallExpr { Target: MemberExpr indexed } call &&
             IndexedPropertySetter(indexed, ctx) is { } setter)
         {
-            var idx = call.Args.Select(a =>
-                ConvertCode(GenExpr(a.Value!, ctx), Infer(a.Value!, ctx), VbType.Long));
+            var idx = call.Args.Select((a, i) =>
+                ConvertCode(GenExpr(a.Value!, ctx), Infer(a.Value!, ctx),
+                    setter.Setter is not null && i < setter.Setter.Params.Count - 1
+                        ? setter.Setter.Params[i].Type : VbType.Long));
             var converted = ConvertCode(GenExpr(value, ctx), Infer(value, ctx),
-                Infer(target, ctx));
-            sb.AppendLine($"{pad}{setter}({string.Join(", ", idx)}, {converted});");
+                setter.Setter is { Params.Count: > 0 }
+                    ? setter.Setter.Params[^1].Type : Infer(target, ctx));
+            sb.AppendLine($"{pad}{setter.Code}({string.Join(", ", idx)}, {converted});");
             return;
         }
+        // Module-level indexed property assignment: Item(1) = "x".
+        if (target is CallExpr { Target: NameExpr propName } propCall
+            && Lookup(propName.Name, ctx) is not { Dims: > 0 }
+            && FindProperty(propName.Name, ctx) is { } propGroup)
+        {
+            var setterProc = propGroup.Group.FirstOrDefault(pr =>
+                pr.Kind == (isSet ? ProcKind.PropertySet : ProcKind.PropertyLet))
+                ?? propGroup.Group.FirstOrDefault(pr =>
+                    pr.Kind is ProcKind.PropertyLet or ProcKind.PropertySet);
+            if (setterProc is null)
+                throw new CompileException(
+                    $"Property '{propName.Name}' has no Property Let/Set");
+            var synthetic = new CallExpr(propCall.Target,
+                propCall.Args.Concat(new[] { new CallArg(value, false) }).ToList());
+            var qualifier = propGroup.Module == ctx.Module
+                ? null : propGroup.Module.Name;
+            var setterName = (setterProc.Kind == ProcKind.PropertySet
+                && propGroup.Group.Any(pr => pr.Kind == ProcKind.PropertyLet)
+                ? "setobj_" : "set_") + setterProc.Name;
+            sb.AppendLine($"{pad}{GenUserCall(propGroup.Module, setterProc, synthetic, ctx, qualifier, setterName)};");
+            return;
+        }
+        // Assigning a get-only property is a VB6 compile error, not C#.
+        if (target is NameExpr bareName
+            && Lookup(bareName.Name, ctx) is null
+            && FindProperty(bareName.Name, ctx) is { } bareGroup
+            && !bareGroup.Group.Any(pr =>
+                pr.Kind is ProcKind.PropertyLet or ProcKind.PropertySet))
+            throw new CompileException(
+                $"Property '{bareName.Name}' has no Property Let/Set");
         var targetType2 = Infer(target, ctx);
-        var code = ConvertCode(GenExpr(value, ctx), Infer(value, ctx), targetType2);
+        var code = ConvertCode(GenExpr(value, ctx), Infer(value, ctx), targetType2,
+            allowNull: IsNothingLiteral(value)
+                && targetType2.Kind == VbTypeKind.UserType);
         // arr(i) = tmp where arr is a Variant-array (generic) parameter:
         // element type is the type parameter.
         if (target is CallExpr { Target: NameExpr arrName } &&
@@ -1749,9 +1909,12 @@ public sealed partial class CodeGen
     {
         var pad = Pad(indent);
         if (TryGenDirectCallWithWriteBack(sb, call, ctx, indent,
-                resultCode => $"{resultCode};"))
+                resultCode => $"_ = {resultCode};"))
             return;
-        sb.AppendLine($"{pad}{GenExpr(call, ctx)};");
+        var saved = ctx.SubCallAllowed;
+        ctx.SubCallAllowed = true;
+        try { sb.AppendLine($"{pad}{GenExpr(call, ctx)};"); }
+        finally { ctx.SubCallAllowed = saved; }
     }
 
     private string BoolCode(Expr e, Ctx ctx) =>
@@ -1778,6 +1941,9 @@ public sealed partial class CodeGen
                 _ => throw new CompileException($"Bad comparison {op}"),
             };
         }
+        // Enum values compare numerically in VB6 (f = 17).
+        if (lt.Kind == VbTypeKind.EnumType) l = $"(int)({l})";
+        if (rt.Kind == VbTypeKind.EnumType) r = $"(int)({r})";
         var csOp = op switch { "=" => "==", "<>" => "!=", _ => op };
         return $"({l} {csOp} {r})";
     }
@@ -1843,12 +2009,17 @@ public sealed partial class CodeGen
             var (temp, sym) = ctx.WithStack[^1];
             return MemberTargetCode(temp, sym, m.Name, ctx, isSet);
         }
+        if (m.Target is NameExpr errName &&
+            string.Equals(errName.Name, "Err", StringComparison.OrdinalIgnoreCase))
+            return $"VB7.VB.Err.{m.Name}";
         // Module-qualified standard-module member.
         if (m.Target is NameExpr modName && _standard.TryGetValue(modName.Name, out var stdModule))
             return $"{stdModule.Name}.{m.Name}";
         if (m.Target is NameExpr formName && _forms.TryGetValue(formName.Name, out var formModule))
             return $"{formModule.Name}.Default.{m.Name}";
-        var targetCode = GenExpr(m.Target, ctx);
+        // Tracked .NET object in an Object variable needs its cast
+        // for property assignment too (list.Capacity = 10).
+        var targetCode = DotNetCastCode(m.Target, ctx);
         var targetSym = SymbolOfExpr(m.Target, ctx);
         return MemberTargetCode(targetCode, targetSym, m.Name, ctx, isSet);
     }
@@ -1933,7 +2104,7 @@ public sealed partial class CodeGen
     /// <summary>Setter call target for an indexed-property assignment
     /// (control List/Selected/ItemData, class indexed Property Let),
     /// or null when the target is a plain array element.</summary>
-    private string? IndexedPropertySetter(MemberExpr m, Ctx ctx)
+    private (string Code, ProcDecl? Setter)? IndexedPropertySetter(MemberExpr m, Ctx ctx)
     {
         var sym = m.Target is null
             ? (ctx.WithStack.Count > 0 ? ctx.WithStack[^1].Sym : null)
@@ -1945,11 +2116,23 @@ public sealed partial class CodeGen
             var targetCode = m.Target is null
                 ? ctx.WithStack[^1].Temp
                 : GenExpr(m.Target, ctx);
-            return $"{targetCode}.set_{canonical}";
+            return ($"{targetCode}.set_{canonical}", null);
         }
         if (IsIndexedProperty(m, ctx))
-            return $"{GenMemberTarget(m, ctx, isSet: false).Replace(
-                "." + m.Name, ".set_" + m.Name)}";
+        {
+            var sym2 = m.Target is null
+                ? (ctx.WithStack.Count > 0 ? ctx.WithStack[^1].Sym : null)
+                : SymbolOfExpr(m.Target, ctx);
+            var setterProc = sym2?.RefType is { } rt && IsClassType(rt)
+                ? PropertyGroups(_classes[rt])
+                    .FirstOrDefault(g => string.Equals(g[0].Name, m.Name,
+                        StringComparison.OrdinalIgnoreCase))
+                    ?.FirstOrDefault(pr => pr.Kind is ProcKind.PropertyLet
+                        or ProcKind.PropertySet)
+                : null;
+            return ($"{GenMemberTarget(m, ctx, isSet: false).Replace(
+                "." + m.Name, ".set_" + m.Name)}", setterProc);
+        }
         return null;
     }
 
@@ -1983,7 +2166,8 @@ public sealed partial class CodeGen
                   _ => VbType.Long,
               }
             : Infer(u.Operand, ctx).Kind is VbTypeKind.Variant or VbTypeKind.Object
-                ? VbType.Double
+                    or VbTypeKind.String or VbTypeKind.Boolean
+                ? VbType.Variant
                 : Infer(u.Operand, ctx),
         BinaryExpr b => InferBinary(b, ctx),
         _ => VbType.Variant,
@@ -1994,7 +2178,8 @@ public sealed partial class CodeGen
         if (string.Equals(n.Name, "Me", StringComparison.OrdinalIgnoreCase))
             return new VbType(VbTypeKind.UserType, ctx.Module.Name);
         var sym = Lookup(n.Name, ctx);
-        if (sym is not null) return sym.Type;
+        if (sym is not null)
+            return sym.Dims == 1 ? sym.Type with { IsArray = true } : sym.Type;
         var prop = FindProperty(n.Name, ctx);
         if (prop is not null)
         {
@@ -2008,6 +2193,10 @@ public sealed partial class CodeGen
             return constCode.StartsWith("\"") ? VbType.String : VbType.Long;
         if (_forms.ContainsKey(n.Name))
             return new VbType(VbTypeKind.UserType, n.Name);
+        if (FindProc(n.Name, ctx) is { } found
+            && found.Proc.Kind == ProcKind.Function
+            && found.Proc.Params.All(p => p.Optional || p.ParamArray))
+            return found.Proc.ReturnType;
         throw new CompileException($"Undeclared name '{n.Name}'");
     }
 
@@ -2063,11 +2252,29 @@ public sealed partial class CodeGen
             if (classModule is not null)
             {
                 var sym = LookupModuleMember(classModule, m.Name, includePrivate: true);
-                if (sym is not null) return sym.Type;
+                if (sym is not null)
+                {
+                    CheckMemberAccess(classModule, sym.IsPublic, m.Name, ctx);
+                    return sym.Type;
+                }
                 var group = PropertyGroups(classModule).FirstOrDefault(g =>
                     string.Equals(g[0].Name, m.Name, StringComparison.OrdinalIgnoreCase));
                 var get = group?.FirstOrDefault(p => p.Kind == ProcKind.PropertyGet);
-                if (get is not null) return get.ReturnType;
+                if (get is not null)
+                {
+                    CheckMemberAccess(classModule,
+                        group!.Any(p => p.IsPublic), m.Name, ctx);
+                    return get.ReturnType;
+                }
+                // Interface property through class-typed variable.
+                foreach (var impl in classModule.Implements ?? new List<string>())
+                {
+                    if (!_classes.TryGetValue(impl, out var iface)) continue;
+                    var ig = PropertyGroups(iface).FirstOrDefault(g =>
+                        string.Equals(g[0].Name, m.Name, StringComparison.OrdinalIgnoreCase));
+                    var iget = ig?.FirstOrDefault(p => p.Kind == ProcKind.PropertyGet);
+                    if (iget is not null) return iget.ReturnType;
+                }
                 if (classModule.Kind == ModuleKind.Form &&
                     FormMemberType(m.Name) is { } formType)
                     return formType;
@@ -2173,6 +2380,8 @@ public sealed partial class CodeGen
                 if (get is not null) return get.ReturnType;
                 var sym = LookupModuleMember(classModule, m.Name, includePrivate: true);
                 if (sym is { Dims: > 0 }) return sym.Type;
+                if (FindImplementedProc(classModule, m.Name) is { } impl)
+                    return impl.Proc.ReturnType;
             }
             if (targetSym?.RefType is { } refType && refType.StartsWith("dotnet:"))
             {
@@ -2238,20 +2447,38 @@ public sealed partial class CodeGen
                 || lt.Kind is VbTypeKind.String or VbTypeKind.Boolean or VbTypeKind.Date
                 || rt.Kind is VbTypeKind.String or VbTypeKind.Boolean or VbTypeKind.Date
                 => VbType.Variant,
-            "/" or "^" or "\\" or "Mod" => VbType.Double,
+            "/" or "^" or "\\" or "Mod" => variantish ? VbType.Variant : VbType.Double,
             "+" when lt.Kind == VbTypeKind.String && rt.Kind == VbTypeKind.String => VbType.String,
             "+" when lt.Kind == VbTypeKind.Date || rt.Kind == VbTypeKind.Date => VbType.Date,
             _ => lt.Kind == VbTypeKind.Double || rt.Kind == VbTypeKind.Double ||
                  lt.Kind == VbTypeKind.Variant || rt.Kind == VbTypeKind.Variant
                     ? VbType.Double
+                    : lt.Kind == VbTypeKind.Single || rt.Kind == VbTypeKind.Single ? VbType.Single
                     : lt.Kind == VbTypeKind.Long || rt.Kind == VbTypeKind.Long ? VbType.Long : VbType.Integer,
         };
     }
 
-    private string ConvertCode(string code, VbType from, VbType to)
+    private string ConvertCode(string code, VbType from, VbType to,
+        bool allowNull = false)
     {
         if (to.Kind == VbTypeKind.Variant || to.Kind == VbTypeKind.Object) return code;
-        if (from.Kind == to.Kind && from.Name == to.Name) return code;
+        if (from.Kind == to.Kind && from.Name == to.Name
+            && from.IsArray == to.IsArray) return code;
+        // Array variable symbols carry dims separately, so the target
+        // type of `parts = Split(...)` is String without IsArray while
+        // the value is String[]. Same element kind: identity.
+        if (from.IsArray && from.Kind == to.Kind && from.Name == to.Name)
+            return code;
+        // .NET array return (ToArray/Array.Empty) or Variant array
+        // assigned to a typed VB array variable.
+        if (to.IsArray || from.IsArray)
+            return $"VB7.VB.FromNetArray<{CsType(to with { IsArray = false })}>({code})";
+        // Typed target from Variant/Object: Null is error 94 in VB6
+        // (Dim x As Long: x = Null), not a silent 0/""/False.
+        // allowNull is only for Set x = Nothing / passing Nothing to an
+        // object-typed parameter, which is legal VB6.
+        if (!allowNull && from.Kind is VbTypeKind.Variant or VbTypeKind.Object)
+            code = $"VB7.VB.NonNull({code})";
         return to.Kind switch
         {
             VbTypeKind.Integer => $"VB7.VB.CInt({code})",
@@ -2316,6 +2543,14 @@ public sealed partial class CodeGen
             return prop.Value.Module == ctx.Module
                 ? n.Name
                 : $"{prop.Value.Module.Name}.{n.Name}";
+        // Bare zero-argument function call: Debug.Print Answer
+        // (inside the function itself the name is the return variable,
+        // already handled by the scope lookup above).
+        if (FindProc(n.Name, ctx) is { } found
+            && found.Proc.Kind == ProcKind.Function
+            && found.Proc.Params.All(p => p.Optional || p.ParamArray))
+            return GenUserCall(found.Module, found.Proc,
+                new CallExpr(n, new List<CallArg>()), ctx, targetCode: null);
         if (string.Equals(n.Name, "Empty", StringComparison.OrdinalIgnoreCase))
             return "VB7.VB.Empty";
         if (VbConstants.TryGetValue(n.Name, out var constant)) return constant;
@@ -2368,6 +2603,25 @@ public sealed partial class CodeGen
             };
         }
         _ = InferMember(m, ctx); // validates
+        // Interface property through a class-typed variable needs the
+        // interface cast (explicit interface implementation in C#).
+        var targetType = Infer(m.Target, ctx);
+        if (targetType.Kind == VbTypeKind.UserType && targetType.Name is not null
+            && IsClassType(targetType.Name))
+        {
+            var classModule = _classes[targetType.Name];
+            var own = LookupModuleMember(classModule, m.Name, includePrivate: true)
+                is not null
+                || PropertyGroups(classModule).Any(g =>
+                    string.Equals(g[0].Name, m.Name, StringComparison.OrdinalIgnoreCase));
+            if (!own)
+                foreach (var impl in classModule.Implements ?? new List<string>())
+                    if (_classes.TryGetValue(impl, out var iface)
+                        && PropertyGroups(iface).Any(g =>
+                            string.Equals(g[0].Name, m.Name,
+                                StringComparison.OrdinalIgnoreCase)))
+                        return $"((I{impl}){GenExpr(m.Target, ctx)}).{m.Name}";
+        }
         return $"{DotNetCastCode(m.Target, ctx)}.{m.Name}";
     }
 
@@ -2382,7 +2636,8 @@ public sealed partial class CodeGen
             if (sym is { Dims: > 0 })
                 return GenArrayIndex(c, ctx);
             var found = FindProc(n.Name, ctx);
-            if (found is not null)
+            if (found is not null
+                && found.Value.Proc.Kind is ProcKind.Sub or ProcKind.Function)
                 return GenUserCall(found.Value.Module, found.Value.Proc, c, ctx,
                     targetCode: null);
             // Bare form method inside the form: Show / Hide / Cls / ...
@@ -2397,8 +2652,9 @@ public sealed partial class CodeGen
             if (get is not null)
             {
                 var qualifier = prop!.Value.Module == ctx.Module
-                    ? "" : prop.Value.Module.Name + ".";
-                return $"{qualifier}get_{n.Name}({GenPlainArgs(c, ctx)})";
+                    ? null : prop.Value.Module.Name;
+                return GenUserCall(prop.Value.Module, get, c, ctx,
+                    qualifier, nameOverride: "get_" + get.Name);
             }
             if (BuiltIns.Contains(n.Name))
                 return GenBuiltInCall(n.Name, c, ctx);
@@ -2451,6 +2707,11 @@ public sealed partial class CodeGen
                 };
                 return $"VB7.VB.{canon}({cast}({GenExpr(arg, ctx)}))";
             }
+            // Explicit VB6 conversion of Null is error 94 (CInt(Null),
+            // CStr(Null), ...); internal lenient conversions stay as-is.
+            case "CInt" or "CLng" or "CDbl" or "CSng" or "CByte"
+                or "CBool" or "CStr" or "CDate" when c.Args.Count == 1:
+                return $"VB7.VB.{canon}(VB7.VB.NonNull({GenPlainArgs(c, ctx)}))";
             case "InStr" when ctx.Module.OptionCompareText:
                 return $"VB7.VB.InStrCmp(true, {GenPlainArgs(c, ctx)})";
             case "UBound":
@@ -2466,8 +2727,15 @@ public sealed partial class CodeGen
     }
 
     private string GenUserCall(ModuleAst owner, ProcDecl proc, CallExpr c, Ctx ctx,
-        string? targetCode)
+        string? targetCode, string? nameOverride = null)
     {
+        if (proc.Kind == ProcKind.Sub)
+        {
+            if (!ctx.SubCallAllowed)
+                throw new CompileException(
+                    $"Sub '{proc.Name}' cannot be used as a value");
+            ctx.SubCallAllowed = false; // nested Sub calls in args still error
+        }
         var codes = new List<string>();
         var argIndex = 0;
         foreach (var param in proc.Params)
@@ -2509,7 +2777,9 @@ public sealed partial class CodeGen
                 var dims = param.IsArray ? 1 : 0;
                 codes.Add(dims > 0
                     ? GenExpr(arg.Value!, ctx)
-                    : ConvertCode(GenExpr(arg.Value!, ctx), Infer(arg.Value!, ctx), param.Type));
+                    : ConvertCode(GenExpr(arg.Value!, ctx), Infer(arg.Value!, ctx), param.Type,
+                        allowNull: IsNothingLiteral(arg.Value!)
+                            && param.Type.Kind == VbTypeKind.UserType));
             }
         }
         if (argIndex < c.Args.Count)
@@ -2519,7 +2789,7 @@ public sealed partial class CodeGen
             : owner != ctx.Module && owner.Kind == ModuleKind.Standard
                 ? owner.Name + "."
                 : "";
-        return $"{qualifier}{proc.Name}({string.Join(", ", codes)})";
+        return $"{qualifier}{nameOverride ?? proc.Name}({string.Join(", ", codes)})";
     }
 
     private string GenMemberCall(MemberExpr m, CallExpr c, Ctx ctx)
@@ -2547,6 +2817,9 @@ public sealed partial class CodeGen
         var targetSym = m.Target is null
             ? (ctx.WithStack.Count > 0 ? ctx.WithStack[^1].Sym : null)
             : SymbolOfExpr(m.Target, ctx);
+        if (targetSym?.RefType == "debug" &&
+            string.Equals(m.Name, "Print", StringComparison.OrdinalIgnoreCase))
+            return $"VB7.VB.DebugPrint({GenPlainArgs(c, ctx)})";
         var targetCode = m.Target is null
             ? (ctx.WithStack.Count > 0
                 ? ctx.WithStack[^1].Temp
@@ -2598,17 +2871,55 @@ public sealed partial class CodeGen
     private string ArgsSuffix(CallExpr c, Ctx ctx) =>
         c.Args.Count == 0 ? "" : ", " + GenPlainArgs(c, ctx);
 
+    /// <summary>Private class members are not accessible from other
+    /// modules: VB6 error 438 at compile time, not a C# error.</summary>
+    private void CheckMemberAccess(ModuleAst classModule, bool isPublic,
+        string member, Ctx ctx)
+    {
+        if (!isPublic && ctx.Module != classModule
+            && classModule.Kind == ModuleKind.Class)
+            throw new CompileException(
+                $"Class {classModule.Name} has no public member '{member}' (VB6 error 438)");
+    }
+
+    /// <summary>Interface member reachable through a class-typed
+    /// variable (interpreter leniency; VB6 wants the interface-typed
+    /// variable): Dog.Speak() where Dog Implements IAnimal.</summary>
+    private (ModuleAst Iface, ProcDecl Proc)? FindImplementedProc(
+        ModuleAst classModule, string member)
+    {
+        foreach (var impl in classModule.Implements ?? new List<string>())
+        {
+            if (!_classes.TryGetValue(impl, out var iface)) continue;
+            var proc = iface.Procs.FirstOrDefault(p => p.IsPublic
+                && p.Kind is ProcKind.Sub or ProcKind.Function
+                && string.Equals(p.Name, member, StringComparison.OrdinalIgnoreCase));
+            if (proc is not null) return (iface, proc);
+        }
+        return null;
+    }
+
     private string GenInstanceCall(string targetCode, ModuleAst classModule,
         string member, CallExpr c, Ctx ctx)
     {
         var proc = classModule.Procs.FirstOrDefault(p =>
-            string.Equals(p.Name, member, StringComparison.OrdinalIgnoreCase));
+            p.Kind is ProcKind.Sub or ProcKind.Function
+            && string.Equals(p.Name, member, StringComparison.OrdinalIgnoreCase));
         if (proc is not null)
+        {
+            CheckMemberAccess(classModule, proc.IsPublic, member, ctx);
             return GenUserCall(classModule, proc, c, ctx, targetCode);
+        }
         var group = PropertyGroups(classModule).FirstOrDefault(g =>
             string.Equals(g[0].Name, member, StringComparison.OrdinalIgnoreCase));
         if (group is not null)
+        {
+            CheckMemberAccess(classModule, group.Any(p => p.IsPublic), member, ctx);
             return $"{targetCode}.get_{member}({GenPlainArgs(c, ctx)})";
+        }
+        if (FindImplementedProc(classModule, member) is { } impl)
+            return GenUserCall(impl.Iface, impl.Proc, c, ctx,
+                $"((I{impl.Iface.Name}){targetCode})");
         var sym = LookupModuleMember(classModule, member, includePrivate: true);
         if (sym is { Dims: > 0 })
         {
@@ -2635,7 +2946,11 @@ public sealed partial class CodeGen
             "-" => kind is VbTypeKind.Variant or VbTypeKind.Object
                        or VbTypeKind.String or VbTypeKind.Boolean
                 ? $"VB7.VB.Neg({code})"
-                : $"checked(-({code}))",
+                // C# promotes short/byte arithmetic to int; VB6
+                // Integer result must narrow back (overflow = error 6).
+                : kind is VbTypeKind.Integer or VbTypeKind.Byte
+                    ? $"VB7.VB.CInt(checked(-({code})))"
+                    : $"checked(-({code}))",
             "Not" => kind switch
             {
                 VbTypeKind.Boolean => $"!({code})",
@@ -2649,6 +2964,18 @@ public sealed partial class CodeGen
     private static bool IsNothingLiteral(Expr e) =>
         e is LiteralExpr { Value: null } lit
         && string.Equals(lit.Raw, "Nothing", StringComparison.OrdinalIgnoreCase);
+
+
+    /// <summary>Typed numeric + - *: C# promotes short/byte to int,
+    /// so an Integer-typed VB6 result narrows back through CInt
+    /// (overflow surfaces as VB6 error 6 via MapError).</summary>
+    private string NumericCode(string op, string l, string r, BinaryExpr b, Ctx ctx)
+    {
+        var code = $"checked({l} {op} {r})";
+        return InferBinary(b, ctx).Kind is VbTypeKind.Integer or VbTypeKind.Byte
+            ? $"VB7.VB.CInt({code})"
+            : code;
+    }
 
     private string GenBinary(BinaryExpr b, Ctx ctx)
     {
@@ -2712,25 +3039,31 @@ public sealed partial class CodeGen
                     rt.Kind is VbTypeKind.Date or VbTypeKind.Variant or VbTypeKind.Object
                         or VbTypeKind.String or VbTypeKind.Boolean)
                     return $"VB7.VB.Add({l}, {r})";
-                return $"checked({l} + {r})";
+                return NumericCode("+", l, r, b, ctx);
             case "-":
                 if (lt.Kind is VbTypeKind.Date or VbTypeKind.Variant or VbTypeKind.Object
                         or VbTypeKind.String or VbTypeKind.Boolean ||
                     rt.Kind is VbTypeKind.Date or VbTypeKind.Variant or VbTypeKind.Object
                         or VbTypeKind.String or VbTypeKind.Boolean)
                     return $"VB7.VB.Sub({l}, {r})";
-                return $"checked({l} - {r})";
+                return NumericCode("-", l, r, b, ctx);
             case "*":
                 if (lt.Kind is VbTypeKind.Variant or VbTypeKind.Object
                         or VbTypeKind.String or VbTypeKind.Boolean ||
                     rt.Kind is VbTypeKind.Variant or VbTypeKind.Object
                         or VbTypeKind.String or VbTypeKind.Boolean)
                     return $"VB7.VB.Mul({l}, {r})";
-                return $"checked({l} * {r})";
-            case "/": return $"VB7.VB.Div({l}, {r})";
-            case "\\": return $"VB7.VB.IDiv({l}, {r})";
-            case "Mod": return $"VB7.VB.Mod({l}, {r})";
-            case "^": return $"System.Math.Pow(VB7.VB.CDbl({l}), VB7.VB.CDbl({r}))";
+                return NumericCode("*", l, r, b, ctx);
+            // Null-propagating arithmetic returns object?; when neither
+            // operand can be Null (typed), unwrap to double for C# typing.
+            case "/": return variantish ? $"VB7.VB.Div({l}, {r})"
+                : $"VB7.VB.CDbl(VB7.VB.Div({l}, {r}))";
+            case "\\": return variantish ? $"VB7.VB.IDiv({l}, {r})"
+                : $"VB7.VB.CDbl(VB7.VB.IDiv({l}, {r}))";
+            case "Mod": return variantish ? $"VB7.VB.Mod({l}, {r})"
+                : $"VB7.VB.CDbl(VB7.VB.Mod({l}, {r}))";
+            case "^": return variantish ? $"VB7.VB.Pow({l}, {r})"
+                : $"VB7.VB.CDbl(VB7.VB.Pow({l}, {r}))";
             case "Like":
                 return ctx.Module.OptionCompareText
                     ? $"VB7.VB.Like({l}, {r}, true)"
@@ -2993,11 +3326,13 @@ public sealed partial class CodeGen
                     : DefaultDotNet(elem);
                 sb.AppendLine($"{pad}{CsTypeName(elem)} {tmp} = {init};");
                 argCodes.Add($"{(isOut ? "out" : "ref")} {tmp}");
-                if (arg?.Value is NameExpr or MemberExpr)
+                if (arg?.Value is NameExpr or MemberExpr
+                    || arg?.Value is CallExpr { Target: NameExpr arrName }
+                        && Lookup(arrName.Name, ctx) is { Dims: > 0 })
                 {
-                    var targetType = Infer(arg.Value, ctx);
+                    var targetType = Infer(arg!.Value!, ctx);
                     writeBacks.Add(
-                        $"{GenTarget(arg.Value, ctx)} = {ConvertCode(tmp, MapDotNetType(elem), targetType)};");
+                        $"{GenTarget(arg.Value!, ctx)} = {ConvertCode(tmp, MapDotNetType(elem), targetType)};");
                 }
             }
             else
@@ -3259,7 +3594,8 @@ public sealed partial class CodeGen
             if (parms.Skip(args.Count).Any(p => !p.IsOptional)) return null;
         }
         if (hasParams && args.Count < parms.Length - 1) return null;
-        var cost = 0;
+        // Prefer fewer parameters (omitted optionals) on ties.
+        var cost = parms.Length;
         for (var i = 0; i < args.Count; i++)
         {
             var paramType = i < parms.Length
@@ -3283,6 +3619,19 @@ public sealed partial class CodeGen
     private static int? DotNetArgCost(VbType argType, Type paramType)
     {
         if (paramType == typeof(object)) return 3;
+        // VB array argument to a .NET array / IEnumerable<T> parameter
+        // (String.Join("-", parts), Enumerable methods, ...).
+        if (argType.IsArray)
+        {
+            var elem = paramType.IsArray ? paramType.GetElementType()
+                : paramType.IsGenericType
+                    && paramType.GetGenericTypeDefinition() == typeof(IEnumerable<>)
+                    ? paramType.GetGenericArguments()[0]
+                    : null;
+            if (elem is null) return null;
+            return DotNetArgCost(argType with { IsArray = false }, elem) is { } c
+                ? c + 1 : null;
+        }
         return argType.Kind switch
         {
             VbTypeKind.String => paramType == typeof(string) ? 0 : null,
@@ -3299,7 +3648,17 @@ public sealed partial class CodeGen
                 : paramType == typeof(int) || paramType == typeof(long) ? 3
                 : null,
             VbTypeKind.Date => paramType == typeof(DateTime) ? 0 : null,
-            VbTypeKind.Variant or VbTypeKind.Object => 2,
+            // Variant/Object can hold anything, but a plain string/
+            // numeric/bool parameter is a likelier intent than an
+            // exotic reference type (JsonSerializer.Deserialize<T>
+            // (string) vs (JsonDocument) for a string expression).
+            VbTypeKind.Variant or VbTypeKind.Object =>
+                paramType == typeof(string) || paramType == typeof(bool)
+                || paramType == typeof(DateTime)
+                || paramType == typeof(int) || paramType == typeof(long)
+                || paramType == typeof(double) || paramType == typeof(float)
+                || paramType == typeof(short) || paramType == typeof(byte)
+                    ? 2 : 4,
             VbTypeKind.UserType => paramType.IsAssignableFrom(
                 typeof(object)) ? 2 : null,
             _ => null,
@@ -3332,6 +3691,15 @@ public sealed partial class CodeGen
             if (hasParams && i == parms.Length - 1)
             {
                 var elem = paramType.GetElementType()!;
+                // Single VB array filling the params array:
+                // String.Join("-", parts) passes parts as string[].
+                if (args.Count == parms.Length && args[i].Value is not null
+                    && Infer(args[i].Value!, ctx).IsArray)
+                {
+                    codes.Add(ConvertToDotNet(GenExpr(args[i].Value!, ctx),
+                        Infer(args[i].Value!, ctx), paramType));
+                    break;
+                }
                 for (var j = i; j < args.Count; j++)
                 {
                     var a = args[j].Value;
@@ -3341,7 +3709,16 @@ public sealed partial class CodeGen
                 }
                 break;
             }
-            if (i >= args.Count || args[i].Value is null)
+            if (i >= args.Count)
+            {
+                // Omit trailing optional parameters instead of filling
+                // null: Deserialize<T>(string, null) is ambiguous
+                // between JsonSerializerOptions and JsonTypeInfo.
+                if (param.IsOptional) break;
+                codes.Add(DefaultDotNet(paramType));
+                continue;
+            }
+            if (args[i].Value is null)
             {
                 codes.Add(DefaultDotNet(paramType));
                 continue;
@@ -3355,6 +3732,18 @@ public sealed partial class CodeGen
     private string ConvertToDotNet(string code, VbType from, Type paramType)
     {
         if (paramType == typeof(object)) return code;
+        if (from.IsArray && (paramType.IsArray
+            || (paramType.IsGenericType
+                && paramType.GetGenericTypeDefinition() == typeof(IEnumerable<>))))
+        {
+            var elem = paramType.IsArray ? paramType.GetElementType()!
+                : paramType.GetGenericArguments()[0];
+            // VBArray<T> where T already matches the element type.
+            var fromElem = CsType(@from with { IsArray = false });
+            return fromElem == CsTypeName(elem)
+                ? $"VB7.VB.ToNetArray({code})"
+                : $"VB7.VB.ConvertArray<{CsTypeName(elem)}>({code})";
+        }
         if (paramType == typeof(string)) return $"VB7.VB.CStr({code})";
         if (paramType == typeof(bool)) return $"VB7.VB.CBool({code})";
         if (paramType == typeof(int)) return $"VB7.VB.CLng({code})";

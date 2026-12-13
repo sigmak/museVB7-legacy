@@ -1,4 +1,4 @@
-# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1 + .NET 도구상자/Object Inspector 현대화 + 외부 DLL/OCX 참조·커스텀 컨트롤)
+# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 5단계 완료, v0.2.0; 2026-12-13 Windows 첫 테스트 수정 + Git 연동 v1 + .NET 도구상자/Object Inspector 현대화 + 외부 DLL/OCX 참조·커스텀 컨트롤 + 프로그램/폼 아이콘)
 
 VB6 소스를 C#으로 생성하고 Roslyn으로 컴파일해, 프레임워크 종속
 작은 exe/dll을 만드는 커맨드 라인 컴파일러다. 전체 계획은
@@ -21,7 +21,13 @@ src/VB7.Compiler.Core/  파서(기존 ANTLR 재사용) → AST → 의미 분석
                         + WinFormsCodeGen.cs (.frm → WinForms 폼 생성)
                         + Deployment.cs (배포 형태 5종, publish 배관)
                         + VersionInfo.cs / PeVersionResource.cs
-                          (버전 정보 + exe VERSIONINFO 스탬프)
+                          (버전 정보 + exe VERSIONINFO/아이콘 스탬프)
+                        + IcoFile.cs + DefaultIcon.cs (아이콘
+                          파싱/검증, VB7 기본 아이콘 — 바이너리
+                          .ico 없이 base64로 소스에 내장;
+                          src/DefaultIcon.targets가 빌드 시
+                          IDE/디자이너 ApplicationIcon용 .ico를
+                          중간 폴더에 생성)
 src/vb7c/               커맨드 라인 도구 (.bas/.cls/.frm/.vbp)
 src/VB7.Designer.Core/  디자이너 코어 (헤드리스, WinForms 의존 없음:
                         세션/선택/팔레트/스냅/속성 편집/핸들러 스텁/
@@ -63,7 +69,7 @@ export PATH="$HOME/.dotnet:$PATH"
 dotnet build VB7.slnx -c Release
 # 폼 프로젝트 → win-x64 WinForms exe (프레임워크 종속)
 dotnet src/vb7c/bin/Release/net10.0/vb7c.dll ../examples/01-Calculator/Calculator.vbp /tmp/vb7out
-# /tmp/vb7out: Calculator.exe(161,792) + Calculator.dll + runtimeconfig/deps.json
+# /tmp/vb7out: Calculator.exe(198,144, 기본 아이콘 포함) + Calculator.dll + runtimeconfig/deps.json
 #              + VB7.Runtime.dll + VB7.WinForms.dll (실행 파일만)
 # 생성된 Calculator.cs 등 중간 산출물은 프로젝트 옆 obj/ 폴더에 들어간다
 # Windows + .NET 10 Desktop Runtime에서 Calculator.exe 실행
@@ -107,30 +113,35 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
 ./run-conformance.sh
 ```
 
-- 적합성 166/166 (언어 코어 + 오류 처리/파일/클래스/DotNet +
-  인터프리터 스펙 이식 1차: Operator 99행 + BuiltInFunctions 110행을
-  묶은 Phase3 58케이스). 스펙 522행 대비 커버리지는
+- 적합성 254/254 (언어 코어 + 오류 처리/파일/클래스/DotNet +
+  인터프리터 스펙 이식 1차 Phase3 58케이스(Operator 99행 +
+  BuiltInFunctions 110행 묶음) + 2차 Phase4 88케이스(언어·.NET
+  나머지 행 + Null 산술 전파/오류 94)). 스펙 522행 대비 커버리지는
   `CONFORMANCE-COVERAGE.md` 참조.
 - 샘플 10/10 헤드리스 동작 (폼 코드는 `VBControl` 스텁 위에서 실행).
 - WinFormsCheck 26/26: 샘플 .frm 11개 + 합성 폼의 파싱→직렬화→재파싱
   왕복 (디자이너 구간 바이트 수준 일치), 샘플 10/10 WinForms 컴파일,
   전 컨트롤 합성 폼 컴파일, apphost 패치 검증.
-- DesignerCheck 33/33: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+- DesignerCheck 37/37: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
-  핸들러 스텁 생성(컨트롤 배열 Index 포함), vb7c 명령 구성.
-- 크기 (프레임워크 종속): exe(apphost+버전 리소스) 161,792 bytes,
-  Calculator dll 8,192 bytes, `VB7.Runtime.dll` 58,368 bytes,
-  `VB7.WinForms.dll` 66,048 bytes. Calculator 전체 295,431 bytes
-  (6개 파일, 2026-12-13 재측정). 배포 옵션별 크기표는
+  핸들러 스텁 생성(컨트롤 배열 Index 포함), vb7c 명령 구성,
+  폼 Icon 행/VB7Icon 왕복·가져오기·누락/깨짐 플레이스홀더·
+  레거시 .frx Icon 교체·생성 코드/임베디드 리소스.
+- 크기 (프레임워크 종속): exe(apphost+버전+기본 아이콘 리소스)
+  198,144 bytes, Calculator dll 8,192 bytes,
+  `VB7.Runtime.dll` 58,368 bytes, `VB7.WinForms.dll`
+  67,584 bytes. Calculator 전체 333,319 bytes
+  (6개 파일, 2026-12-13 아이콘 포함 재측정; 기본 아이콘이
+  약 36KB를 차지한다). 배포 옵션별 크기표는
   `DEPLOYMENT.md`.
   인터프리터 AOT exe 35MB와 비교하면 1% 미만이다.
 - 디자이너 크기 (win-x64 프레임워크 종속 퍼블리시): exe(apphost)
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다.
-- IdeCheck 41/41: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+- IdeCheck 47/47: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
   보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
   삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
   Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
@@ -143,7 +154,10 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
   Make 실행으로 확인), Git 상태 파싱/.gitignore/명령 구성/임시
   저장소 초기화·상태·커밋, 외부 참조(아래) 왕복/카탈로그/컴파일,
   exe 버전 리소스 스탬프(framework apphost/single-file, PE 파싱
-  으로 전 필드 검증).
+  으로 전 필드 검증), 아이콘(.ico 파싱/검증, PE 아이콘 스탬프
+  + 버전/manifest/번들 보존, VB7Icon .vbp 왕복/가져오기,
+  vb7c Make의 프로젝트/시작 폼/기본 아이콘 우선순위와 누락
+  오류, single-file·IDE publish exe 아이콘 PE 파싱 검증).
 - IDE 크기 (win-x64 프레임워크 종속 퍼블리시): 폴더 전체
   11,224,979 bytes/16개 파일, 대부분 Roslyn(9,727,568 bytes).
   5단계에서 Release PDB를 제거했다 (11,600,519/23개에서 감소).
@@ -428,6 +442,52 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   네이티브 dll/ocx를 .NET 탭에서 고르면 명확한 오류가 나고,
   깨진 dll을 둘러보는 것만으로 코드가 실행되지 않는다.
 
+## 프로그램/폼 아이콘 (2026-12-13)
+
+리소스 편집기는 다음으로 미루고, 아이콘부터 지원한다. 만든
+exe와 폼 창에 아이콘이 항상 표시되고, 설정이 없어도 빈/
+일반 아이콘이 되지 않는다.
+
+- **프로그램 아이콘**: 프로젝트 속성 대화상자의 Icon 행에서
+  .ico를 고른다 (미리보기 + Browse…/Clear). 고른 파일은
+  프로젝트 폴더로 복사되고 `.vbp`에 `VB7Icon=app.ico` 확장
+  키로 상대 경로만 저장된다. 키가 없으면 .vbp는 순수 VB6
+  형식 그대로다. 같은 이름의 다른 파일이 이미 있으면
+  덮어쓸지 묻고, 아이콘이 아닌 파일은 복사 전에 거부된다.
+- **폼 아이콘**: Object Inspector의 Icon 행(Appearance).
+  더블클릭하면 .ico 선택 대화상자가 열리고 파일이 .frm 옆
+  폴더로 복사된다. `.frm`에는 루트 블록에
+  `VB7Icon = "app.ico"` 확장 속성 줄로 저장돼 다른 디자이너
+  속성과 같은 방식으로 바이트 안정 왕복한다. 비우면 줄이
+  사라지고 프로그램 아이콘을 쓴다. 디자이너 캔버스 제목줄에
+  16×16 미리보기가 뜨고, 파일이 없거나 깨졌으면 `?`
+  플레이스홀더 + Inspector에 `(not found)`/`(invalid .ico)`
+  표시가 뜬다 (죽지 않는다).
+- **우선순위** (VB6의 IconForm 동작): exe 아이콘은 프로젝트
+  아이콘 → 시작 폼 아이콘 → VB7 기본 아이콘 순이다. 폼 창
+  아이콘은 폼 아이콘 → 프로젝트 아이콘 → exe 아이콘 순이다.
+- **exe 임베딩**: 모든 배포 형태(framework/single-file/
+  self-contained 계열)의 exe에 PE 아이콘 리소스
+  (RT_ICON/RT_GROUP_ICON)를 직접 스탬프한다
+  (`PeVersionResource.cs` 확장). 버전 리소스와 manifest,
+  single-file 번들 오버레이는 보존되고, 기존 리소스 데이터는
+  복제하지 않는다 (self-contained-compressed 실측 증가
+  37,750 bytes). 멀티 사이즈 .ico(16/32/48/256 PNG 항목,
+  BMP/DIB 항목 포함)를 그대로 넣는다.
+- **폼 런타임**: 아이콘 바이트는 어셈블리 매니페스트
+  리소스(`VB7.ProjectIcon.ico`, `VB7.FormIcon.<폼이름>.ico`)
+  로 임베딩되고 생성 코드가 `Form.Icon`을 설정한다.
+  publish 배포 형태에서도 임시 SDK 프로젝트에 같은
+  리소스를 넣어 다시 임베딩한다.
+- **기본 아이콘**: VB7 기본 아이콘(파란 둥근 사각형 V7,
+  16/24/32/48/64/128/256, 35,805 bytes)을 동봉한다.
+  VB7.IDE와 VB7.Designer 자체 exe/창도 이 아이콘을 쓴다.
+- **오류 처리**: 프로젝트/폼 아이콘 파일이 없거나 .ico가
+  아니면 빌드가 명확한 오류로 멈춘다 (조용히 다른 아이콘으로
+  만들지 않는다). VB6 레거시 `Icon = "Form1.frx":0000`은
+  보존만 하고 읽지 않으며(Inspector에 `(.frx, not loaded)`
+  표시), VB7 아이콘을 설정하면 그 줄이 교체된다.
+
 ## 알려진 제한
 
 - Windows 실행 검증이 남아 있다 (샘플 exe 창 표시, 타이머 틱, 메뉴,
@@ -441,6 +501,7 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   `.frm` 디자이너 구간 오류와 생성 `.cs` 오류는 점프할 문서가 없다.
 - `.frx` 바이너리(디자인 타임 Picture/Icon/List 항목)는 읽지 않는다.
   생성 코드에 주석으로 남고, 런타임 `LoadPicture`는 동작한다.
+  아이콘은 VB7Icon(.ico 파일) 방식으로 지원한다 (위 참조).
 - DataGrid는 기본만: 배열 DataSource 복사 바인딩, Row/Col/Text,
   AddItem/RemoveItem/Clear. ADO/Recordset, Columns 컬렉션 없음.
 - Shape 둥근 모서리/해치 FillStyle, Line DrawMode, ListBox

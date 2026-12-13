@@ -8,7 +8,8 @@ using VB7.Compiler;
 // and its console output compared with the expected text.
 // Failures are listed, never hidden. Exit code = number of failures.
 
-var cases = Cases.All.Concat(Cases.Phase2).Concat(Cases.Phase3).ToList();
+var cases = Cases.All.Concat(Cases.Phase2).Concat(Cases.Phase3)
+    .Concat(Cases.Phase4).ToList();
 var passed = 0;
 var failures = new List<string>();
 
@@ -148,7 +149,9 @@ static System.Net.HttpListener StartEchoServer(out int port)
             try { context = await listener.GetContextAsync(); }
             catch { break; }
             var body = await new StreamReader(context.Request.InputStream).ReadToEndAsync();
-            var reply = context.Request.HttpMethod == "POST" ? "echo:" + body : "hello-http";
+            var reply = context.Request.Url?.AbsolutePath == "/ctype"
+                ? (context.Request.ContentType ?? "").Split(';')[0].Trim()
+                : context.Request.HttpMethod == "POST" ? "echo:" + body : "hello-http";
             var bytes = System.Text.Encoding.UTF8.GetBytes(reply);
             context.Response.ContentLength64 = bytes.Length;
             await context.Response.OutputStream.WriteAsync(bytes);

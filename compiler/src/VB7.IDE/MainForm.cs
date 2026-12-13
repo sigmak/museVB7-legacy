@@ -80,6 +80,10 @@ internal sealed class MainForm : Form
     public MainForm(ProjectSession? project)
     {
         Text = "VB7 IDE";
+        // Window/taskbar icon: the shipped VB7 default icon (the
+        // exe also carries it via ApplicationIcon).
+        using (var iconStream = new MemoryStream(DefaultIcon.Bytes))
+            Icon = new Icon(iconStream);
         Font = Theme.Ui;
         BackColor = Theme.Background;
         Size = new Size(1440, 900);
@@ -1153,6 +1157,27 @@ internal sealed class MainForm : Form
             _project.SetKeepGenerated(dialog.KeepGenerated);
             _project.SetVersionInfo(dialog.Version,
                 dialog.AutoIncrementVersion);
+            if (dialog.IconSourcePath is { } iconSource)
+            {
+                try
+                {
+                    _project.ImportProjectIcon(iconSource);
+                }
+                catch (IOException ex)
+                {
+                    if (MessageBox.Show(this,
+                            ex.Message + "\n\nOverwrite it?",
+                            "Project Properties",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Question) != DialogResult.Yes)
+                        throw new InvalidOperationException(
+                            "Project icon not changed.");
+                    _project.ImportProjectIcon(iconSource,
+                        overwrite: true);
+                }
+            }
+            else if (dialog.IconCleared)
+                _project.SetProjectIcon(null);
             SetStatus("Project properties updated " +
                       "(Save All writes the .vbp).");
         }

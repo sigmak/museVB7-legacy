@@ -68,4 +68,8 @@
           DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true"
           Condition="Exists('..\vb7c\bin\$(Configuration)\net10.0\vb7c.deps.json')" />
   </Target>
+  <!-- VB7 default icon: ApplicationIcon generated at build time
+       from the base64 bytes in VB7.Compiler.Core/DefaultIcon.cs
+       (no binary .ico in the repo; see DefaultIcon.targets). -->
+  <Import Project="..\DefaultIcon.targets" />
 </Project>

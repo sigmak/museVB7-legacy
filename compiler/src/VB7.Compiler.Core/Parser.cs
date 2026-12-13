@@ -82,6 +82,34 @@ public static class VbParser
         Kids(node).OfType<ITerminalNode>()
             .Any(t => string.Equals(t.GetText(), text, StringComparison.OrdinalIgnoreCase));
 
+    // Visibility keywords (Public/Private/Global/WithEvents) sit
+    // inside a Visibility child rule before the declaration body,
+    // not as direct terminals. Search direct terminals plus the
+    // terminals of leading child rules (stopping at the body block
+    // or argument list, whose contents must not count).
+    private static bool HasVisibility(IParseTree node, string text)
+    {
+        foreach (var kid in Kids(node))
+        {
+            if (kid is ITerminalNode t)
+            {
+                if (string.Equals(t.GetText(), text, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                continue;
+            }
+            var rule = Rule(kid);
+            if (rule is "Block" or "ArgList" or "AsTypeClause")
+                continue;
+            // Descendants() yields rule contexts only, never
+            // terminals; the keyword is a direct terminal of the
+            // Visibility child (or of a nested visibility rule).
+            if (HasToken(kid, text)
+                || RuleKids(kid).Any(g => HasToken(g, text)))
+                return true;
+        }
+        return false;
+    }
+
     private static string Ident(ParserRuleContext node) =>
         node.GetText().Trim('[', ']');
 
@@ -236,7 +264,7 @@ public static class VbParser
         private ProcDecl ParseProc(ParserRuleContext node, ProcKind kind)
         {
             var name = Ident(RuleKids(node).First(n => Rule(n) == "AmbiguousIdentifier"));
-            var isPublic = !HasToken(node, "Private");
+            var isPublic = !HasVisibility(node, "Private");
             var isFunction = kind is ProcKind.Function or ProcKind.PropertyGet;
             var returnType = isFunction ? ParseAsType(node) ?? VbType.Variant : VbType.Void;
             var parms = new List<ParamDecl>();
@@ -362,8 +390,8 @@ public static class VbParser
             {
                 case "VariableStmt":
                 {
-                    var withEvents = HasToken(node, "WithEvents");
-                    var isPublic = HasToken(node, "Public") || HasToken(node, "Global");
+                    var withEvents = HasVisibility(node, "WithEvents");
+                    var isPublic = HasVisibility(node, "Public") || HasVisibility(node, "Global");
                     var decls = Descendants(node)
                         .Where(n => Rule(n) == "VariableSubStmt")
                         .Select(s => ParseVariableSub(s, isPublic, withEvents)).ToList();
@@ -371,7 +399,7 @@ public static class VbParser
                 }
                 case "ConstStmt":
                 {
-                    var isPublic = HasToken(node, "Public") || HasToken(node, "Global");
+                    var isPublic = HasVisibility(node, "Public") || HasVisibility(node, "Global");
                     var decls = RuleKids(node).Where(n => Rule(n) == "ConstSubStmt").Select(c =>
                     {
                         var cName = Ident(RuleKids(c).First(n => Rule(n) == "AmbiguousIdentifier"));

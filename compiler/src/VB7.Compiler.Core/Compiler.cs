@@ -4,10 +4,16 @@ using Microsoft.CodeAnalysis.CSharp;
 namespace VB7.Compiler;
 
 public sealed record CompileResult(byte[] Dll, string GeneratedCSharp,
-    string AssemblyName, bool IsWinForms = false, string? StartupForm = null);
+    string AssemblyName, bool IsWinForms = false, string? StartupForm = null,
+    // Embedded icon manifest resources (resource name -> .ico
+    // bytes): the publish path re-embeds these in its temporary
+    // SDK project, since it recompiles the generated C#.
+    IReadOnlyDictionary<string, byte[]>? IconResources = null);
 
-/// <summary>One source file of a project compile (.bas/.cls/.frm).</summary>
-public sealed record ModuleInput(string Source, string ModuleName, ModuleKind KindHint);
+/// <summary>One source file of a project compile (.bas/.cls/.frm).
+/// SourcePath (when known) anchors relative form-icon paths.</summary>
+public sealed record ModuleInput(string Source, string ModuleName,
+    ModuleKind KindHint, string? SourcePath = null);
 
 /// <summary>
 /// Project compile options. WinForms=false: headless dll (phase 2,
@@ -28,7 +34,14 @@ public sealed record CompileOptions(
     IReadOnlyList<string>? ReferenceAssemblies = null,
     // Custom-control descriptors; when null they are built from the
     // reference assemblies' metadata catalogs automatically.
-    IReadOnlyList<CustomControlInfo>? CustomControls = null);
+    IReadOnlyList<CustomControlInfo>? CustomControls = null,
+    // Project icon (.ico bytes, VB7Icon= in the .vbp): embedded as
+    // a manifest resource; forms without their own VB7Icon use it.
+    // vb7c also stamps it into the exe PE resources.
+    byte[]? ProjectIcon = null,
+    // Project folder: fallback anchor for relative form-icon paths
+    // when a ModuleInput has no SourcePath.
+    string? ProjectDirectory = null);
 
 /// <summary>
 /// VB6 source -> AST -> C# -> Roslyn -> framework-dependent dll/exe.
@@ -68,9 +81,17 @@ public static class VbCompiler
                     "the project (Project > References).");
         var customControls = options.CustomControls ??
             BuildCustomControlInfos(referenceAssemblies);
+        var iconResources = ResolveIconResources(inputs, asts, options);
         var csharp = new CodeGen(asts,
             new CodeGenOptions(options.WinForms, options.StartupForm,
-                referenceAssemblies, customControls)).Generate();
+                referenceAssemblies, customControls,
+                HasProjectIcon: iconResources.ContainsKey(
+                    IconResources.ProjectIcon),
+                FormIconForms: iconResources.Keys
+                    .Where(k => k.StartsWith("VB7.FormIcon.",
+                        StringComparison.Ordinal))
+                    .Select(k => k["VB7.FormIcon.".Length..^".ico".Length])
+                    .ToList())).Generate();
         if (options.Version is { } version)
         {
             // Assembly attributes must follow the using clauses.
@@ -118,7 +139,11 @@ public static class VbCompiler
                 mainTypeName: hasMain ? "Program" : null));
 
         using var stream = new MemoryStream();
-        var result = compilation.Emit(stream);
+        var manifestResources = iconResources.Select(pair =>
+            new ResourceDescription(pair.Key,
+                () => new MemoryStream(pair.Value), isPublic: true));
+        var result = compilation.Emit(stream,
+            manifestResources: manifestResources);
         if (!result.Success)
         {
             var errors = result.Diagnostics
@@ -129,7 +154,45 @@ public static class VbCompiler
                 "\n--- generated C# ---\n" + csharp);
         }
         return new CompileResult(stream.ToArray(), csharp, assemblyName,
-            options.WinForms, options.StartupForm);
+            options.WinForms, options.StartupForm, iconResources);
+    }
+
+    /// <summary>Icon manifest resources for a WinForms compile:
+    /// the project icon plus each form's VB7Icon .frm property
+    /// (relative to the .frm file, else the project folder).
+    /// Missing/invalid icon files are clear compile errors.
+    /// Headless compiles embed nothing (no window icon there).</summary>
+    private static Dictionary<string, byte[]> ResolveIconResources(
+        IReadOnlyList<ModuleInput> inputs, List<ModuleAst> asts,
+        CompileOptions options)
+    {
+        var resources = new Dictionary<string, byte[]>();
+        if (!options.WinForms) return resources;
+        if (options.ProjectIcon is { } projectIcon)
+        {
+            IcoFile.Parse(projectIcon, "project icon");
+            resources[IconResources.ProjectIcon] = projectIcon;
+        }
+        for (var i = 0; i < inputs.Count; i++)
+        {
+            var designer = asts[i].Designer;
+            if (designer is null) continue;
+            var iconPath = designer.Root.GetString("VB7Icon");
+            if (string.IsNullOrWhiteSpace(iconPath)) continue;
+            var anchor = inputs[i].SourcePath is { } sourcePath
+                ? Path.GetDirectoryName(Path.GetFullPath(sourcePath))
+                : options.ProjectDirectory;
+            var fullPath = Path.IsPathRooted(iconPath)
+                ? iconPath
+                : Path.GetFullPath(Path.Combine(
+                    anchor ?? Environment.CurrentDirectory,
+                    iconPath.Replace('\\', Path.DirectorySeparatorChar)));
+            var (bytes, _) = IcoFile.Load(fullPath,
+                $"Icon of form {designer.Root.Name} " +
+                $"(VB7Icon = \"{iconPath}\")");
+            resources[IconResources.FormIcon(designer.Root.Name)] = bytes;
+        }
+        return resources;
     }
 
     /// <summary>
@@ -271,10 +334,12 @@ public static class VbCompiler
     /// resource directory, so Explorer showed no file properties);
     /// <paramref name="exeFileName"/> is the final exe name after a
     /// possible ExeName rename, used for InternalName/
-    /// OriginalFilename.
+    /// OriginalFilename. When <paramref name="icon"/> (.ico bytes)
+    /// is given it is stamped as the exe icon in the same pass.
     /// </summary>
     public static byte[] CreateAppHost(string dllFileName,
-        VersionInfo? version = null, string? exeFileName = null)
+        VersionInfo? version = null, string? exeFileName = null,
+        byte[]? icon = null)
     {
         var template = FindAppHostTemplate()
             ?? throw new CompileException(
@@ -304,11 +369,12 @@ public static class VbCompiler
         var subsystemOffset = peOffset + 4 + 20 + 68;
         if (subsystemOffset + 2 <= bytes.Length)
             BitConverter.GetBytes((ushort)2).CopyTo(bytes, subsystemOffset);
-        if (version is not null)
+        if (version is not null || icon is not null)
         {
             var assemblyName = Path.GetFileNameWithoutExtension(dllFileName);
-            bytes = PeVersionResource.Stamp(bytes, version,
-                exeFileName ?? assemblyName + ".exe", assemblyName);
+            bytes = PeVersionResource.Stamp(bytes,
+                version ?? new VersionInfo(),
+                exeFileName ?? assemblyName + ".exe", assemblyName, icon);
         }
         return bytes;
     }
