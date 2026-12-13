@@ -22,9 +22,9 @@ public sealed class VBRuntimeException : Exception
 /// <summary>The VB6 Err object (global, like VB6).</summary>
 public sealed class VBErrObject
 {
-    public int Number { get; private set; }
-    public string Description { get; private set; } = "";
-    public string Source { get; private set; } = "";
+    public int Number { get; set; }
+    public string Description { get; set; } = "";
+    public string Source { get; set; } = "";
 
     // No Win32 API calls in compiled code yet (Declare -> P/Invoke is a
     // later phase), so this is always 0, same as the interpreter.

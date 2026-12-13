@@ -113,9 +113,10 @@ twips, 색상은 OLE 정수 — 변환은 래퍼가 한다).
 ./run-conformance.sh
 ```
 
-- 적합성 166/166 (언어 코어 + 오류 처리/파일/클래스/DotNet +
-  인터프리터 스펙 이식 1차: Operator 99행 + BuiltInFunctions 110행을
-  묶은 Phase3 58케이스). 스펙 522행 대비 커버리지는
+- 적합성 254/254 (언어 코어 + 오류 처리/파일/클래스/DotNet +
+  인터프리터 스펙 이식 1차 Phase3 58케이스(Operator 99행 +
+  BuiltInFunctions 110행 묶음) + 2차 Phase4 88케이스(언어·.NET
+  나머지 행 + Null 산술 전파/오류 94)). 스펙 522행 대비 커버리지는
   `CONFORMANCE-COVERAGE.md` 참조.
 - 샘플 10/10 헤드리스 동작 (폼 코드는 `VBControl` 스텁 위에서 실행).
 - WinFormsCheck 26/26: 샘플 .frm 11개 + 합성 폼의 파싱→직렬화→재파싱
