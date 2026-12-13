@@ -2478,5 +2478,170 @@ static string FindDotnetForTest()
 }
 
 
+// ---- Add Reference dialog stabilization (2026-12-13) -------------------
+// Staged dialog state: open -> check -> switch tabs / filter ->
+// reopen -> verify; OK applies atomically, Cancel discards; added
+// controls land in the toolbox Custom group and persist.
+
+Check("reference dialog: .NET+OCX staged, cancel discards, OK applies, reopen shows setup", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "DlgTest");
+        File.Copy(acmeDll, Path.Combine(dir, "AcmeControls.dll"));
+
+        // Open, browse .NET (controls pre-checked), browse OCX,
+        // switch tabs: staged state is the source of truth.
+        var state = new ReferenceDialogState(session);
+        state.StageDotNetAssembly(Path.Combine(dir, "AcmeControls.dll"));
+        Assert(state.IsDotNetControlChecked("Acme.Controls.Gauge"),
+            "new assembly pre-checks its controls");
+        state.SelectedTabIndex = 1; // COM / OCX tab
+        state.SetBrowsedOcx(Path.Combine(dir, "MSFLXGRD.OCX"));
+        state.OcxName = "MSFlexGrid";
+        Assert(state.StageBrowsedOcx(), "OCX staged");
+        state.SelectedTabIndex = 2; // Current
+        Assert(state.References.Count == 2 &&
+               state.IsDotNetControlChecked("Acme.Controls.Gauge"),
+            "checks survive tab switches");
+        Assert(session.Project.References.Count == 0 &&
+               session.CustomPaletteItems().Count == 0,
+            "project untouched before OK (Cancel discards)");
+
+        // OK: apply; toolbox Custom group gains both entries.
+        state.Apply();
+        var palette = session.CustomPaletteItems();
+        Assert(palette.Any(i => i.IsCustom &&
+                   i.DisplayName == "Gauge") &&
+               palette.Any(i => i.IsOcx &&
+                   i.DisplayName == "MSFlexGrid"),
+            "applied controls in toolbox Custom group");
+
+        // Persist + restart: palette rebuilt from .vbp alone.
+        session.SaveAll();
+        var reopened = ProjectSession.Open(
+            Path.Combine(dir, "DlgTest.vbp"));
+        Assert(reopened.CustomPaletteItems().Count == 2,
+            "toolbox entries persist across restart");
+
+        // Reopen dialog: fields pre-filled, checks reflect reality.
+        var again = new ReferenceDialogState(reopened);
+        Assert(again.NetCatalog is not null &&
+               again.IsDotNetControlChecked("Acme.Controls.Gauge"),
+            "reopen shows configured .NET assembly + checked control");
+        Assert(again.OcxName == "MSFlexGrid" &&
+               again.OcxPath is not null &&
+               again.OcxPath.Contains("MSFLXGRD"),
+            "reopen shows configured OCX, not blank fields");
+        Assert(!again.IsDirty, "fresh dialog state is clean");
+
+        // Uncheck + remove staged, then Cancel (drop the model):
+        again.SetDotNetControlChecked("Acme.Controls.Gauge", false);
+        var ocxIndex = again.References
+            .Select((r, i) => (r, i))
+            .First(x => x.r.Kind == ReferenceKind.OcxControl).i;
+        Assert(again.RemoveReferenceAt(ocxIndex), "OCX removal staged");
+        Assert(again.IsDirty &&
+               reopened.CustomPaletteItems().Count == 2,
+            "staged removal does not touch project before OK");
+
+        // Same edits applied: toolbox entries disappear.
+        again.Apply();
+        Assert(reopened.CustomPaletteItems().Count == 0,
+            "applied uncheck/removal empties Custom group");
+        Assert(reopened.Project.References.Count == 1,
+            ".NET reference itself remains (only control unchecked)");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("reference dialog: registered COM check/filter/reopen/remove loop", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "RegDlg");
+        var control = new RegisteredComComponent(
+            "Microsoft Windows Common Controls 6.0",
+            "{7988AC26-EC85-101C-9E65-00AA0044170B}",
+            "MSComctlLib.TreeView",
+            "{831FDD16-0C5C-11D2-A9FC-0000F8754DA1}", "2.0",
+            @"C:\Windows\SysWOW64\MSCOMCTL.OCX",
+            IsControl: true, Is32Bit: true, Is64Bit: false);
+        var library = new RegisteredComComponent(
+            "OLE Automation", null, null,
+            "{00020430-0000-0000-C000-000000000046}", "2.0",
+            @"C:\Windows\System32\stdole2.tlb",
+            IsControl: false, Is32Bit: false, Is64Bit: true);
+
+        var state = new ReferenceDialogState(session);
+        Assert(!state.IsRegisteredComChecked(control),
+            "not checked initially");
+        state.SetRegisteredComChecked(control, true);
+        state.SetRegisteredComChecked(library, true);
+        // Search/filter rebuilds and tab switches keep the checks.
+        state.ComSearch = "common";
+        state.ComControlsOnly = true;
+        state.SelectedTabIndex = 0;
+        state.SelectedTabIndex = 1;
+        Assert(state.IsRegisteredComChecked(control) &&
+               state.IsRegisteredComChecked(library),
+            "checks survive filter + tab switches");
+        Assert(session.Project.References.Count == 0,
+            "nothing applied before OK");
+        state.Apply();
+        Assert(session.CustomPaletteItems().Any(
+                   i => i.IsOcx && i.DisplayName.Contains("MSCOMCTL")),
+            "registered OCX in toolbox Custom group after OK");
+        Assert(session.Project.References.Count == 2,
+            "control + library references applied");
+
+        session.SaveAll();
+        var reopened = ProjectSession.Open(
+            Path.Combine(dir, "RegDlg.vbp"));
+        var again = new ReferenceDialogState(reopened);
+        Assert(again.IsRegisteredComChecked(control) &&
+               again.IsRegisteredComChecked(library),
+            "reopen pre-checks configured OCX/library");
+        Assert(again.OcxPath is not null &&
+               again.OcxPath.Contains("MSCOMCTL"),
+            "reopen OCX fields show configured control");
+
+        // Uncheck the OCX and apply: reference + toolbox entry go.
+        again.SetRegisteredComChecked(control, false);
+        Assert(!again.IsRegisteredComChecked(control),
+            "uncheck sticks in staged state (no reset)");
+        again.Apply();
+        Assert(reopened.Project.References.Count == 1 &&
+               reopened.CustomPaletteItems().Count == 0,
+            "applied uncheck removes reference and toolbox entry");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Check("reference dialog: apply validates before mutating (atomic)", () =>
+{
+    var dir = NewTempDir();
+    try
+    {
+        var session = ProjectSession.CreateNew(dir, "AtomicTest");
+        var dllCopy = Path.Combine(dir, "AcmeControls.dll");
+        File.Copy(acmeDll, dllCopy);
+        var state = new ReferenceDialogState(session);
+        state.StageDotNetAssembly(dllCopy);
+        state.SetBrowsedOcx(Path.Combine(dir, "MSFLXGRD.OCX"));
+        state.StageBrowsedOcx();
+        File.Delete(dllCopy); // assembly vanishes before OK
+        AssertThrows<InvalidDataException>(() => state.Apply(),
+            "apply rejects vanished assembly");
+        Assert(session.Project.References.Count == 0 &&
+               session.Project.ToolboxControls.Count == 0,
+            "failed apply leaves project completely untouched");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;

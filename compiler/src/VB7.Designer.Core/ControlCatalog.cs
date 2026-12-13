@@ -145,6 +145,32 @@ public static class ControlCatalog
         new PaletteItem("VB7.FontDialog", "FontDialog", DialogsGroup, "FontDialog", 480, 480),
     };
 
+    /// <summary>Toolbox group display order. Custom comes right
+    /// after Standard: controls added through Add Reference must be
+    /// visible without scrolling past Additional/.NET/Dialogs
+    /// (2026-12-13 user test: added OCX seemed not to appear).</summary>
+    public static IReadOnlyList<string> PaletteGroupOrder { get; } =
+        new[]
+        {
+            StandardGroup, CustomGroup, AdditionalGroup, NetGroup,
+            DialogsGroup,
+        };
+
+    /// <summary>Built-in palette + custom entries, in group display
+    /// order (stable within a group).</summary>
+    public static IReadOnlyList<PaletteItem> OrderedPaletteItems(
+        IReadOnlyList<PaletteItem> customItems) =>
+        Palette.Concat(customItems)
+            .OrderBy(p =>
+            {
+                var index = PaletteGroupOrder
+                    .Select((g, i) => (g, i))
+                    .FirstOrDefault(x => x.g == p.Group).i;
+                return PaletteGroupOrder.Contains(p.Group)
+                    ? index : PaletteGroupOrder.Count;
+            })
+            .ToList();
+
     public static PaletteItem? FindPaletteItem(string typeName) =>
         Palette.FirstOrDefault(p =>
             p.TypeName.Equals(typeName, StringComparison.OrdinalIgnoreCase) ||

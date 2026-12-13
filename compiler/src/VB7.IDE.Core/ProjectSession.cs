@@ -580,12 +580,7 @@ public sealed class ProjectSession
     {
         var candidate = component.ToProjectReference();
         return Project.References.Any(r =>
-            r.Identity == candidate.Identity ||
-            (component.TypeLibGuid is not null &&
-             r.Guid is not null &&
-             r.Guid.Equals(component.TypeLibGuid,
-                 StringComparison.OrdinalIgnoreCase) &&
-             r.Kind == candidate.Kind));
+            ReferenceDialogState.SameReference(r, candidate));
     }
 
     public bool RemoveReference(ProjectReference reference)
@@ -692,6 +687,29 @@ public sealed class ProjectSession
                      r.Kind == ReferenceKind.OcxControl))
             items.Add(PaletteItem.ForOcx(reference.Name));
         return items;
+    }
+
+    /// <summary>How a browsed reference path is stored in the .vbp
+    /// (relative when in/near the project tree). Used by the Add
+    /// Reference dialog's staged state so staged and applied paths
+    /// agree.</summary>
+    public string StoredReferencePath(string path) =>
+        MakeRelative(path);
+
+    /// <summary>Atomically replace the reference + toolbox lists
+    /// (Add Reference dialog OK). The dialog stages and validates
+    /// first (ReferenceDialogState.Apply); this swap is the only
+    /// mutation, so Cancel truly leaves the project untouched.</summary>
+    public void ReplaceReferences(
+        IReadOnlyList<ProjectReference> references,
+        IReadOnlyList<ToolboxControlEntry> toolboxControls)
+    {
+        Project.References.Clear();
+        Project.References.AddRange(references);
+        Project.ToolboxControls.Clear();
+        Project.ToolboxControls.AddRange(toolboxControls);
+        SyncCustomControls();
+        RaiseChanged();
     }
 
     /// <summary>Push current custom-control descriptors into every

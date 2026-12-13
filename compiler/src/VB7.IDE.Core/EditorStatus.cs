@@ -4,7 +4,8 @@ namespace VB7.Ide;
 
 // ---------------------------------------------------------------------
 // Editor status-bar model (2026-12-13): the VS Code-style segments
-// on the right of the IDE status bar — Ln/Col (+ selection size),
+// on the document-area status bar under the Form/Code tabs (moved
+// out of the IDE-global bar the same day) — Ln/Col (+ selection),
 // Insert/Overwrite, line endings, encoding, language. Pure text
 // math here so it is headless-tested; MainForm only renders it.
 //

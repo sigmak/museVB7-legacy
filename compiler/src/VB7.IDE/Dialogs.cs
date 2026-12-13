@@ -903,43 +903,47 @@ internal static class GoToLineDialog
 }
 
 /// <summary>
-/// Add Reference dialog (external DLL/OCX, 2026-12-13), VB6/Delphi
-/// style with three tabs:
+/// Add Reference dialog (external DLL/OCX, 2026-12-13; stabilized
+/// same day), VB6/Delphi style with three tabs:
 ///   .NET      browse a .dll, see its assembly name/version/types,
-///             check WinForms controls to add to the toolbox Custom
-///             group, Add Reference applies immediately.
+///             check WinForms controls for the toolbox Custom group.
 ///   COM / OCX registered components from the Windows registry
 ///             (HKCR CLSID/TypeLib, 32-bit WOW6432Node + 64-bit
 ///             views, searchable, VB6 Components-dialog style) with
-///             checkboxes, plus browse-an-.ocx/.dll/.tlb as before.
-///             OCX controls get a toolbox entry and render/compile
-///             as placeholders (real AxHost hosting is not
-///             implemented yet — the tab says so).
-///   Current   the project's references with remove.
-/// Changes apply through ProjectSession immediately (project dirty
-/// until Save), like Add Form/Module/Class.
+///             checkboxes, plus browse-an-.ocx/.dll/.tlb. OCX
+///             controls get a toolbox entry and render/compile as
+///             placeholders (real AxHost hosting is not implemented
+///             yet — the tab says so).
+///   Current   the staged references with remove.
+///
+/// All state lives in ReferenceDialogState (IDE.Core), staged:
+/// tabs render from it and edits write into it, so switching tabs
+/// or rebuilding a list (search/filter) never loses checks, and
+/// reopening shows the project's current setup pre-filled. OK
+/// applies atomically; Cancel leaves the project untouched.
 /// </summary>
 internal sealed class AddReferenceDialog : Form
 {
     private readonly ProjectSession _project;
+    private readonly ReferenceDialogState _state;
     private readonly Label _netInfo;
     private readonly CheckedListBox _netControls;
     private readonly TextBox _ocxName;
+    private readonly Label _ocxPathLabel;
     private readonly TextBox _comSearch;
     private readonly CheckedListBox _comList;
     private readonly CheckBox _comControlsOnly;
     private readonly Label _comStatus;
     private readonly ListBox _current;
-    private string? _netPath;
-    private AssemblyCatalogInfo? _netCatalog;
-    private string? _ocxPath;
     private RegisteredComCatalog? _comCatalog;
     private IReadOnlyList<RegisteredComComponent> _comShown =
         Array.Empty<RegisteredComComponent>();
+    private bool _refreshing;
 
     public AddReferenceDialog(ProjectSession project)
     {
         _project = project;
+        _state = new ReferenceDialogState(project);
         Text = "Add Reference";
         Font = Theme.Ui;
         BackColor = Theme.Surface;
@@ -949,6 +953,15 @@ internal sealed class AddReferenceDialog : Form
         AutoScaleMode = AutoScaleMode.Dpi;
 
         var tabs = new TabControl { Dock = DockStyle.Fill, Font = Theme.Ui };
+        tabs.SelectedIndexChanged += (_, _) =>
+        {
+            _state.SelectedTabIndex = tabs.SelectedIndex;
+            // Re-render from staged state: nothing is rebuilt from
+            // the project, so in-dialog edits survive tab switches.
+            RefreshNetControls();
+            RefreshComList();
+            RefreshCurrent();
+        };
 
         // ---- .NET tab -------------------------------------------------
         var netPage = new TabPage(".NET");
@@ -956,15 +969,13 @@ internal sealed class AddReferenceDialog : Form
         netBrowse.Location = new Point(16, 14);
         netBrowse.Width = 120;
         netBrowse.Click += (_, _) => BrowseDotNet();
-        _netInfo = DialogHelpers.MakeLabel(
-            "Choose a .NET assembly (.dll). Its types become usable " +
-            "from VB6 code via DotNet.Call/New, and checked WinForms " +
-            "controls join the toolbox Custom group.");
+        _netInfo = DialogHelpers.MakeLabel("");
         _netInfo.Location = new Point(16, 56);
-        _netInfo.MaximumSize = new Size(500, 0);
+        _netInfo.MaximumSize = new Size(580, 0);
         _netInfo.AutoSize = true;
         var netListLabel = DialogHelpers.MakeLabel(
-            "WinForms controls in this assembly (check to add to toolbox):");
+            "WinForms controls in this assembly (checked = in the " +
+            "toolbox Custom group after OK):");
         netListLabel.Location = new Point(16, 108);
         _netControls = new CheckedListBox
         {
@@ -973,19 +984,30 @@ internal sealed class AddReferenceDialog : Form
             Font = Theme.Ui,
             CheckOnClick = true,
         };
-        var netAdd = DialogHelpers.MakeButton("Add Reference", primary: true);
-        netAdd.Location = new Point(16, 366);
-        netAdd.Width = 150;
-        netAdd.Click += (_, _) => AddDotNet();
+        _netControls.ItemCheck += (_, e) =>
+        {
+            if (_refreshing) return;
+            var fullType = (string)_netControls.Items[e.Index];
+            _state.SetDotNetControlChecked(
+                fullType, e.NewValue == CheckState.Checked);
+            RefreshCurrent();
+        };
+        var netHint = DialogHelpers.MakeLabel(
+            "Browsing stages the reference and pre-checks its " +
+            "controls. Nothing is applied until OK; Cancel " +
+            "discards every change in this dialog.");
+        netHint.Location = new Point(16, 366);
+        netHint.MaximumSize = new Size(580, 0);
+        netHint.AutoSize = true;
         netPage.Controls.AddRange(new Control[]
-            { netBrowse, _netInfo, netListLabel, _netControls, netAdd });
+            { netBrowse, _netInfo, netListLabel, _netControls, netHint });
 
         // ---- COM / OCX tab ---------------------------------------------
         var comPage = new TabPage("COM / OCX");
         var comLabel = DialogHelpers.MakeLabel(
             "Registered COM/OCX components on this PC (Windows " +
-            "registry, 32-bit + 64-bit). Check and add — no " +
-            "browsing needed:");
+            "registry, 32-bit + 64-bit). Checked = in the project " +
+            "after OK; unchecking removes it on OK:");
         comLabel.Location = new Point(16, 14);
         comLabel.MaximumSize = new Size(580, 0);
         comLabel.AutoSize = true;
@@ -995,17 +1017,26 @@ internal sealed class AddReferenceDialog : Form
             Width = 380,
             Font = Theme.Ui,
             PlaceholderText = "Search name, ProgID or path…",
+            Text = _state.ComSearch,
         };
-        _comSearch.TextChanged += (_, _) => RefreshComList();
+        _comSearch.TextChanged += (_, _) =>
+        {
+            _state.ComSearch = _comSearch.Text;
+            RefreshComList();
+        };
         _comControlsOnly = new CheckBox
         {
             Text = "Controls only",
             Location = new Point(408, 50),
             AutoSize = true,
             Font = Theme.Ui,
-            Checked = true,
+            Checked = _state.ComControlsOnly,
         };
-        _comControlsOnly.CheckedChanged += (_, _) => RefreshComList();
+        _comControlsOnly.CheckedChanged += (_, _) =>
+        {
+            _state.ComControlsOnly = _comControlsOnly.Checked;
+            RefreshComList();
+        };
         _comList = new CheckedListBox
         {
             Location = new Point(16, 80),
@@ -1013,48 +1044,59 @@ internal sealed class AddReferenceDialog : Form
             Font = Theme.Ui,
             CheckOnClick = true,
         };
+        _comList.ItemCheck += (_, e) =>
+        {
+            if (_refreshing) return;
+            _state.SetRegisteredComChecked(
+                _comShown[e.Index],
+                e.NewValue == CheckState.Checked);
+            RefreshCurrent();
+            UpdateComStatus();
+        };
         _comStatus = DialogHelpers.MakeLabel(
             "Reading the registry…");
         _comStatus.Location = new Point(16, 326);
         _comStatus.MaximumSize = new Size(580, 0);
         _comStatus.AutoSize = true;
-        var comAddSelected = DialogHelpers.MakeButton(
-            "Add Checked", primary: true);
-        comAddSelected.Location = new Point(16, 352);
-        comAddSelected.Width = 150;
-        comAddSelected.Click += (_, _) => AddCheckedCom();
         var comBrowseLabel = DialogHelpers.MakeLabel(
             "Or browse for a file that is not registered:");
-        comBrowseLabel.Location = new Point(16, 398);
+        comBrowseLabel.Location = new Point(16, 356);
         var comBrowse = DialogHelpers.MakeButton("Browse…");
-        comBrowse.Location = new Point(16, 422);
+        comBrowse.Location = new Point(16, 380);
         comBrowse.Width = 120;
         comBrowse.Click += (_, _) => BrowseOcx();
+        _ocxPathLabel = DialogHelpers.MakeLabel("");
+        _ocxPathLabel.Location = new Point(148, 356);
+        _ocxPathLabel.MaximumSize = new Size(448, 0);
+        _ocxPathLabel.AutoSize = true;
         var nameLabel = DialogHelpers.MakeLabel("Control / library name:");
-        nameLabel.Location = new Point(148, 398);
+        nameLabel.Location = new Point(148, 380);
         _ocxName = new TextBox
         {
-            Location = new Point(148, 422),
+            Location = new Point(148, 404),
             Width = 300,
             Font = Theme.Ui,
+            Text = _state.OcxName,
         };
+        _ocxName.TextChanged += (_, _) =>
+            _state.OcxName = _ocxName.Text;
         var comAdd = DialogHelpers.MakeButton("Add Reference");
-        comAdd.Location = new Point(460, 422);
+        comAdd.Location = new Point(460, 404);
         comAdd.Width = 136;
         comAdd.Click += (_, _) => AddOcx();
         var comInfo = DialogHelpers.MakeLabel(
-            "Added OCX controls join the toolbox Custom group. " +
+            "Added OCX controls join the toolbox Custom group on OK. " +
             "Note: real ActiveX hosting (AxHost) is not implemented " +
             "yet — OCX controls render and compile as labeled " +
             "placeholders; common properties/events work, " +
             "OCX-specific ones are reported as not mapped.");
-        comInfo.Location = new Point(16, 464);
+        comInfo.Location = new Point(16, 446);
         comInfo.MaximumSize = new Size(580, 0);
         comInfo.AutoSize = true;
         comPage.Controls.AddRange(new Control[]
         {
             comLabel, _comSearch, _comControlsOnly, _comList,
-            _comStatus, comAddSelected, comBrowseLabel, comBrowse,
+            _comStatus, comBrowseLabel, comBrowse, _ocxPathLabel,
             nameLabel, _ocxName, comAdd, comInfo,
         });
 
@@ -1070,17 +1112,43 @@ internal sealed class AddReferenceDialog : Form
         remove.Location = new Point(16, 446);
         remove.Width = 120;
         remove.Click += (_, _) => RemoveSelected();
-        currentPage.Controls.AddRange(new Control[] { _current, remove });
+        var currentHint = DialogHelpers.MakeLabel(
+            "Staged references. OK applies, Cancel discards.");
+        currentHint.Location = new Point(148, 452);
+        currentPage.Controls.AddRange(
+            new Control[] { _current, remove, currentHint });
 
         tabs.TabPages.AddRange(new[] { netPage, comPage, currentPage });
-        LoadRegisteredCom();
-        var close = DialogHelpers.MakeButton("Close", primary: true);
-        close.DialogResult = DialogResult.OK;
+        var ok = DialogHelpers.MakeButton("OK", primary: true);
+        ok.Click += (_, _) => ApplyAndClose();
+        var cancel = DialogHelpers.MakeButton("Cancel");
+        cancel.DialogResult = DialogResult.Cancel;
         Controls.Add(tabs);
-        Controls.Add(DialogHelpers.ButtonBar(close));
-        AcceptButton = close;
-        CancelButton = close;
+        Controls.Add(DialogHelpers.ButtonBar(ok, cancel));
+        AcceptButton = ok;
+        CancelButton = cancel;
+
+        RefreshNetControls();
+        RefreshOcxFields();
         RefreshCurrent();
+        LoadRegisteredCom();
+    }
+
+    private void ApplyAndClose()
+    {
+        try
+        {
+            _state.Apply();
+        }
+        catch (Exception ex) when (ex is InvalidDataException or
+                                       IOException)
+        {
+            MessageBox.Show(this, ex.Message, "Add Reference",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return; // stay open; project untouched
+        }
+        DialogResult = DialogResult.OK;
+        Close();
     }
 
     /// <summary>Enumerate registered COM/OCX components off the UI
@@ -1121,11 +1189,24 @@ internal sealed class AddReferenceDialog : Form
     {
         if (_comCatalog is null) return;
         _comShown = _comCatalog.Filter(
-            _comSearch.Text, _comControlsOnly.Checked);
-        _comList.Items.Clear();
-        foreach (var component in _comShown)
-            _comList.Items.Add(component.DisplayText,
-                _project.IsRegisteredComAdded(component));
+            _state.ComSearch, _state.ComControlsOnly);
+        _refreshing = true;
+        try
+        {
+            _comList.Items.Clear();
+            foreach (var component in _comShown)
+                _comList.Items.Add(component.DisplayText,
+                    _state.IsRegisteredComChecked(component));
+        }
+        finally { _refreshing = false; }
+        UpdateComStatus();
+    }
+
+    private void UpdateComStatus()
+    {
+        if (_comCatalog is null) return;
+        var staged = _comCatalog.Components.Count(
+            _state.IsRegisteredComChecked);
         _comStatus.Text =
             $"{_comShown.Count} of {_comCatalog.Components.Count} " +
             "registered component(s)" +
@@ -1134,38 +1215,39 @@ internal sealed class AddReferenceDialog : Form
                   "(no server file, or .NET COM-visible — use " +
                   "the .NET tab)"
                 : "") +
-            ". Already-added ones are pre-checked.";
+            $". {staged} checked (applied on OK).";
     }
 
-    private void AddCheckedCom()
+    private void RefreshNetControls()
     {
-        if (_comCatalog is null)
+        var catalog = _state.NetCatalog;
+        _netInfo.Text = catalog is null
+            ? "Choose a .NET assembly (.dll). Its types become " +
+              "usable from VB6 code via DotNet.Call/New, and " +
+              "checked WinForms controls join the toolbox Custom " +
+              "group."
+            : $"{catalog.AssemblyName}  {catalog.Version}\n" +
+              $"{_state.NetPath}\n" +
+              $"{catalog.Types.Count} public type(s), " +
+              $"{catalog.ControlTypes.Count} designable control(s).";
+        _refreshing = true;
+        try
         {
-            MessageBox.Show(this,
-                "The registered list is still loading.",
-                "Add Reference", MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-            return;
+            _netControls.Items.Clear();
+            if (catalog is not null)
+                foreach (var type in catalog.ControlTypes)
+                    _netControls.Items.Add(type.FullName,
+                        _state.IsDotNetControlChecked(type.FullName));
         }
-        var added = new List<string>();
-        for (var i = 0; i < _comList.Items.Count; i++)
-        {
-            if (!_comList.GetItemChecked(i)) continue;
-            var component = _comShown[i];
-            if (_project.IsRegisteredComAdded(component)) continue;
-            _project.AddRegisteredCom(component);
-            added.Add(component.Name);
-        }
-        RefreshCurrent();
-        RefreshComList();
-        MessageBox.Show(this,
-            added.Count == 0
-                ? "Nothing new checked. Check a component first " +
-                  "(pre-checked ones are already in the project)."
-                : $"Added: {string.Join(", ", added)}. " +
-                  "Controls are in the toolbox Custom group.",
-            "Add Reference", MessageBoxButtons.OK,
-            MessageBoxIcon.Information);
+        finally { _refreshing = false; }
+    }
+
+    private void RefreshOcxFields()
+    {
+        _ocxPathLabel.Text = _state.OcxPath is null
+            ? "" : _state.OcxPath;
+        if (_ocxName.Text != _state.OcxName)
+            _ocxName.Text = _state.OcxName;
     }
 
     private void BrowseDotNet()
@@ -1178,8 +1260,7 @@ internal sealed class AddReferenceDialog : Form
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         try
         {
-            _netCatalog = AssemblyCatalog.Read(dialog.FileName);
-            _netPath = dialog.FileName;
+            _state.StageDotNetAssembly(dialog.FileName);
         }
         catch (Exception ex) when (ex is InvalidDataException or
                                        IOException)
@@ -1188,51 +1269,8 @@ internal sealed class AddReferenceDialog : Form
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        _netInfo.Text =
-            $"{_netCatalog.AssemblyName}  {_netCatalog.Version}\n" +
-            $"{dialog.FileName}\n" +
-            $"{_netCatalog.Types.Count} public type(s), " +
-            $"{_netCatalog.ControlTypes.Count} designable control(s).";
-        _netControls.Items.Clear();
-        foreach (var type in _netCatalog.ControlTypes)
-            _netControls.Items.Add(type.FullName,
-                _project.IsToolboxControlChosen(
-                    dialog.FileName, type.FullName));
-    }
-
-    private void AddDotNet()
-    {
-        if (_netPath is null || _netCatalog is null)
-        {
-            MessageBox.Show(this, "Browse for a .NET assembly first.",
-                "Add Reference", MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-            return;
-        }
-        try
-        {
-            var reference = _project.AddDotNetReference(_netPath);
-            var storedPath = reference.Path;
-            for (var i = 0; i < _netControls.Items.Count; i++)
-            {
-                var fullType = (string)_netControls.Items[i];
-                _project.SetToolboxControl(
-                    new ToolboxControlEntry(storedPath, fullType),
-                    _netControls.GetItemChecked(i));
-            }
-            RefreshCurrent();
-            MessageBox.Show(this,
-                $"Reference added: {reference.Name}. " +
-                "Checked controls are in the toolbox Custom group.",
-                "Add Reference", MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-        }
-        catch (Exception ex) when (ex is InvalidDataException or
-                                       IOException)
-        {
-            MessageBox.Show(this, ex.Message, "Add Reference",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
+        RefreshNetControls();
+        RefreshCurrent();
     }
 
     private void BrowseOcx()
@@ -1244,25 +1282,24 @@ internal sealed class AddReferenceDialog : Form
             Title = "Add COM / OCX reference",
         };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        _ocxPath = dialog.FileName;
-        if (_ocxName.Text.Trim().Length == 0)
-            _ocxName.Text = ProjectReference.FileStem(dialog.FileName);
+        _state.SetBrowsedOcx(dialog.FileName);
+        RefreshOcxFields();
     }
 
     private void AddOcx()
     {
-        if (_ocxPath is null)
+        _state.OcxName = _ocxName.Text;
+        if (!_state.StageBrowsedOcx())
         {
             MessageBox.Show(this, "Browse for an OCX/COM file first.",
                 "Add Reference", MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
             return;
         }
-        var reference = _project.AddOcxReference(_ocxPath, _ocxName.Text);
         RefreshCurrent();
         MessageBox.Show(this,
-            $"OCX reference added: {reference.Name}. " +
-            "It is in the toolbox Custom group as a placeholder.",
+            "Staged. It joins the toolbox Custom group when you " +
+            "click OK (Cancel discards it).",
             "Add Reference", MessageBoxButtons.OK,
             MessageBoxIcon.Information);
     }
@@ -1270,7 +1307,7 @@ internal sealed class AddReferenceDialog : Form
     private void RefreshCurrent()
     {
         _current.Items.Clear();
-        foreach (var reference in _project.Project.References)
+        foreach (var reference in _state.References)
         {
             var exists = reference.FileExists(_project.ProjectDirectory);
             _current.Items.Add(
@@ -1283,10 +1320,9 @@ internal sealed class AddReferenceDialog : Form
 
     private void RemoveSelected()
     {
-        var index = _current.SelectedIndex;
-        if (index < 0 ||
-            index >= _project.Project.References.Count) return;
-        _project.RemoveReference(_project.Project.References[index]);
+        if (!_state.RemoveReferenceAt(_current.SelectedIndex)) return;
         RefreshCurrent();
+        RefreshNetControls();
+        RefreshComList();
     }
 }

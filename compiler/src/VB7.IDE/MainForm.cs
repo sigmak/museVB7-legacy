@@ -19,7 +19,11 @@ namespace VB7.Ide;
 //           the palette is enabled while a Design tab is active and
 //           shows a hint otherwise — hiding it outside Design view
 //           made it undiscoverable in the first Windows user test.
-//   Bottom  Output + Error List (double-click an error to jump)
+//   Center bottom  Document status bar (document name, Ln/Col,
+//           Insert/Overwrite, CRLF/LF, encoding — belongs to the
+//           Form/Code tab area, not the whole IDE)
+//   Bottom  Output + Error List (double-click an error to jump),
+//           then the IDE status bar (build/message + Git only)
 //
 // All project/build logic lives in VB7.IDE.Core (ProjectSession,
 // BuildService, …); this form is view + gestures only. Build/Make/
@@ -58,14 +62,19 @@ internal sealed class MainForm : Form
     private readonly TabControl _outputTabs = new();
     private readonly TextBox _output = new();
     private readonly ListView _errors = new();
+    // IDE-global status bar (bottom of the whole window): message
+    // + Git. Document segments live in the document-area status
+    // bar under the Form/Code tabs (2026-12-13 user test: mixing
+    // them into the IDE bar made them hard to attribute).
     private readonly ToolStripStatusLabel _status = new();
     private readonly ToolStripStatusLabel _gitStatus = new();
+    private readonly ToolStripStatusLabel _docNameStatus = new();
     private readonly ToolStripStatusLabel _caretStatus = new();
     private readonly ToolStripStatusLabel _insertStatus = new();
     private readonly ToolStripStatusLabel _eolStatus = new();
     private readonly ToolStripStatusLabel _encodingStatus = new();
     private readonly ToolStripStatusLabel _languageStatus = new();
-    private StatusStrip? _statusStrip;
+    private StatusStrip? _docStatusStrip;
     /// <summary>Insert/Overwrite is one editor-wide mode, mirrored
     /// into every document's CodeEditor.</summary>
     private bool _overwriteMode;
@@ -131,7 +140,6 @@ internal sealed class MainForm : Form
             BackColor = Theme.Surface,
             Font = Theme.UiSmall,
         };
-        _statusStrip = statusStrip;
         _status.Spring = true;
         _status.TextAlign = ContentAlignment.MiddleLeft;
         statusStrip.Items.Add(_status);
@@ -139,29 +147,43 @@ internal sealed class MainForm : Form
             "Source control: branch and changed-file count " +
             "(Source Control menu)";
         statusStrip.Items.Add(_gitStatus);
-        // VS Code-style editor segments, right side: caret,
-        // insert mode, line endings, encoding, language. The
-        // encoding / line-ending / insert segments are clickable
-        // (convert / toggle), like VS Code.
+
+        // Document-area status bar, docked under the Form/Code
+        // tabs (added to centerHost below): document name on the
+        // left, then VS Code-style segments — caret, insert mode,
+        // line endings, encoding, language. The encoding /
+        // line-ending / insert segments are clickable (convert /
+        // toggle), like VS Code.
+        var docStatusStrip = new StatusStrip
+        {
+            BackColor = Theme.Surface,
+            Font = Theme.UiSmall,
+            SizingGrip = false,
+        };
+        _docStatusStrip = docStatusStrip;
+        _docNameStatus.Spring = true;
+        _docNameStatus.TextAlign = ContentAlignment.MiddleLeft;
+        _docNameStatus.ToolTipText = "Active document";
+        docStatusStrip.Items.Add(_docNameStatus);
         _caretStatus.ToolTipText = "Caret line and column";
-        statusStrip.Items.Add(_caretStatus);
+        docStatusStrip.Items.Add(_caretStatus);
         _insertStatus.ToolTipText =
             "Insert/Overwrite typing mode (Insert key, or click)";
         _insertStatus.Click += (_, _) =>
             SetOverwriteMode(!_overwriteMode);
-        statusStrip.Items.Add(_insertStatus);
+        docStatusStrip.Items.Add(_insertStatus);
         _eolStatus.ToolTipText =
             "Line endings of this file (click to convert; " +
             "preserved on save)";
         _eolStatus.Click += (_, _) => ShowLineEndingMenu();
-        statusStrip.Items.Add(_eolStatus);
+        docStatusStrip.Items.Add(_eolStatus);
         _encodingStatus.ToolTipText =
             "Encoding of this file (click to convert; " +
             "preserved on save)";
         _encodingStatus.Click += (_, _) => ShowEncodingMenu();
-        statusStrip.Items.Add(_encodingStatus);
+        docStatusStrip.Items.Add(_encodingStatus);
         _languageStatus.ToolTipText = "Language mode";
-        statusStrip.Items.Add(_languageStatus);
+        docStatusStrip.Items.Add(_languageStatus);
 
         // Left: Project Explorer.
         var leftPanel = new Panel
@@ -264,6 +286,11 @@ internal sealed class MainForm : Form
         _emptyHint.Controls.Add(_emptyHintText);
         centerHost.Controls.Add(_docs);
         centerHost.Controls.Add(_emptyHint);
+        // Last added docks outermost: the document status bar
+        // reserves the bottom of the tab area, tabs/hint fill the
+        // rest. Explorer/toolbox/inspector docking is untouched.
+        docStatusStrip.Dock = DockStyle.Bottom;
+        centerHost.Controls.Add(docStatusStrip);
 
         // Bottom: Output / Error List.
         _outputPanel.Dock = DockStyle.Bottom;
@@ -868,8 +895,11 @@ internal sealed class MainForm : Form
             return;
         }
         using var dialog = new AddReferenceDialog(_project);
-        dialog.ShowDialog(this);
+        var applied = dialog.ShowDialog(this) == DialogResult.OK;
         RefreshAll();
+        // Show the user where the added controls landed.
+        if (applied && _project.CustomPaletteItems().Count > 0)
+            _palette.ScrollToCustomGroup();
     }
 
     private void FlushAllViews()
@@ -1746,16 +1776,18 @@ internal sealed class MainForm : Form
         UpdateStatusBar();
     }
 
-    /// <summary>Right-side status segments (VS Code style):
-    /// Ln/Col + selection, Insert/Overwrite, line endings,
-    /// encoding, language — plus the design-tab selection summary
-    /// in the caret segment. Encoding/line endings describe the
-    /// file and show on both tabs; caret/insert/language are
-    /// code-only. Git segment is refreshed separately.</summary>
+    /// <summary>Document-area status bar segments (VS Code style,
+    /// under the Form/Code tabs): document name, Ln/Col +
+    /// selection, Insert/Overwrite, line endings, encoding,
+    /// language — plus the design-tab selection summary in the
+    /// caret segment. Encoding/line endings describe the file and
+    /// show on both tabs; caret/insert/language are code-only.
+    /// The IDE-global bar (message + Git) is refreshed separately.</summary>
     private void UpdateStatusBar()
     {
         if (_activeView is null)
         {
+            _docNameStatus.Text = "No document";
             _caretStatus.Text = "";
             _insertStatus.Text = "";
             _eolStatus.Text = "";
@@ -1763,6 +1795,12 @@ internal sealed class MainForm : Form
             _languageStatus.Text = "";
             return;
         }
+        _docNameStatus.Text =
+            _activeView.Document.Item.RelativePath +
+            (_activeView.IsForm
+                ? _activeView.IsDesignActive
+                    ? "  [Design]" : "  [Code]"
+                : "");
         var format = _activeView.Document.Format;
         _eolStatus.Text = format.LineEndingLabel;
         _encodingStatus.Text = format.EncodingLabel;
@@ -1800,7 +1838,7 @@ internal sealed class MainForm : Form
 
     private void ShowEncodingMenu()
     {
-        if (_activeView is null || _statusStrip is null) return;
+        if (_activeView is null || _docStatusStrip is null) return;
         var current = _activeView.Document.Format.Encoding;
         var menu = new ContextMenuStrip { Font = Theme.Ui };
         foreach (var kind in new[]
@@ -1818,7 +1856,7 @@ internal sealed class MainForm : Form
             item.Click += (_, _) => ConvertEncoding(kind);
             menu.Items.Add(item);
         }
-        menu.Show(_statusStrip, new Point(
+        menu.Show(_docStatusStrip, new Point(
             _encodingStatus.Bounds.Left, 0),
             ToolStripDropDownDirection.AboveLeft);
     }
@@ -1851,7 +1889,7 @@ internal sealed class MainForm : Form
 
     private void ShowLineEndingMenu()
     {
-        if (_activeView is null || _statusStrip is null) return;
+        if (_activeView is null || _docStatusStrip is null) return;
         var current = _activeView.Document.Format.LineEnding;
         var menu = new ContextMenuStrip { Font = Theme.Ui };
         foreach (var (kind, label) in new[]
@@ -1877,7 +1915,7 @@ internal sealed class MainForm : Form
             };
             menu.Items.Add(item);
         }
-        menu.Show(_statusStrip, new Point(
+        menu.Show(_docStatusStrip, new Point(
             _eolStatus.Bounds.Left, 0),
             ToolStripDropDownDirection.AboveLeft);
     }

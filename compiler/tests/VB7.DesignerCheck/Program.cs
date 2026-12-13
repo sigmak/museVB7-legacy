@@ -1649,6 +1649,39 @@ Check("dock/anchors .frm round-trip + WinForms codegen", () =>
 });
 
 
+
+Check("palette: Custom group right after Standard, entries kept", () =>
+{
+    var custom = new[]
+    {
+        PaletteItem.ForOcx("MSFlexGrid"),
+        new PaletteItem("VB7Ext.AcmeControls.Acme.Controls.Gauge",
+            "Gauge", ControlCatalog.CustomGroup, "Gauge", 2415, 1215,
+            "AcmeControls", "Acme.Controls.Gauge"),
+    };
+    var ordered = ControlCatalog.OrderedPaletteItems(custom);
+    var groups = ordered.Select(i => i.Group).Distinct().ToList();
+    Assert(groups.SequenceEqual(new[]
+        {
+            ControlCatalog.StandardGroup, ControlCatalog.CustomGroup,
+            ControlCatalog.AdditionalGroup, ControlCatalog.NetGroup,
+            ControlCatalog.DialogsGroup,
+        }),
+        "group order Standard, Custom, Additional, .NET, Dialogs: " +
+        string.Join(",", groups));
+    var customItems = ordered
+        .Where(i => i.Group == ControlCatalog.CustomGroup).ToList();
+    Assert(customItems.Count == 2 &&
+           customItems[0].DisplayName == "MSFlexGrid" &&
+           customItems[1].DisplayName == "Gauge",
+        "custom entries present in order");
+    Assert(ControlCatalog.OrderedPaletteItems(
+               Array.Empty<PaletteItem>()).Count ==
+           ControlCatalog.Palette.Count,
+        "no custom items: built-in palette unchanged");
+});
+
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");
