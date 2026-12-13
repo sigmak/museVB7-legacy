@@ -454,7 +454,13 @@ public sealed record CustomControlInfo(
     string? BaseTypeName = null,
     IReadOnlyList<string>? Interfaces = null,
     bool IsAbstract = false,
-    bool IsGeneric = false)
+    bool IsGeneric = false,
+    // ToolboxBitmapAttribute (own or inherited): manifest-resource
+    // name candidates for the toolbox icon, in preference order,
+    // or the image file of the (string) constructor. Null = the
+    // control declares no bitmap; the toolbox generates an icon.
+    IReadOnlyList<string>? ToolboxBitmapResources = null,
+    string? ToolboxBitmapFile = null)
 {
     public string ShortTypeName =>
         FullTypeName[(FullTypeName.LastIndexOf('.') + 1)..]

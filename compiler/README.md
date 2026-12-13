@@ -182,7 +182,7 @@ Set DataGrid1.DataSource = rs
   VB7.WinForms에 대해 컴파일, 타입 있는 속성/메서드/이벤트 연결,
   .frx 속성 가방/OleObjectBlob, PE 비트수 + win-x86/win-x64 결정,
   혼합 비트수 오류, 모델 없을 때 플레이스홀더+경고).
-- DesignerCheck 45/45: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+- DesignerCheck 55/55: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
@@ -193,7 +193,10 @@ Set DataGrid1.DataSource = rs
   인스펙터 행/저장/회색 처리, 세션 재배치, .frm 왕복+코드생성),
   도구상자 그룹 순서(Custom이 Standard 바로 아래),
   OCX 타입 라이브러리 모델 → Object Inspector 행/이벤트 서명/
-  핸들러 스텁.
+  핸들러 스텁, 도구상자 아이콘(전 기본 항목 글리프 대응, DPI
+  픽셀 크기, 커스텀/OCX 생성 타일 폴백, 검색 필터,
+  ToolboxBitmapAttribute 매니페스트 추출, OCX PE 아이콘/비트맵
+  리소스 추출).
 - 크기 (프레임워크 종속): exe(apphost+버전+기본 아이콘 리소스)
   198,144 bytes, Calculator dll 8,192 bytes,
   `VB7.Runtime.dll` 58,368 bytes, `VB7.WinForms.dll`
@@ -276,7 +279,13 @@ Set DataGrid1.DataSource = rs
   기본으로 항상 보인다 (View ▸ Toolbox, Ctrl+Alt+X로 토글).
   디자인 탭이 아닐 때는 팔레트가 비활성화되고 안내 문구가 뜬다.
   예전에는 디자인 탭에서만 패널이 보여서 도구상자가 없는 것처럼
-  보였다.
+  보였다. 모든 항목은 글자 앞에 자기 아이콘이 있다 (VB/델파이/C#
+  폼 디자이너처럼): 기본 컨트롤은 벡터 글리프를 DPI 픽셀 크기로
+  직접 그려 150%/200%에서도 선명하고, 참조로 불러온 .NET 컨트롤은
+  원래 `ToolboxBitmapAttribute` 비트맵을, OCX는 .ocx 안의
+  아이콘/비트맵 리소스를 추출해 보여준다. 원래 아이콘이 없으면
+  이름 이니셜 타일을 생성한다 (빈칸 없음). 상단 검색으로
+  이름/타입/그룹 필터링이 된다.
 - **출력 폴더**: 중간 산출물(생성 C#, 배포 publish 임시 프로젝트)은
   프로젝트 옆 `obj/`에, `bin/`에는 실행 파일만 남는다. 예전
   vb7c가 bin에 남긴 생성 .cs는 다음 빌드 때 정리된다 (손으로 쓴
