@@ -247,6 +247,21 @@ public class VbAxHost : AxHost, IVbControl
     /// only supported through the typed wrapper events.</summary>
     public event Action<int, object?[]>? OcxEventReceived;
 
+    /// <summary>Non-fatal OCX diagnostics (a design-time/.frm
+    /// property the control does not have, skipped instead of
+    /// failing activation). The designer routes this to the
+    /// Output log; Diagnostics keeps every line for inspection.</summary>
+    public event Action<string>? OcxDiagnostic;
+
+    private readonly List<string> _diagnostics = new();
+    public IReadOnlyList<string> Diagnostics => _diagnostics;
+
+    internal void ReportDiagnostic(string line)
+    {
+        _diagnostics.Add(line);
+        OcxDiagnostic?.Invoke(line);
+    }
+
     // ---- VB6 extender surface (twips / OLE colors) --------------------
 
     public new int Left
@@ -324,6 +339,25 @@ public class VbAxHost : AxHost, IVbControl
             Cursor = VbConvert.MousePointerToCursor(value);
             TrySetOcxProperty("MousePointer", value, VtI4);
         }
+    }
+
+    // Container extender properties (AxExtender.HostOnlyMembers):
+    // provided by the host, never dispatched to the OCX. Geometry
+    // above (twips), Name/Index/TabIndex/TabStop/Enabled/Visible/
+    // Tag/Parent come from Control; these complete the VB6 set so
+    // code access compiles and behaves like VB6.
+    public string ToolTipText { get; set; } = "";
+    public int HelpContextID { get; set; }
+    public bool WhatsThisHelpID { get; set; }
+    public int DragMode { get; set; }
+    public object? DragIcon { get; set; }
+
+    /// <summary>VB6 Container extender: the containing control.
+    /// Setting it reparents, as in VB6.</summary>
+    public new Control? Container
+    {
+        get => Parent;
+        set => Parent = value;
     }
 
     public void SetFocus() => Focus();
@@ -405,6 +439,10 @@ public class VbAxHost : AxHost, IVbControl
                             TrySetOcxProperty(action.Name,
                                 action.Value, action.VtHint);
                             break;
+                        case "trymember":
+                            TrySetMemberNow(action.Name,
+                                action.Value, action.VtHint);
+                            break;
                         case "blob":
                             LoadOcxBlob(action.Blob!);
                             break;
@@ -416,10 +454,27 @@ public class VbAxHost : AxHost, IVbControl
                             break;
                     }
                 }
-                catch (Exception ex) when (!action.Strict &&
+                catch (Exception ex) when (
                     ex is InvalidOperationException or COMException)
                 {
-                    // Extender no-op semantics for queued Try sets.
+                    // A property the OCX does not have (extender
+                    // name that slipped through, unknown .frm
+                    // property, stock property the control does
+                    // not dispatch) is log-and-skip: it must never
+                    // fail activation (fpSpread 'Height',
+                    // 2026-12-14). Non-strict Try sets keep their
+                    // no-op semantics; strict failures of any
+                    // other kind still surface.
+                    if (AxExtender.IsUnknownMemberFailure(
+                            (ex as COMException)?.ErrorCode,
+                            ex.Message))
+                        ReportDiagnostic(
+                            $"ActiveX: {DisplayName()} has no member " +
+                            $"'{action.Name}' — design-time value " +
+                            "skipped (extender/unknown property, " +
+                            "not an activation failure).");
+                    else if (action.Strict)
+                        throw;
                 }
             }
         }
@@ -633,11 +688,96 @@ public class VbAxHost : AxHost, IVbControl
     internal string DisplayName() =>
         OcxTypeName.Length > 0 ? OcxTypeName : "ActiveX control " + _clsid;
 
+    // ---- extender routing safety net -----------------------------------
+    // Every property path (designer, .frm, inspector, generated
+    // code, late-bound SetMember) funnels through the methods
+    // below. A container extender name is applied to / read from
+    // this host control here, so no caller can accidentally
+    // dispatch Height/Visible/TabIndex/... to the OCX, which
+    // correctly has no such member (DISP_E_UNKNOWNNAME).
+
+    internal bool TryApplyExtender(string name, object? value)
+    {
+        switch (name.ToLowerInvariant())
+        {
+            case "left": Left = VbAxConvert.ToInt32(value); return true;
+            case "top": Top = VbAxConvert.ToInt32(value); return true;
+            case "width": Width = VbAxConvert.ToInt32(value); return true;
+            case "height": Height = VbAxConvert.ToInt32(value); return true;
+            case "name": Name = VbAxConvert.ToStringValue(value); return true;
+            case "index": Index = VbAxConvert.ToInt32(value); return true;
+            case "tabindex":
+                TabIndex = VbAxConvert.ToInt32(value); return true;
+            case "tabstop":
+                TabStop = VbAxConvert.ToBoolean(value); return true;
+            case "enabled":
+                Enabled = VbAxConvert.ToBoolean(value); return true;
+            case "visible":
+                Visible = VbAxConvert.ToBoolean(value); return true;
+            case "tag": Tag = value; return true;
+            case "tooltiptext":
+                ToolTipText = VbAxConvert.ToStringValue(value);
+                return true;
+            case "helpcontextid":
+                HelpContextID = VbAxConvert.ToInt32(value); return true;
+            case "whatsthishelpid":
+                WhatsThisHelpID = VbAxConvert.ToBoolean(value);
+                return true;
+            case "dragmode":
+                DragMode = VbAxConvert.ToInt32(value); return true;
+            case "dragicon": DragIcon = value; return true;
+            case "container":
+            case "parent":
+                if (value is Control container) Parent = container;
+                return true;
+            case "dock":
+                base.Dock = (DockStyle)Math.Clamp(
+                    VbAxConvert.ToInt32(value), 0, 5);
+                return true;
+            case "anchor":
+            case "anchors":
+                return true; // layout applied by designer/codegen
+            default:
+                return false;
+        }
+    }
+
+    internal bool TryGetExtender(string name, out object? value)
+    {
+        value = name.ToLowerInvariant() switch
+        {
+            "left" => Left,
+            "top" => Top,
+            "width" => Width,
+            "height" => Height,
+            "name" => Name,
+            "index" => Index,
+            "tabindex" => TabIndex,
+            "tabstop" => TabStop,
+            "enabled" => Enabled,
+            "visible" => Visible,
+            "tag" => Tag,
+            "tooltiptext" => ToolTipText,
+            "helpcontextid" => HelpContextID,
+            "whatsthishelpid" => WhatsThisHelpID,
+            "dragmode" => DragMode,
+            "dragicon" => DragIcon,
+            "container" => Container,
+            "parent" => Parent,
+            _ => null,
+        };
+        return AxExtender.IsHostOnly(name);
+    }
+
     /// <summary>Property get by dispid (0 = resolve by name), with
-    /// optional index arguments for indexed properties.</summary>
+    /// optional index arguments for indexed properties. Extender
+    /// names read from the host, never the OCX.</summary>
     public object? GetOcxProperty(string name, int dispid = 0,
         object?[]? indexArgs = null)
     {
+        if ((indexArgs is null or { Length: 0 }) &&
+            TryGetExtender(name, out var extender))
+            return extender;
         if (!_ocxCreated && indexArgs is null or { Length: 0 })
         {
             // Read-back of a queued design-time set.
@@ -657,6 +797,9 @@ public class VbAxHost : AxHost, IVbControl
     public void SetOcxProperty(string name, int dispid, object? value,
         int vtHint = 0, object?[]? indexArgs = null)
     {
+        if ((indexArgs is null or { Length: 0 }) &&
+            TryApplyExtender(name, value))
+            return;
         if (!_ocxCreated)
         {
             _queue.Add(new QueuedOcxAction("put", name, dispid, value,
@@ -678,6 +821,9 @@ public class VbAxHost : AxHost, IVbControl
     public void SetOcxPropertyRef(string name, int dispid, object? value,
         int vtHint = 0, object?[]? indexArgs = null)
     {
+        if ((indexArgs is null or { Length: 0 }) &&
+            TryApplyExtender(name, value))
+            return;
         if (!_ocxCreated)
         {
             _queue.Add(new QueuedOcxAction("putref", name, dispid,
@@ -726,6 +872,7 @@ public class VbAxHost : AxHost, IVbControl
     /// created — that distinction is the runtime missing-OCX error.</summary>
     public void TrySetOcxProperty(string name, object? value, int vtHint)
     {
+        if (TryApplyExtender(name, value)) return;
         if (!_ocxCreated)
         {
             _queue.Add(new QueuedOcxAction("tryput", name, 0, value,
@@ -809,6 +956,42 @@ public class VbAxHost : AxHost, IVbControl
     public void SetMemberRef(string name, object? value,
         int vtHint = 0) =>
         SetOcxPropertyRef(name, 0, value, vtHint);
+
+    /// <summary>Design-time/.frm property application: extender
+    /// names go to the host, real members dispatch, and a member
+    /// the OCX does not have is logged (OcxDiagnostic) and
+    /// skipped — never an activation failure. Generated code for
+    /// unknown .frm properties and the designer use this; explicit
+    /// user-code SetMember stays strict (VB6 error 438).</summary>
+    public void TrySetMember(string name, object? value,
+        int vtHint = 0)
+    {
+        if (TryApplyExtender(name, value)) return;
+        if (AxExtender.IsPersistenceKey(name)) return;
+        if (!_ocxCreated)
+        {
+            _queue.Add(new QueuedOcxAction("trymember", name, 0,
+                value, vtHint, null, Strict: false));
+            return;
+        }
+        TrySetMemberNow(name, value, vtHint);
+    }
+
+    private void TrySetMemberNow(string name, object? value,
+        int vtHint)
+    {
+        if (TryApplyExtender(name, value)) return;
+        var dispatch = Dispatch; // creation failure stays clear
+        if (TryResolveDispId(dispatch, name, out var id) < 0)
+        {
+            ReportDiagnostic(
+                $"ActiveX: {DisplayName()} has no member '{name}' " +
+                "— design-time value skipped (extender/unknown " +
+                "property, not an activation failure).");
+            return;
+        }
+        SetOcxProperty(name, id, value, vtHint);
+    }
 
     public void SetMemberByDispId(int dispid, object? value,
         int vtHint = 0, bool byRef = false)

@@ -28,5 +28,7 @@
              Link="ActiveX\AxActivation.cs" />
     <Compile Include="..\VB7.Compiler.Core\ActiveX\ComBuffers.cs"
              Link="ActiveX\ComBuffers.cs" />
+    <Compile Include="..\VB7.Compiler.Core\ActiveX\AxExtender.cs"
+             Link="ActiveX\AxExtender.cs" />
   </ItemGroup>
 </Project>

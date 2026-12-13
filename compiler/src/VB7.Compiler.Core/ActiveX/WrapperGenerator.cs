@@ -32,11 +32,12 @@ namespace VB7.Compiler.ActiveX;
 //     indexed properties get get_/set_ plus a C# indexer when they
 //     are the default property; put+putref properties also get a
 //     set_<Name>Ref method (VB6 Let vs Set).
-//   * Extender members are skipped ONLY where the host truly
-//     provides VB6 semantics (geometry twips, Name/Index/Tab*,
-//     Enabled/Visible/Tag, OLE BackColor/ForeColor/MousePointer,
-//     Dock/Anchor). Everything else the OCX declares — DataSource,
-//     hWnd, Container, Parent, ToolTipText, ... — is generated.
+//   * Extender members (AxExtender.HostMembers: geometry twips,
+//     Name/Index/Tab*, Enabled/Visible/Tag, Container/Parent,
+//     ToolTipText, OLE BackColor/ForeColor/MousePointer,
+//     Dock/Anchor) are container-provided and never dispatched.
+//     Everything else the OCX declares — DataSource, hWnd, ... —
+//     is generated.
 //
 // Parent wiring: call GenerateTypes(library) ONCE per library used
 // (or GenerateLibrary), then Generate(library, coclass) per used
@@ -48,17 +49,15 @@ public static class AxWrapperGenerator
     public const string GeneratedNamespace = "VB7.ActiveX.Generated";
 
     /// <summary>Members the host provides with VB6 extender
-    /// semantics; the facade does not regenerate them. Deliberately
-    /// short: anything not listed here is generated from the type
-    /// library even when VB6 also treats it as an extender.</summary>
+    /// semantics (AxExtender is the single routing table); the
+    /// facade does not regenerate them, so code access like
+    /// fpSpread1.Height resolves to the host bounds in twips and
+    /// is never dispatched to the OCX (2026-12-14: Height forwarded
+    /// via IDispatch failed activation with DISP_E_UNKNOWNNAME).
+    /// Everything else the OCX declares — DataSource, hWnd,
+    /// ToolTipText is extender, ... — is generated.</summary>
     private static readonly HashSet<string> ExtenderMembers =
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            "Left", "Top", "Width", "Height", "Name", "Index",
-            "TabIndex", "TabStop", "Enabled", "Visible", "Tag",
-            "BackColor", "ForeColor", "MousePointer", "Dock",
-            "Anchor",
-        };
+        new(AxExtender.HostMembers, StringComparer.OrdinalIgnoreCase);
 
     public static bool IsExtenderMember(string name) =>
         ExtenderMembers.Contains(name);
