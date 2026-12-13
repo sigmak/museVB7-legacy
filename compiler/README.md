@@ -182,7 +182,7 @@ Set DataGrid1.DataSource = rs
   VB7.WinForms에 대해 컴파일, 타입 있는 속성/메서드/이벤트 연결,
   .frx 속성 가방/OleObjectBlob, PE 비트수 + win-x86/win-x64 결정,
   혼합 비트수 오류, 모델 없을 때 플레이스홀더+경고).
-- DesignerCheck 60/60: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
+- DesignerCheck 63/63: 샘플 .frm 11개를 디자이너 세션으로 열어 저장하면
   파일 바이트 단위 동일, 팔레트 추가(유일 이름)/이동·크기(그리드 스냅)/
   다중 선택·정렬/z-order/복제·삭제/실행 취소/이름 변경(코드 참조·핸들러
   동시 변경)/타입 있는 속성 편집, 편집한 샘플의 WinForms 재컴파일,
@@ -668,6 +668,16 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   UserMode=False, 전 속성 인스펙터 행(열거형 콤보, hidden/
   인덱스/읽기 전용은 이유와 함께 표시)을 지원하고, 디자인
   타임 값은 .frx 가방에 전 Variant 타입으로 저장된다.
+  속성 페이지/동사(DoVerb)를 닫으면 라이브 컨트롤의 전
+  타입 라이브러리 속성을 IDispatch로 되읽어 모델과 동기화한다
+  (2026-12-14): 스칼라/열거형/OLE 색상은 .frm 텍스트 줄,
+  Font는 BeginProperty 블록, Picture/배열은 .frx 블롭,
+  복잡한 상태는 OleObjectBlob(IPersistStream, 없으면
+  IPersistPropertyBag를 VB7 가방 블롭으로)으로 저장되어
+  저장·재열기·Make를 거쳐 유지된다. 동기화는 하나의 실행
+  취소 단계이고 문서를 dirty로 만들며 인스펙터가 새 값을
+  보여준다. 인덱스/읽기 전용/extender 속성은 건너뛰고,
+  속성별 읽기 실패는 진단으로 격리된다(나머지는 동기화).
   .NET 커스텀 컨트롤은 상속 포함 전체 표면(속성/이벤트 전체
   시그니처/메서드/필드, 실제 열거형 값, Browsable/Category/
   DefaultValue/TypeConverter/UITypeEditor 메타데이터)이

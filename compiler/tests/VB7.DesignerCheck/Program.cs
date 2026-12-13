@@ -2955,6 +2955,255 @@ Check("clipboard cut/copy/paste + lock through session", () =>
         "lock not persisted to .frm");
 });
 
+// ---- OCX property-page read-back sync (2026-12-14) -------------------
+//
+// Property pages / verbs edit the live control; the designer reads
+// the values back into the model (.frm lines, Font block, .frx
+// blobs) so they survive save/reopen/Make. Fake property source
+// here; DesignCanvas supplies the live IDispatch getter.
+
+static AxTypeLibrary SyncFixtureLibrary() => new("SpreadLib",
+    Bitness: AxBitness.X86,
+    Enums: new[]
+    {
+        new AxEnum("ScrollBarsSettings", new[]
+        {
+            new AxEnumMember("ScrollBarsNone", 0),
+            new AxEnumMember("ScrollBarsBoth", 3),
+        }),
+    },
+    CoClasses: new[]
+    {
+        new AxCoClass("fpSpread",
+            Guid.Parse("{DE52502E-F837-492B-AE14-A182531AFDF4}"),
+            Properties: new[]
+            {
+                new AxProperty("MaxCols", 1, AxType.Long),
+                new AxProperty("MaxRows", 2, AxType.Long),
+                new AxProperty("ScrollBars", 3,
+                    new AxType(AxVarType.Long,
+                        EnumName: "ScrollBarsSettings")),
+                new AxProperty("BackColor", -501,
+                    new AxType(AxVarType.UInt32, "OLE_COLOR")),
+                new AxProperty("AllowUserFormulas", 4,
+                    AxType.Boolean),
+                new AxProperty("Font", -512,
+                    new AxType(AxVarType.Dispatch, "IFontDisp")),
+                new AxProperty("Picture", 5,
+                    new AxType(AxVarType.Dispatch,
+                        "IPictureDisp")),
+                new AxProperty("ColWidths", 6,
+                    new AxType(AxVarType.Double, IsArray: true,
+                        ElementType: new AxType(
+                            AxVarType.Double))),
+                new AxProperty("TextMatrix", 7, AxType.String,
+                    IndexParameters: new[]
+                    {
+                        new AxParameter("Row", AxType.Long),
+                        new AxParameter("Col", AxType.Long),
+                    }),
+                new AxProperty("hWnd", 8, AxType.Long,
+                    CanPut: false),
+                new AxProperty("Height", 9, AxType.Long),
+                new AxProperty("Broken", 10, AxType.Long),
+                new AxProperty("DataSource", 11,
+                    new AxType(AxVarType.Dispatch, "IDataSource")),
+            }),
+    });
+
+Check("ocx sync: property-page edits read back into .frm/.frx",
+    () =>
+{
+    var library = SyncFixtureLibrary();
+    var session = DesignerSession.NewForm();
+    session.ActiveXTypeLibraries = new[] { library };
+    var spread = session.AddControl(
+        PaletteItem.ForOcx(library.Classes[0]),
+        left: 240, top: 240);
+    session.SetPropertyFromText(spread, "MaxCols", "5");
+    var saved = session.SaveToString();
+    Assert(!session.IsDirty || saved.Length > 0, "baseline");
+    // Pretend the baseline was saved: fresh session from text.
+    session = DesignerSession.FromSource(saved);
+    session.ActiveXTypeLibraries = new[] { library };
+    spread = session.Document.FindControl(spread.Name)!;
+    Assert(!session.IsDirty, "clean before sync");
+
+    var picture = new byte[] { 0x42, 0x4D, 1, 2, 3, 4 };
+    var blob = new byte[] { 9, 8, 7, 6, 5 };
+    var live = new Dictionary<string, object?>
+    {
+        ["MaxCols"] = 5,               // unchanged
+        ["MaxRows"] = 100,             // changed
+        ["ScrollBars"] = 3,            // enum, new
+        ["BackColor"] = unchecked((int)0x80000005),
+        ["AllowUserFormulas"] = true,
+        ["Font"] = new AxFontValue("Consolas", 11, true, false,
+            false, false, 700, 0),
+        ["Picture"] = picture,
+        ["ColWidths"] = new object?[] { 10.5, 20.25 },
+        ["Broken"] = null,             // getter throws below
+        ["DataSource"] = new object(), // dispatch: blob covers
+    };
+    var changedNotifications = 0;
+    session.Changed += () => changedNotifications++;
+    var result = session.SyncOcxProperties(spread,
+        property => property.Name == "Broken"
+            ? throw new InvalidOperationException(
+                "control refuses")
+            : live.TryGetValue(property.Name, out var value)
+                ? value
+                : null,
+        () => blob);
+
+    Assert(result.Changed.Contains("MaxRows") &&
+           result.Changed.Contains("ScrollBars") &&
+           result.Changed.Contains("Font") &&
+           result.Changed.Contains("Picture") &&
+           result.Changed.Contains("ColWidths") &&
+           result.Changed.Contains("OleObjectBlob"),
+        "changed set: " + string.Join(",", result.Changed));
+    Assert(!result.Changed.Contains("MaxCols"),
+        "unchanged value not rewritten");
+    Assert(result.BlobChanged, "blob captured");
+    Assert(result.Skipped.Any(s => s.Name == "TextMatrix") &&
+           result.Skipped.Any(s => s.Name == "hWnd") &&
+           result.Skipped.Any(s => s.Name == "Height") &&
+           result.Skipped.Any(s => s.Name == "DataSource"),
+        "indexed/read-only/extender/object skipped with reasons");
+    Assert(result.Diagnostics.Any(d => d.Contains("Broken")),
+        "failing get isolated into diagnostics");
+    Assert(changedNotifications == 1,
+        "one Changed notification for the whole sync");
+    Assert(session.IsDirty, "sync marks document dirty");
+    Assert(session.CanUndo, "sync is one undo step");
+
+    var text = session.SaveToString();
+    Assert(text.Contains("MaxRows") && text.Contains("100"),
+        ".frm scalar line synced");
+    Assert(text.Contains("ScrollBarsBoth"),
+        "enum member name comment synced");
+    Assert(text.Contains("&H80000005&"),
+        "OLE color hex form synced");
+    Assert(text.Contains("BeginProperty Font") &&
+           text.Contains("Consolas"),
+        "Font block synced");
+    Assert(text.Contains("OleObjectBlob") &&
+           text.Contains(".frx\":"),
+        "OleObjectBlob .frx reference synced");
+    Assert(session.ReadFrxBlob(
+               spread.GetProperty("OleObjectBlob")!)!
+               .SequenceEqual(blob),
+        "blob bytes in .frx store");
+    Assert(session.ReadFrxBlob(spread.GetProperty("Picture")!)!
+               .SequenceEqual(picture),
+        "picture bytes in .frx store");
+    var bag = FrxPropertyBag.TryParse(
+        session.ReadFrxBlob(spread.GetProperty("ColWidths")!)!);
+    Assert(bag?.Find("ColWidths") is { IsArray: true },
+        "array property stored as property-bag blob");
+
+    // Inspector reflects synced values.
+    var rows = session.GetPropertyRows(spread);
+    Assert(rows.Any(r => r.Descriptor.Name == "MaxRows" &&
+           r.Text.Contains("100") && r.IsSet),
+        "inspector shows synced MaxRows");
+
+    // Second sync with the same live values: no edits, no undo
+    // step, no notification.
+    var again = session.SyncOcxProperties(spread,
+        property => property.Name == "Broken"
+            ? throw new InvalidOperationException(
+                "control refuses")
+            : live.TryGetValue(property.Name, out var value)
+                ? value
+                : null,
+        () => blob);
+    Assert(!again.AnyChange,
+        "idempotent sync: " + string.Join(",", again.Changed));
+    Assert(changedNotifications == 1,
+        "no notification when nothing changed");
+
+    // Undo restores .frm lines AND .frx bytes together.
+    Assert(session.Undo(), "undo sync");
+    var restored = session.Document.FindControl(spread.Name)!;
+    Assert(restored.GetProperty("MaxRows") is null &&
+           restored.GetProperty("OleObjectBlob") is null,
+        "undo removes synced lines");
+    Assert(session.FrxBytes is null,
+        "undo restores .frx bytes");
+    Assert(session.Redo(), "redo sync");
+    Assert(session.Document.FindControl(spread.Name)!
+               .GetInt("MaxRows") == 100,
+        "redo reapplies synced values");
+});
+
+Check("ocx sync: save/reopen round-trip keeps .frm + .frx", () =>
+{
+    var library = SyncFixtureLibrary();
+    var dir = Directory.CreateDirectory(Path.Combine(
+        Path.GetTempPath(), "vb7-sync-" + Guid.NewGuid()
+            .ToString("N")));
+    try
+    {
+        var frmPath = Path.Combine(dir.FullName, "Form1.frm");
+        var session = DesignerSession.NewForm();
+        session.ActiveXTypeLibraries = new[] { library };
+        var spread = session.AddControl(
+            PaletteItem.ForOcx(library.Classes[0]),
+            left: 240, top: 240);
+        var blob = new byte[] { 1, 3, 3, 7 };
+        session.SyncOcxProperties(spread,
+            property => property.Name switch
+            {
+                "MaxRows" => 42,
+                "Font" => new AxFontValue("Arial", 10, false,
+                    true, false, false),
+                _ => null,
+            },
+            () => blob);
+        session.Save(frmPath);
+        Assert(!session.IsDirty, "clean after save");
+        Assert(File.Exists(DesignerSession.FrxPathFor(frmPath)),
+            ".frx written beside .frm");
+
+        var reopened = DesignerSession.Open(frmPath);
+        reopened.ActiveXTypeLibraries = new[] { library };
+        var again = reopened.Document.FindControl(spread.Name)!;
+        Assert(!reopened.IsDirty, "reopened clean");
+        Assert(again.GetInt("MaxRows") == 42,
+            "scalar survives reopen");
+        Assert(again.GetProperty("Font") is { IsBlock: true },
+            "font block survives reopen");
+        Assert(reopened.ReadFrxBlob(
+                   again.GetProperty("OleObjectBlob")!)!
+                   .SequenceEqual(blob),
+            "OleObjectBlob survives reopen");
+    }
+    finally
+    {
+        dir.Delete(recursive: true);
+    }
+});
+
+Check("ocx sync: empty read-back removes stored line", () =>
+{
+    var library = SyncFixtureLibrary();
+    var session = DesignerSession.NewForm();
+    session.ActiveXTypeLibraries = new[] { library };
+    var spread = session.AddControl(
+        PaletteItem.ForOcx(library.Classes[0]),
+        left: 240, top: 240);
+    session.SetPropertyFromText(spread, "MaxRows", "50");
+    var result = session.SyncOcxProperties(spread,
+        _ => null, () => null);
+    Assert(result.Changed.Contains("MaxRows") &&
+           spread.GetProperty("MaxRows") is null,
+        "Empty read-back resets to default");
+    Assert(result.Skipped.Any(s => s.Name == "OleObjectBlob"),
+        "no persistence reported, existing state untouched");
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");
