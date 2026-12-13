@@ -1547,5 +1547,11 @@ public sealed class DesignerSession
             (await stdout) + (await stderr));
     }
 
-    private void RaiseChanged() => Changed?.Invoke();
+    // Bounded coalescing notification: a Changed handler that
+    // edits the model again (canvas/inspector refresh loops)
+    // queues one more round instead of recursing until
+    // StackOverflow (2026-12-13).
+    private readonly ChangeGuard _changeGuard = new();
+
+    private void RaiseChanged() => _changeGuard.Raise(Changed);
 }

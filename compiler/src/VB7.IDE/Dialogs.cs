@@ -1217,8 +1217,17 @@ internal sealed class AddReferenceDialog : Form
         base.Dispose(disposing);
     }
 
+    private bool _applying;
+
     private void ApplyAndClose()
     {
+        // Reentrancy guard: Apply raises project Changed into
+        // IDE refresh handlers; a second OK activation landing
+        // during that (double-click, Enter repeat, handler
+        // pumping messages) must not apply again on top of
+        // itself (StackOverflow report, 2026-12-13).
+        if (_applying) return;
+        _applying = true;
         try
         {
             _state.Apply();
@@ -1226,6 +1235,7 @@ internal sealed class AddReferenceDialog : Form
         catch (Exception ex) when (ex is InvalidDataException or
                                        IOException)
         {
+            _applying = false;
             MessageBox.Show(this, ex.Message, "Add Reference",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return; // stay open; project untouched

@@ -56,6 +56,8 @@ public sealed class DesignCanvas : Panel
     private string? _hoverHandle;        // resize handle under mouse
     private Label? _sizeIndicator;       // live W×H chip while resizing
     private bool _restoringGesture;      // Esc-restore in progress
+    private bool _handlingChange;        // OnSessionChanged guard
+    private bool _changePending;         // queued re-raise
 
     /// <summary>Display DPI scale (1.0 = 96 DPI). Handle/band sizes
     /// are constant physical size: they scale with DPI, not zoom.</summary>
@@ -100,6 +102,34 @@ public sealed class DesignCanvas : Panel
         CanvasGeometry.TwipsToPx(twips, _zoom);
 
     private void OnSessionChanged()
+    {
+        // Reentrancy guard: Rebuild creates real controls (incl.
+        // AxHost OCXs); anything raised back into the session
+        // while handling a change queues one more round instead
+        // of recursing until StackOverflow (2026-12-13).
+        if (_handlingChange)
+        {
+            _changePending = true;
+            return;
+        }
+        _handlingChange = true;
+        try
+        {
+            for (var round = 0; round < 16; round++)
+            {
+                _changePending = false;
+                OnSessionChangedCore();
+                if (!_changePending) break;
+            }
+        }
+        finally
+        {
+            _handlingChange = false;
+            _changePending = false;
+        }
+    }
+
+    private void OnSessionChangedCore()
     {
         if (_restoringGesture) return; // Esc-restore: one Rebuild after
         if (_dragging || _resizing || _rubberBand)

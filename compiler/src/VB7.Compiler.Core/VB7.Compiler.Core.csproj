@@ -18,4 +18,13 @@
   <ItemGroup>
     <ProjectReference Include="..\VB7.Runtime\VB7.Runtime.csproj" />
   </ItemGroup>
+  <!-- RecursionGuard is shared with the designer/IDE cores and
+       regression-tested headlessly (StackOverflow fix). -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="VB7.Designer.Core" />
+    <InternalsVisibleTo Include="VB7.IDE.Core" />
+    <InternalsVisibleTo Include="VB7.WinFormsCheck" />
+    <InternalsVisibleTo Include="VB7.IdeCheck" />
+    <InternalsVisibleTo Include="VB7.DesignerCheck" />
+  </ItemGroup>
 </Project>

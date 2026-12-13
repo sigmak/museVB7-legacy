@@ -1784,6 +1784,26 @@ Check("activex: inspector rows + event stubs from type library", () =>
         "common host events appended");
 });
 
+// StackOverflow fix (2026-12-13): a Changed handler that edits
+// the model again on every notification (canvas/inspector refresh
+// loop shape) must coalesce and terminate, not recurse.
+Check("stackoverflow: re-entrant Changed handler terminates", () =>
+{
+    var session = DesignerSession.NewForm();
+    var calls = 0;
+    session.Changed += () =>
+    {
+        calls++;
+        Assert(calls < 100, "Changed handler loop terminates");
+        session.Select(session.Document.Root);
+    };
+    session.Select(session.Document.Root);
+    Assert(calls <= 16,
+        $"re-entrant select bounded (calls={calls})");
+    Assert(session.PrimarySelection == session.Document.Root,
+        "selection intact after coalesced notifications");
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");
