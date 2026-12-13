@@ -103,8 +103,35 @@ public static class CanvasMouseRouting
         DesignerMouseMessage message, DesignerMouseTarget target,
         bool gestureActive)
     {
-        // Only foreign child windows need interception: everything
-        // else already reaches the right handler (or is not ours).
+        // While a gesture runs, the designer owns the mouse
+        // outright — capture semantics, for every control kind.
+        // 2026-12-14 Windows retest: OCX drag-move worked but felt
+        // cumbersome/odd next to standard controls. The paths
+        // differed: a standard control tracked through its own
+        // captured window, while an OCX depended on capture
+        // sticking to the AxHost wrapper plus per-message foreign-
+        // child routing, so adornment/guide panels, the OCX window
+        // moving under the mouse, or capture loss could drop or
+        // reroute moves mid-drag. Now move/up are routed to the
+        // gesture by screen position whatever window they were
+        // aimed at (designed visual, foreign OCX child, adornment,
+        // surface, even outside the canvas — the mouse may leave
+        // the control while dragging), and other buttons are
+        // swallowed so nothing else starts mid-gesture. One path
+        // for standard, custom, and OCX controls alike.
+        if (gestureActive)
+            return message switch
+            {
+                DesignerMouseMessage.Move or
+                DesignerMouseMessage.LeftUp =>
+                    DesignerMouseAction.DesignerGesture,
+                DesignerMouseMessage.Other =>
+                    DesignerMouseAction.PassThrough,
+                _ => DesignerMouseAction.Swallow,
+            };
+        // Idle: only foreign child windows need interception:
+        // everything else already reaches the right handler (or
+        // is not ours).
         if (target != DesignerMouseTarget.ForeignChildWindow)
             return DesignerMouseAction.PassThrough;
         return message switch
