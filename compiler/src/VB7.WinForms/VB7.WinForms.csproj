@@ -26,5 +26,7 @@
              Link="ActiveX\PeBitness.cs" />
     <Compile Include="..\VB7.Compiler.Core\ActiveX\AxActivation.cs"
              Link="ActiveX\AxActivation.cs" />
+    <Compile Include="..\VB7.Compiler.Core\ActiveX\ComBuffers.cs"
+             Link="ActiveX\ComBuffers.cs" />
   </ItemGroup>
 </Project>

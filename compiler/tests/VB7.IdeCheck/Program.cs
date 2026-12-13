@@ -4482,6 +4482,191 @@ Check("typelib model isolation: bad enum member skipped, rest kept", () =>
 });
 
 
+
+// ---- COM marshaling: no array parameters anywhere ----------------
+// Farpoint fpSpread in the x86 IDE designer (2026-12-13, second
+// crash of the day): Internal CLR error 0x80131506 in
+// MngdSafeArrayMarshaler under VbAxHost IDispatch.GetIDsOfNames <-
+// ResolveDispId <- FlushQueue <- AxHost.EndInit. The declaration
+// took string[] + [Out] int[]; COM array parameters marshal as
+// SAFEARRAY by default, but GetIDsOfNames takes LPOLESTR* +
+// DISPID* C arrays. Same class as the ITypeInfo::GetNames helper
+// crash fixed earlier — that fix only scanned the typelib
+// interfaces. This scan covers EVERY COM declaration in the
+// shipped assemblies (Compiler.Core, WinForms host, IDE.Core,
+// Designer.Core, Runtime) at metadata level, so the WinForms
+// assembly is checked headlessly without loading it: no array
+// parameter and no SafeArray/LPArray MarshalAs on any
+// [ComImport] interface method or P/Invoke, ever. Buffers are
+// manual IntPtr via ComBuffers.
+
+Check("COM interop scan: no array params on any COM declaration", () =>
+{
+    var offenders = new List<string>();
+    var scanned = new List<string>();
+    var comInterfaces = 0;
+    foreach (var assemblyName in new[]
+             {
+                 "VB7.Compiler.Core.dll", "VB7.WinForms.dll",
+                 "VB7.IDE.Core.dll", "VB7.Designer.Core.dll",
+                 "VB7.Runtime.dll",
+             })
+    {
+        var path = Path.Combine(AppContext.BaseDirectory,
+            assemblyName);
+        Assert(File.Exists(path),
+            assemblyName + " beside IdeCheck for the scan");
+        using var stream = File.OpenRead(path);
+        using var pe = new System.Reflection.PortableExecutable
+            .PEReader(stream);
+        var reader = System.Reflection.Metadata
+            .PEReaderExtensions.GetMetadataReader(pe);
+        var provider = new SignatureNameProvider(reader);
+
+        void ScanMethod(string owner,
+            System.Reflection.Metadata.MethodDefinitionHandle h)
+        {
+            var method = reader.GetMethodDefinition(h);
+            var name = reader.GetString(method.Name);
+            var signature = method.DecodeSignature(provider, null);
+            scanned.Add(
+                $"{assemblyName} {owner}.{name}(" +
+                string.Join(",", signature.ParameterTypes) + ")");
+            foreach (var paramType in signature.ParameterTypes)
+                if (paramType.Contains("[]"))
+                    offenders.Add(
+                        $"{assemblyName} {owner}.{name}: array " +
+                        $"parameter {paramType} (COM default array " +
+                        "marshaling is SAFEARRAY; use an IntPtr " +
+                        "buffer via ComBuffers)");
+            foreach (var paramHandle in method.GetParameters())
+            {
+                var param = reader.GetParameter(paramHandle);
+                // MarshalAs is a pseudo-custom-attribute: the
+                // native type is the first byte of the parameter's
+                // marshalling descriptor (CorNativeType).
+                var descriptor = param.GetMarshallingDescriptor();
+                if (descriptor.IsNil) continue;
+                var blob = reader.GetBlobBytes(descriptor);
+                if (blob.Length == 0) continue;
+                if (blob[0] is 0x1d or 0x2a) // SAFEARRAY, LPARRAY
+                    offenders.Add(
+                        $"{assemblyName} {owner}.{name}: " +
+                        $"MarshalAs native type 0x{blob[0]:X2} " +
+                        "on a COM parameter");
+            }
+        }
+
+        foreach (var typeHandle in reader.TypeDefinitions)
+        {
+            var type = reader.GetTypeDefinition(typeHandle);
+            var typeName = reader.GetString(type.Name);
+            // [ComImport] is a pseudo-custom-attribute: it is the
+            // tdImport type flag, not a stored custom attribute.
+            var isComImport = (type.Attributes &
+                System.Reflection.TypeAttributes.Import) != 0;
+            if (isComImport) comInterfaces++;
+            foreach (var methodHandle in type.GetMethods())
+            {
+                var method = reader.GetMethodDefinition(methodHandle);
+                var isPInvoke = (method.Attributes &
+                    System.Reflection.MethodAttributes.PinvokeImpl) != 0;
+                if (isComImport || isPInvoke)
+                    ScanMethod(typeName, methodHandle);
+            }
+        }
+    }
+    Assert(comInterfaces >= 10,
+        $"scan actually saw COM interfaces ({comInterfaces}, " +
+        $"scanned {scanned.Count}: " +
+        string.Join(" | ", scanned.Take(5)) + ")");
+    Assert(offenders.Count == 0,
+        "no SAFEARRAY-class declarations: " +
+        string.Join("; ", offenders));
+    // The exact declarations behind both 2026-12-13 crashes and
+    // their siblings must be in the scanned set, buffer-shaped.
+    foreach (var expected in new[]
+             {
+                 "IDispatch.GetIDsOfNames",
+                 "ITypeInfo.GetNames",
+                 "IEnumConnectionPoints.Next",
+                 "IStream.Read", "IStream.Write",
+                 "IEnumVariant.Next",
+             })
+        Assert(scanned.Any(line => line.Contains(expected)),
+            "scanned " + expected);
+    Assert(scanned.Any(line =>
+            line.Contains("IDispatch.GetIDsOfNames") &&
+            line.Contains("IntPtr,Int32,Int32,IntPtr")),
+        "GetIDsOfNames is LPOLESTR* + DISPID* IntPtr buffers");
+});
+
+Check("ComBuffers: name/dispid/pointer/byte buffer round-trips", () =>
+{
+    var names = ComBuffers.AllocNameArray(
+        new[] { "fpSpread", "", "컬럼" }, out var strings);
+    try
+    {
+        Assert(ComBuffers.ReadNameArray(names, 3)
+                .SequenceEqual(new[] { "fpSpread", "", "컬럼" }),
+            "LPOLESTR* name array round-trips (incl. empty/unicode)");
+    }
+    finally { ComBuffers.FreeNameArray(names, strings); }
+
+    var ids = ComBuffers.AllocInt32Buffer(2);
+    try
+    {
+        Assert(ComBuffers.ReadInt32Buffer(ids, 2)
+                .SequenceEqual(new[] { 0, 0 }),
+            "DISPID buffer starts zero-filled");
+        System.Runtime.InteropServices.Marshal.WriteInt32(
+            ids, 0, -525);
+        System.Runtime.InteropServices.Marshal.WriteInt32(
+            ids, 4, 42);
+        Assert(ComBuffers.ReadInt32Buffer(ids, 2)
+                .SequenceEqual(new[] { -525, 42 }),
+            "DISPID buffer read-back");
+    }
+    finally
+    {
+        System.Runtime.InteropServices.Marshal.FreeHGlobal(ids);
+    }
+
+    var pointers = ComBuffers.AllocPointerBuffer(2);
+    try
+    {
+        System.Runtime.InteropServices.Marshal.WriteIntPtr(
+            pointers, 0, new IntPtr(1234));
+        Assert(ComBuffers.ReadPointerBuffer(pointers, 99, 2)
+                .SequenceEqual(new[] { new IntPtr(1234),
+                    IntPtr.Zero }),
+            "pointer buffer: bogus fetched count clamped, " +
+            "unfilled slot is zero");
+        Assert(ComBuffers.ReadPointerBuffer(pointers, -1, 2)
+                .Length == 0,
+            "negative fetched count reads nothing");
+    }
+    finally
+    {
+        System.Runtime.InteropServices.Marshal.FreeHGlobal(pointers);
+    }
+
+    var bytes = ComBuffers.AllocByteBuffer(
+        new byte[] { 1, 2, 3, 255 });
+    try
+    {
+        Assert(ComBuffers.ReadByteBuffer(bytes, 4)
+                .SequenceEqual(new byte[] { 1, 2, 3, 255 }),
+            "IStream pv byte buffer round-trips");
+        Assert(ComBuffers.ReadByteBuffer(bytes, -3).Length == 0,
+            "negative byte count reads nothing");
+    }
+    finally
+    {
+        System.Runtime.InteropServices.Marshal.FreeHGlobal(bytes);
+    }
+});
+
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");
 return failures;
 
@@ -4504,4 +4689,56 @@ sealed class FixtureComSource(
         gate?.Wait();
         return read();
     }
+}
+
+
+/// <summary>Signature type-name provider for the COM marshaling
+/// metadata scan: renders parameter types as names, arrays as
+/// "T[]" so the scan can flag SAFEARRAY-class declarations in
+/// assemblies that cannot load on Linux (VB7.WinForms).</summary>
+sealed class SignatureNameProvider(
+    System.Reflection.Metadata.MetadataReader reader)
+    : System.Reflection.Metadata.ISignatureTypeProvider<string, object?>
+{
+    public string GetArrayType(string elementType,
+        System.Reflection.Metadata.ArrayShape shape) =>
+        elementType + "[]";
+    public string GetByReferenceType(string elementType) =>
+        elementType + "&";
+    public string GetFunctionPointerType(
+        System.Reflection.Metadata.MethodSignature<string> signature) =>
+        "fnptr";
+    public string GetGenericInstantiation(string genericType,
+        System.Collections.Immutable.ImmutableArray<string>
+            typeArguments) =>
+        genericType + "<" + string.Join(",", typeArguments) + ">";
+    public string GetGenericMethodParameter(object? genericContext,
+        int index) => "!!" + index;
+    public string GetGenericTypeParameter(object? genericContext,
+        int index) => "!" + index;
+    public string GetModifiedType(string modifier, string unmodifiedType,
+        bool isRequired) => unmodifiedType;
+    public string GetPinnedType(string elementType) => elementType;
+    public string GetPointerType(string elementType) =>
+        elementType + "*";
+    public string GetPrimitiveType(
+        System.Reflection.Metadata.PrimitiveTypeCode typeCode) =>
+        typeCode.ToString();
+    public string GetSZArrayType(string elementType) =>
+        elementType + "[]";
+    public string GetTypeFromDefinition(
+        System.Reflection.Metadata.MetadataReader metadataReader,
+        System.Reflection.Metadata.TypeDefinitionHandle handle,
+        byte rawTypeKind) =>
+        reader.GetString(reader.GetTypeDefinition(handle).Name);
+    public string GetTypeFromReference(
+        System.Reflection.Metadata.MetadataReader metadataReader,
+        System.Reflection.Metadata.TypeReferenceHandle handle,
+        byte rawTypeKind) =>
+        reader.GetString(reader.GetTypeReference(handle).Name);
+    public string GetTypeFromSpecification(
+        System.Reflection.Metadata.MetadataReader metadataReader,
+        object? genericContext,
+        System.Reflection.Metadata.TypeSpecificationHandle handle,
+        byte rawTypeKind) => "spec";
 }
