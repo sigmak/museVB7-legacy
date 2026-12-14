@@ -1,0 +1,5 @@
+Name=ErrorHandling
+Type=EXE
+Form=Form1.frm
+Module=Errors; Errors.bas
+Startup=Form1

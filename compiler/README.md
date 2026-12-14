@@ -2,7 +2,7 @@
 
 VB6 소스를 C#으로 생성하고 Roslyn으로 컴파일해, 프레임워크 종속
 작은 exe/dll을 만드는 커맨드 라인 컴파일러다. 전체 계획은
-`../VB7-ROADMAP.md`, 설계 배경은 `../VB7-COMPILER-DESIGN.md` 참조.
+`VB7-ROADMAP.md`, 설계 배경은 `VB7-COMPILER-DESIGN.md` 참조.
 배포 옵션과 크기표는 `DEPLOYMENT.md`, Windows 검증 항목은
 `WINDOWS-CHECKLIST.md` 참조. 버전은 v0.2.0이다 (인터프리터
 방식이 v0.1).

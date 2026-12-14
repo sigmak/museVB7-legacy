@@ -1,0 +1,5 @@
+Name=FileCopy
+Type=EXE
+Form=Form1.frm
+Module=FileTools; FileTools.bas
+Startup=Form1

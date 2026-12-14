@@ -1,0 +1,5 @@
+Name=JsonReader
+Type=EXE
+Form=Form1.frm
+Module=JsonTools; JsonTools.bas
+Startup=Form1

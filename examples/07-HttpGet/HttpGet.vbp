@@ -1,0 +1,5 @@
+Name=HttpGet
+Type=EXE
+Form=Form1.frm
+Module=HttpTools; HttpTools.bas
+Startup=Form1

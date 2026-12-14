@@ -1,0 +1,6 @@
+Name=FormNavigation
+Type=EXE
+Form=Form1.frm
+Form=Form2.frm
+Module=Nav; Nav.bas
+Startup=Form1

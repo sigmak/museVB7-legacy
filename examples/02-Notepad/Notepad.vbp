@@ -1,0 +1,5 @@
+Name=Notepad
+Type=EXE
+Form=Form1.frm
+Module=Notes; Notes.bas
+Startup=Form1

@@ -1,0 +1,5 @@
+Name=Calculator
+Type=EXE
+Form=Form1.frm
+Module=Calc; Calc.bas
+Startup=Form1

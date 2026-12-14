@@ -1,0 +1,5 @@
+Name=ArraySort
+Type=EXE
+Form=Form1.frm
+Module=Sort; Sort.bas
+Startup=Form1
