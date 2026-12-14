@@ -233,7 +233,15 @@ public sealed record AxCoClass(
     bool Hidden = false,
     bool Restricted = false,
     bool PredeclaredId = false,
-    bool Licensed = false)
+    bool Licensed = false,
+    // IID of the default (incoming) interface: the identity the
+    // early-bound interop interface is generated for
+    // (AxInteropGenerator, AxImp pattern). Guid.Empty when the
+    // model predates this field (old helper JSON) or the reader
+    // found no incoming interface; interop generation then skips
+    // the interface instead of emitting Guid.Empty. Declared last
+    // so existing positional constructions keep their meaning.
+    Guid DefaultInterfaceId = default)
 {
     public IReadOnlyList<AxProperty> Props =>
         Properties ?? Array.Empty<AxProperty>();

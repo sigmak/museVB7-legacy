@@ -437,6 +437,8 @@ internal static class AxTypeLibReaderInProcess
             var events = new List<AxEvent>();
             var constants = new List<AxConstant>();
             string? defaultName = null;
+            var defaultId = Guid.Empty;
+            var seenDefault = false;
             string? eventName = null;
             var eventId = Guid.Empty;
             var hasSource = false;
@@ -465,7 +467,15 @@ internal static class AxTypeLibReaderInProcess
                 }
                 else
                 {
-                    defaultName ??= Documentation(impl);
+                    // First incoming interface in default-first
+                    // order IS the default interface: keep its IID
+                    // with its name (early-bound interop identity).
+                    if (!seenDefault)
+                    {
+                        seenDefault = true;
+                        defaultName = Documentation(impl);
+                        defaultId = TypeGuid(impl);
+                    }
                     foreach (var property in members.Properties)
                         if (!properties.Any(p => p.Name.Equals(
                                 property.Name,
@@ -509,7 +519,8 @@ internal static class AxTypeLibReaderInProcess
                 PredeclaredId:
                     (attr.TypeFlags & TypeFlags.PreDeclId) != 0,
                 Licensed:
-                    (attr.TypeFlags & TypeFlags.Licensed) != 0);
+                    (attr.TypeFlags & TypeFlags.Licensed) != 0,
+                DefaultInterfaceId: defaultId);
         }
         finally
         {

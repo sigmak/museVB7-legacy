@@ -347,6 +347,14 @@ SysWOW64의 regsvr32). 32비트 .NET 10 Desktop Runtime을
       에서는 크기 조절 커서), 클릭만 하면 선택만 되고, 드래그
       중 Esc는 원래 위치로 돌아오는지 확인. 표준 컨트롤
       우클릭 메뉴 선택도 같은지 확인
+- [ ] **OCX 컨테이너 계약** (2026-12-14: 계약 전체 점검 —
+      `OCX-CONTAINER-CONTRACT.md`). x86 IDE에서 fpSpread 폼을
+      열면 실제 Spread가 표시되고(UserMode=False ambient),
+      속성 페이지/자체 디자이너 동사가 열리고, 값을 바꾸고
+      닫으면 바뀐 것만 저장되며 문서가 반복 dirty 되지 않는다.
+      컨트롤이 스스로 속성을 바꾸면 인스펙터가 갱신되고
+      dirty 표시가 된다(IPropertyNotifySink). 만든 exe에서
+      OCX 멤버 호출/이벤트(ByRef Cancel 포함)가 동작한다
 - [ ] Object Inspector에 타입 라이브러리의 속성(Rows/Cols 등)이
       OCX 카테고리로 뜨고, Rows를 바꾸면 캔버스의 실제 그리드
       행 수가 바뀐다. BackColor는 색상 선택, Font는 폰트

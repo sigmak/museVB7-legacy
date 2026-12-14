@@ -75,6 +75,11 @@ public sealed class DesignCanvas : Panel, IMessageFilter
     private ContextMenuStrip? _contextMenu; // shown popup (see
     // DesignerContextMenuLifetime: disposed only on the deferred
     // tick after Closed, never inside Closed itself)
+    // Deferred OCX property-change notifications (dispid per
+    // control), coalesced onto one BeginInvoke round.
+    private readonly HashSet<(FrmControl Control, int DispId)>
+        _pendingOcxNotify = new();
+    private bool _ocxNotifyScheduled;
 
     /// <summary>Display DPI scale (1.0 = 96 DPI). Handle/band sizes
     /// are constant physical size: they scale with DPI, not zoom.</summary>
@@ -640,6 +645,13 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         if (host is null) return;
         try
         {
+            // Freeze events for snapshot + dialog + sync: edits
+            // inside the dialog are persisted by the snapshot
+            // sync, and notify dispatch must not rebuild the
+            // canvas under the modal dialog. The host also
+            // freezes inside ShowPropertyPages/ExecuteOcxVerb;
+            // the freeze is ref-counted, so nesting pairs.
+            using var frozen = host.FreezeOcxEventScope();
             var snapshot = CaptureOcxSnapshot(control, host);
             if (show())
                 SyncOcxFromLive(control, host, snapshot);
@@ -655,6 +667,99 @@ public sealed class DesignCanvas : Panel, IMessageFilter
                     ? $"verb {v} failed: "
                     : "property pages failed: ") +
                 ex.Message.Split('\n')[0]);
+        }
+    }
+
+    /// <summary>Live OCX property-change notification
+    /// (IPropertyNotifySink.OnChanged / IAdviseSink data
+    /// change). Queued and coalesced: the callback can arrive
+    /// from inside a property get or activation, where reading
+    /// back or rebuilding would recurse/destroy the host.
+    /// Isolated: a notification failure logs, never crashes
+    /// the designer or unwinds into the OCX.</summary>
+    private void OnOcxPropertyChanged(FrmControl control,
+        VbAxHost host, int dispid)
+    {
+        try
+        {
+            // Only the current visual for this control counts:
+            // a host replaced by a rebuild/placeholder must not
+            // dirty the document from beyond the grave.
+            if (!_visuals.TryGetValue(control, out var visual) ||
+                !ReferenceEquals(visual, host))
+                return;
+            _pendingOcxNotify.Add((control, dispid));
+            if (_ocxNotifyScheduled || !IsHandleCreated) return;
+            _ocxNotifyScheduled = true;
+            BeginInvoke(ProcessOcxNotify);
+        }
+        catch (Exception ex)
+            when (ex is not OutOfMemoryException)
+        {
+            LogOcx(
+                $"ActiveX: {control.Name} property-change " +
+                $"notification failed: {ex.Message.Split('\n')[0]}");
+        }
+    }
+
+    private void ProcessOcxNotify()
+    {
+        _ocxNotifyScheduled = false;
+        var pending = _pendingOcxNotify.ToList();
+        _pendingOcxNotify.Clear();
+        foreach (var (control, dispid) in pending)
+        {
+            try
+            {
+                if (!_visuals.TryGetValue(control, out var visual) ||
+                    visual is not VbAxHost host)
+                    continue;
+                switch (_session.ClassifyOcxNotify(control, dispid))
+                {
+                    case DesignerSession.OcxNotifyDisposition
+                        .SyncProperty:
+                    {
+                        // Read back just this property into the
+                        // model: dirty via serialization, Changed
+                        // refreshes canvas + inspector. Frozen so
+                        // the read-back get cannot re-notify.
+                        using var frozen =
+                            host.FreezeOcxEventScope();
+                        var result = _session
+                            .SyncOcxPropertyByDispId(control, dispid,
+                                property => ReadLiveOcxValue(
+                                    host, property));
+                        foreach (var line in result.Diagnostics)
+                            LogOcx("ActiveX: " + line);
+                        if (result.AnyChange)
+                            LogOcx(
+                                $"ActiveX: {control.Name}." +
+                                string.Join(", ", result.Changed) +
+                                " changed on the live control; " +
+                                "synced to .frm (document dirty)");
+                        break;
+                    }
+                    case DesignerSession.OcxNotifyDisposition
+                        .MarkLiveDirty:
+                        if (_session.NoteOcxLiveChange(
+                                control, dispid))
+                            LogOcx(
+                                $"ActiveX: {control.Name} live " +
+                                $"state changed (dispid {dispid}); " +
+                                "document dirty");
+                        break;
+                    case DesignerSession.OcxNotifyDisposition
+                        .Ignore:
+                        break; // volatile/runtime state
+                }
+            }
+            catch (Exception ex)
+                when (ex is not OutOfMemoryException)
+            {
+                LogOcx(
+                    $"ActiveX: {control.Name} property-change " +
+                    $"sync failed: {ex.Message.Split('\n')[0]}");
+            }
         }
     }
 
@@ -891,6 +996,13 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             Size = new Size(clientW, clientH),
             BackColor = root.GetInt("BackColor") is { } back
                 ? VbConvert.FromOle(back) : Theme.Surface,
+            // Ambient contract: AxHost's site answers ambient
+            // Back/ForeColor/Font from the immediate parent, so
+            // the form client area must carry the FORM's values,
+            // not the canvas theme (2026-12-14 site audit).
+            ForeColor = root.GetInt("ForeColor") is { } fore
+                ? VbConvert.FromOle(fore) : Theme.Text,
+            Font = FontFrom(root) ?? Theme.Ui,
         };
         _client.Paint += PaintDotGrid;
         _client.MouseDown += (s, e) =>
@@ -1251,8 +1363,24 @@ public sealed class DesignCanvas : Panel, IMessageFilter
                 LogOcxOnce(control.Name + "\n" + line, line);
             host.OcxApplyFailed += (name, _) =>
                 _session.NoteOcxApplyFailure(control, name);
-            host.AmbientUserMode = false;
+            // Ambient DisplayName is answered from the container
+            // name / Site.Name / host Name: give the host the
+            // control's name (it was never set, so the answer
+            // was ""), then design-mode ambient. AmbientLocaleId
+            // defaults to the current culture in the host;
+            // Back/ForeColor/Font sync from the parent form
+            // client area / container on siting (VbAxHost).
+            host.Name = control.Name;
             host.AmbientDisplayName = control.Name;
+            host.AmbientUserMode = false;
+            // Bindable-property / data-change notifications from
+            // the live control: deferred + coalesced, then
+            // synced into the model or marked dirty (never
+            // synchronous — OnChanged can fire from a property
+            // get, and rebuilding mid-call would destroy the
+            // host under the control).
+            host.OcxPropertyChanged += dispid =>
+                OnOcxPropertyChanged(control, host, dispid);
             // Do NOT force creation here: the host is not sited yet
             // (no parent, no IOleClientSite), and controls like
             // Farpoint Spread refuse or misbehave when created
@@ -1288,6 +1416,10 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         if (visual is not VbAxHost host) return;
         try
         {
+            // Activation + queued design-time state application
+            // is not a user edit: suppress notify dispatch (the
+            // host also suppresses inside its queue flush).
+            using var suppressed = host.SuppressOcxPropertyNotify();
             ((System.ComponentModel.ISupportInitialize)host)
                 .EndInit();
             host.EnsureOcx();
@@ -1346,6 +1478,11 @@ public sealed class DesignCanvas : Panel, IMessageFilter
     private void ApplyOcxDesignProperties(FrmControl control,
         VbAxHost host)
     {
+        // Design-time state application is not a user edit:
+        // OnChanged fired by these sets must not dirty the
+        // document (queued sets are also suppressed in the
+        // host's queue flush).
+        using var suppressed = host.SuppressOcxPropertyNotify();
         if (_session.ActiveXInfoFor(control) is not { } model) return;
         // Persisted state first (VB6 order): OleObjectBlob /
         // property-bag blob, Font blocks, Picture .frx data —
@@ -1573,7 +1710,12 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         }
         visual.Tag = control;
         if (visual is not VbAxHost)
-            visual.Font = FontFrom(control) ?? Theme.Ui;
+            // Container visuals carry the ambient font for any
+            // OCX nested inside: the control's own Font block,
+            // else the form's, else theme (site audit).
+            visual.Font = FontFrom(control) ??
+                          FontFrom(_session.Document.Root) ??
+                          Theme.Ui;
         ApplyDesignProperties(control, visual);
         var bounds = _session.GetBounds(control);
         visual.Bounds = IsTray(control)

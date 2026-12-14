@@ -3617,6 +3617,166 @@ Check("ocx sync: un-appliable property + blob failure idempotent",
         "TypeOwnerDrawStyle"), "explicit edit clears failure");
 });
 
+// ---- OCX site contract: property-notify dispatch (2026-12-14) -----
+// IPropertyNotifySink.OnChanged outside a dialog: known eligible
+// dispid reads back into the model (dirty + inspector refresh),
+// volatile/read-only/indexed/extender never dirties, unknown /
+// hidden / DISPID_UNKNOWN marks live-dirty until save.
+
+Check("ocx notify: classify dispids for document effect", () =>
+{
+    var library = new AxTypeLibrary("SpreadLib",
+        Bitness: AxBitness.X86,
+        CoClasses: new[]
+        {
+            new AxCoClass("fpSpread",
+                Guid.Parse("{DE52502E-F837-492B-AE14-A182531AFDF4}"),
+                Properties: new[]
+                {
+                    new AxProperty("MaxRows", 2, AxType.Long),
+                    new AxProperty("ActiveCol", 3, AxType.Long),
+                    new AxProperty("hWnd", 4, AxType.Long,
+                        CanPut: false),
+                    new AxProperty("Height", 9, AxType.Long),
+                    new AxProperty("HiddenProp", 7, AxType.Long,
+                        Hidden: true),
+                    new AxProperty("TextMatrix", 8, AxType.String,
+                        IndexParameters: new[]
+                        {
+                            new AxParameter("Row", AxType.Long),
+                        }),
+                }),
+        });
+    var session = DesignerSession.NewForm();
+    session.ActiveXTypeLibraries = new[] { library };
+    var spread = session.AddControl(
+        PaletteItem.ForOcx(library.Classes[0]),
+        left: 240, top: 240);
+    Assert(session.ClassifyOcxNotify(spread, 2) ==
+           DesignerSession.OcxNotifyDisposition.SyncProperty,
+        "eligible property syncs");
+    Assert(session.ClassifyOcxNotify(spread, 3) ==
+           DesignerSession.OcxNotifyDisposition.Ignore,
+        "volatile ActiveCol ignored");
+    Assert(session.ClassifyOcxNotify(spread, 4) ==
+           DesignerSession.OcxNotifyDisposition.Ignore,
+        "read-only hWnd ignored");
+    Assert(session.ClassifyOcxNotify(spread, 9) ==
+           DesignerSession.OcxNotifyDisposition.Ignore,
+        "extender Height ignored");
+    Assert(session.ClassifyOcxNotify(spread, 8) ==
+           DesignerSession.OcxNotifyDisposition.Ignore,
+        "indexed property ignored");
+    Assert(session.ClassifyOcxNotify(spread, 7) ==
+           DesignerSession.OcxNotifyDisposition.MarkLiveDirty,
+        "hidden property marks live-dirty (blob state)");
+    Assert(session.ClassifyOcxNotify(spread, -1) ==
+           DesignerSession.OcxNotifyDisposition.MarkLiveDirty,
+        "DISPID_UNKNOWN marks live-dirty");
+    Assert(session.ClassifyOcxNotify(spread, 999) ==
+           DesignerSession.OcxNotifyDisposition.MarkLiveDirty,
+        "unknown dispid marks live-dirty");
+});
+
+Check("ocx notify: single-property read-back syncs + dirties",
+    () =>
+{
+    var library = SyncFixtureLibrary();
+    var session = DesignerSession.NewForm();
+    session.ActiveXTypeLibraries = new[] { library };
+    var spread = session.AddControl(
+        PaletteItem.ForOcx(library.Classes[0]),
+        left: 240, top: 240);
+    session.SetPropertyFromText(spread, "MaxRows", "100");
+    session = DesignerSession.FromSource(session.SaveToString());
+    session.ActiveXTypeLibraries = new[] { library };
+    spread = session.Document.FindControl(spread.Name)!;
+    Assert(!session.IsDirty, "clean baseline");
+
+    var reads = new List<string>();
+    var notifications = 0;
+    session.Changed += () => notifications++;
+    // MaxRows is dispid 2 in the fixture; live value moved.
+    var result = session.SyncOcxPropertyByDispId(spread, 2,
+        property =>
+        {
+            reads.Add(property.Name);
+            return 250;
+        });
+    Assert(result.Changed.SequenceEqual(new[] { "MaxRows" }),
+        "only MaxRows synced: " +
+        string.Join(",", result.Changed));
+    Assert(reads.SequenceEqual(new[] { "MaxRows" }),
+        "only the notified property was read (no mass sync): " +
+        string.Join(",", reads));
+    Assert(spread.GetInt("MaxRows") == 250,
+        "model carries the live value");
+    Assert(session.IsDirty, "sync marks document dirty");
+    Assert(notifications == 1,
+        "one Changed (canvas + inspector refresh)");
+    Assert(session.GetPropertyRows(spread).Any(r =>
+               r.Descriptor.Name == "MaxRows" &&
+               r.Text.Contains("250")),
+        "inspector shows the synced value");
+    Assert(session.CanUndo, "single sync is one undo step");
+
+    // Same live value again: no edit, no notification, no
+    // extra undo step.
+    var again = session.SyncOcxPropertyByDispId(spread, 2,
+        _ => 250);
+    Assert(!again.AnyChange && notifications == 1,
+        "unchanged live value does not re-dirty");
+
+    // Failing get: isolated diagnostic, model untouched.
+    var failed = session.SyncOcxPropertyByDispId(spread, 2,
+        _ => throw new InvalidOperationException(
+            "control refuses"));
+    Assert(!failed.AnyChange &&
+           failed.Diagnostics.Any(d => d.Contains("MaxRows")) &&
+           spread.GetInt("MaxRows") == 250,
+        "failing read-back isolated: " +
+        string.Join(";", failed.Diagnostics));
+
+    // Unknown dispid through the sync API: skipped, no read.
+    var unknown = session.SyncOcxPropertyByDispId(spread, 999,
+        _ => throw new InvalidOperationException(
+            "must not be read"));
+    Assert(!unknown.AnyChange && unknown.Skipped.Count == 1,
+        "unknown dispid skipped without reading");
+});
+
+Check("ocx notify: live-dirty marks, coalesces, clears on save",
+    () =>
+{
+    var dir = Directory.CreateDirectory(Path.Combine(
+        Path.GetTempPath(), "vb7-notify-" + Guid.NewGuid()
+            .ToString("N")));
+    try
+    {
+        var session = DesignerSession.NewForm();
+        var spread = session.Document.Root;
+        Assert(!session.IsDirty, "clean baseline");
+        var notifications = 0;
+        session.Changed += () => notifications++;
+        Assert(session.NoteOcxLiveChange(spread, -1),
+            "first live change newly dirties");
+        Assert(session.IsDirty && session.IsOcxLiveDirty(spread),
+            "document dirty from live OCX state");
+        Assert(notifications == 1, "inspector refresh raised");
+        Assert(!session.NoteOcxLiveChange(spread, -1) &&
+               notifications == 1,
+            "repeat notification coalesced, no re-raise");
+        session.Save(Path.Combine(dir.FullName, "Form1.frm"));
+        Assert(!session.IsDirty &&
+               !session.IsOcxLiveDirty(spread),
+            "save clears live-dirty");
+    }
+    finally
+    {
+        dir.Delete(recursive: true);
+    }
+});
+
 Console.WriteLine(failures == 0
     ? $"DesignerCheck: {checks}/{checks} passed"
     : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");

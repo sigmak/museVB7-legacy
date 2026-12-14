@@ -4592,6 +4592,17 @@ Check("COM interop scan: no array params on any COM declaration", () =>
                  "IEnumConnectionPoints.Next",
                  "IStream.Read", "IStream.Write",
                  "IEnumVariant.Next",
+                 // Site-contract sinks (2026-12-14): scalar /
+                 // IntPtr parameters only, like everything else.
+                 "IPropertyNotifySink.OnChanged",
+                 "IPropertyNotifySink.OnRequestEdit",
+                 "IAdviseSink.OnDataChange",
+                 "IAdviseSink.OnViewChange",
+                 "IAdviseSink.OnRename",
+                 "IAdviseSink.OnSave",
+                 "IAdviseSink.OnClose",
+                 "IOleControl.OnAmbientPropertyChange",
+                 "IOleControl.FreezeEvents",
              })
         Assert(scanned.Any(line => line.Contains(expected)),
             "scanned " + expected);
@@ -4747,6 +4758,208 @@ Check("ocx extender: routing table + unknown-member skip", () =>
     Assert(!wrapper.Contains("\"Height\"") &&
            !wrapper.Contains("\"Container\""),
         "extender members never dispatched in facade");
+});
+
+// ---- OCX site contract: ambient / notify / freeze (2026-12-14) -----
+// VbAxSiteContract is pure (no WinForms/COM signatures), so it
+// loads from VB7.WinForms.dll on Linux and runs headlessly; the
+// COM half (advise, FreezeEvents, design site) is Windows-only
+// and pinned here at metadata level instead.
+
+Check("ocx site contract: ambient dispids, defaults, locale",
+    () =>
+{
+    var path = Path.Combine(AppContext.BaseDirectory,
+        "VB7.WinForms.dll");
+    Assert(File.Exists(path), "VB7.WinForms.dll beside IdeCheck");
+    var assembly = System.Reflection.Assembly.LoadFrom(path);
+    var contract = assembly.GetType("VB7.WinForms.VbAxSiteContract");
+    Assert(contract is not null, "VbAxSiteContract present");
+    int Const(string name) => (int)contract!
+        .GetField(name)!.GetRawConstantValue()!;
+    bool BoolConst(string name) => (bool)contract!
+        .GetField(name)!.GetRawConstantValue()!;
+    // olectl.h DISPID_AMBIENT_* (the old host table had
+    // MessageReflect/ScaleUnits/TextAlign/SupportsMnemonics
+    // shifted by the missing UIDead/ShowGrabHandles entries).
+    Assert(Const("AmbientBackColor") == -701 &&
+           Const("AmbientDisplayName") == -702 &&
+           Const("AmbientFont") == -703 &&
+           Const("AmbientForeColor") == -704 &&
+           Const("AmbientLocaleId") == -705 &&
+           Const("AmbientMessageReflect") == -706 &&
+           Const("AmbientScaleUnits") == -707 &&
+           Const("AmbientTextAlign") == -708 &&
+           Const("AmbientUserMode") == -709 &&
+           Const("AmbientUiDead") == -710 &&
+           Const("AmbientShowGrabHandles") == -711 &&
+           Const("AmbientShowHatching") == -712 &&
+           Const("AmbientDisplayAsDefault") == -713 &&
+           Const("AmbientSupportsMnemonics") == -714 &&
+           Const("AmbientAutoClip") == -715 &&
+           Const("AmbientAppearance") == -716 &&
+           Const("AmbientCodePage") == -725 &&
+           Const("DispIdUnknown") == -1,
+        "ambient dispid table matches olectl.h");
+    Assert(BoolConst("DefaultUserMode") &&
+           BoolConst("DefaultSupportsMnemonics") &&
+           BoolConst("DefaultMessageReflect") &&
+           BoolConst("DefaultAutoClip") &&
+           !BoolConst("DefaultUiDead") &&
+           !BoolConst("DefaultShowGrabHandles") &&
+           !BoolConst("DefaultShowHatching") &&
+           !BoolConst("DefaultDisplayAsDefault"),
+        "ambient defaults: VB6 container values");
+    var resolve = contract!.GetMethod("ResolveLocaleId")!;
+    Assert((int)resolve.Invoke(null, new object[] { 0, 0x0412 })!
+               == 0x0412,
+        "locale unset -> current culture (ko-KR 0x0412)");
+    Assert((int)resolve.Invoke(null,
+               new object[] { 0x0409, 0x0412 })! == 0x0409,
+        "explicit locale wins over current culture");
+    var dispIds = contract.GetMethod("ParentAmbientDispIds")!;
+    Assert(((int[])dispIds.Invoke(null,
+                new object[] { true, true, true })!)
+               .SequenceEqual(new[] { -701, -704, -703 }),
+        "parent sync notifies Back/Fore/Font");
+    Assert(((int[])dispIds.Invoke(null,
+                new object[] { false, true, false })!)
+               .SequenceEqual(new[] { -704 }),
+        "parent fore-color change notifies only ForeColor");
+    Assert(((int[])dispIds.Invoke(null,
+                new object[] { false, false, false })!).Length == 0,
+        "no parent change, no ambient notify");
+});
+
+Check("ocx site contract: notify dispatch + advise + freeze pairing",
+    () =>
+{
+    var assembly = System.Reflection.Assembly.LoadFrom(
+        Path.Combine(AppContext.BaseDirectory,
+            "VB7.WinForms.dll"));
+    var contract = assembly.GetType("VB7.WinForms.VbAxSiteContract")!;
+    var decide = contract.GetMethod("DecideNotify")!;
+    string Decide(int freeze, int suppress, bool inDispatch) =>
+        decide.Invoke(null,
+            new object[] { freeze, suppress, inDispatch })!
+            .ToString()!;
+    Assert(Decide(0, 0, false) == "Raise",
+        "live notification raises OcxPropertyChanged");
+    Assert(Decide(1, 0, false) == "SuppressFrozen",
+        "frozen (property page/verb) suppresses dispatch");
+    Assert(Decide(0, 1, false) == "SuppressReentrant",
+        "design-time apply suppresses dispatch");
+    Assert(Decide(0, 0, true) == "SuppressReentrant",
+        "reentrant OnChanged (from a get) suppressed");
+    Assert(Decide(2, 1, true) == "SuppressReentrant",
+        "reentrancy wins over freeze");
+
+    var advise = contract.GetMethod(
+        "AdviseMeansPropertyChanged")!;
+    var kindType = contract.GetNestedType("AdviseKind")!;
+    bool Means(string kind) => (bool)advise.Invoke(null,
+        new[] { Enum.Parse(kindType, kind) })!;
+    Assert(Means("DataChange") && Means("Save"),
+        "IAdviseSink data/save mean property changed");
+    Assert(!Means("ViewChange") && !Means("Rename") &&
+           !Means("Close"),
+        "view/rename/close never dirty the document");
+
+    // Freeze pairing: COM only on 0->1 and 1->0; underflow
+    // reported, depth pinned at 0.
+    var counterType = contract.GetNestedType("FreezeCounter")!;
+    var counter = Activator.CreateInstance(counterType)!;
+    bool Freeze() => (bool)counterType.GetMethod("Freeze")!
+        .Invoke(counter, null)!;
+    bool Unfreeze() => (bool)counterType.GetMethod("Unfreeze")!
+        .Invoke(counter, null)!;
+    int Depth() => (int)counterType.GetProperty("Depth")!
+        .GetValue(counter)!;
+    Assert(Depth() == 0 && Freeze() && Depth() == 1,
+        "first freeze calls COM");
+    Assert(!Freeze() && Depth() == 2,
+        "nested freeze does not re-call COM");
+    Assert(!Unfreeze() && Depth() == 1,
+        "inner unfreeze does not call COM");
+    Assert(Unfreeze() && Depth() == 0,
+        "outer unfreeze calls COM");
+    var args = new object?[] { null };
+    Assert(!(bool)counterType.GetMethod("TryUnfreeze")!
+               .Invoke(counter, args)! &&
+           args[0] is false && Depth() == 0,
+        "unfreeze underflow: reported, no COM, depth stays 0");
+    Assert(Freeze() && Unfreeze() && Depth() == 0,
+        "counter reusable after underflow");
+});
+
+Check("ocx site contract: host surface present in metadata", () =>
+{
+    // VB7.WinForms cannot load VbAxHost on Linux (AxHost base),
+    // so pin the new host surface at metadata level: ambient
+    // properties, notify event, freeze scope, sink interfaces.
+    var path = Path.Combine(AppContext.BaseDirectory,
+        "VB7.WinForms.dll");
+    using var stream = File.OpenRead(path);
+    using var pe = new System.Reflection.PortableExecutable
+        .PEReader(stream);
+    var reader = System.Reflection.Metadata.PEReaderExtensions
+        .GetMetadataReader(pe);
+    var members = new HashSet<string>();
+    var constants = new Dictionary<string, int>();
+    foreach (var typeHandle in reader.TypeDefinitions)
+    {
+        var type = reader.GetTypeDefinition(typeHandle);
+        var typeName = reader.GetString(type.Name);
+        foreach (var methodHandle in type.GetMethods())
+            members.Add(typeName + "." + reader.GetString(
+                reader.GetMethodDefinition(methodHandle).Name));
+        foreach (var eventHandle in type.GetEvents())
+            members.Add(typeName + "." + reader.GetString(
+                reader.GetEventDefinition(eventHandle).Name));
+        foreach (var fieldHandle in type.GetFields())
+        {
+            var field = reader.GetFieldDefinition(fieldHandle);
+            var fieldName = reader.GetString(field.Name);
+            members.Add(typeName + "." + fieldName);
+            if (typeName == "AmbientDispId" &&
+                !field.GetDefaultValue().IsNil)
+            {
+                var constant = reader.GetConstant(
+                    field.GetDefaultValue());
+                constants[fieldName] = BitConverter.ToInt32(
+                    reader.GetBlobBytes(constant.Value), 0);
+            }
+        }
+    }
+    foreach (var expected in new[]
+             {
+                 "VbAxHost.OcxPropertyChanged",
+                 "VbAxHost.get_AmbientFont",
+                 "VbAxHost.set_AmbientFont",
+                 "VbAxHost.get_AmbientSupportsMnemonics",
+                 "VbAxHost.get_AmbientMessageReflect",
+                 "VbAxHost.FreezeOcxEventScope",
+                 "VbAxHost.SuppressOcxPropertyNotify",
+                 "VbAxHost.get_OcxFreezeDepth",
+                 "PropertyNotifySink.OnChanged",
+                 "PropertyNotifySink.OnRequestEdit",
+                 "AdviseSink.OnDataChange",
+                 "AdviseSink.OnSave",
+                 "VbAxDesignSite.get_DesignMode",
+             })
+        Assert(members.Contains(expected),
+            "host surface has " + expected);
+    Assert(constants.TryGetValue("MessageReflect", out var mr) &&
+           mr == -706 &&
+           constants.TryGetValue("SupportsMnemonics", out var sm) &&
+           sm == -714 &&
+           constants.TryGetValue("ScaleUnits", out var su) &&
+           su == -707 &&
+           constants.TryGetValue("TextAlign", out var ta) &&
+           ta == -708 &&
+           constants.TryGetValue("UserMode", out var um) &&
+           um == -709,
+        "AmbientDispId aliases carry corrected olectl.h values");
 });
 
 Console.WriteLine($"IdeCheck: {checks - failures}/{checks} passed");

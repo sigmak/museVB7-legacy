@@ -935,6 +935,605 @@ Check("full-feature: OCX enum/constants/hidden/com-class/late-bound", () =>
         "Height is never dispatched to the OCX");
 });
 
+
+// ---- 7. early-bound interop generation (AxImp pattern) -----------------
+// Fixture shaped like a grid OCX: enum-heavy, indexed, write-only,
+// keyword-named (volatile), ByRef/optional (Missing + typed
+// defaults), SAFEARRAY, Currency/Date, Font/Picture dispatch slots,
+// putref, hidden, extender + plumbing members that must be skipped,
+// and events with ByRef Cancel. COM cannot run headless; the
+// contract is verified by generated-source assertions + Roslyn
+// compiling facade+types+interop+usage together.
+
+static AxTypeLibrary InteropLibrary() => new(
+    "InteropLib",
+    Guid.Parse("{11111111-2222-3333-4444-555555555555}"),
+    "8.0", "INTEROP.OCX", AxBitness.X86,
+    CoClasses: new[]
+    {
+        new AxCoClass("Spread",
+            Guid.Parse("{AAAAAAAA-0000-0000-0000-000000000001}"),
+            ProgId: "InteropLib.Spread",
+            DefaultInterface: "_DSpread",
+            EventInterface: "_DSpreadEvents",
+            EventInterfaceId:
+                Guid.Parse("{BBBBBBBB-0000-0000-0000-000000000002}"),
+            Properties: new[]
+            {
+                new AxProperty("Caption", -518, AxType.String),
+                new AxProperty("Rows", 13, AxType.Long),
+                new AxProperty("ScrollBars", 47,
+                    new AxType(AxVarType.Long,
+                        "ScrollBarsSettings",
+                        EnumName: "ScrollBarsSettings")),
+                new AxProperty("TextMatrix", 31, AxType.String,
+                    IndexParameters: new[]
+                    {
+                        new AxParameter("Row", AxType.Long),
+                        new AxParameter("Col", AxType.Long,
+                            Optional: true, DefaultValue: 1,
+                            HasDefault: true),
+                    }),
+                new AxProperty("CellValue", 32, AxType.Variant,
+                    CanPut: true, CanPutRef: true,
+                    IndexParameters: new[]
+                    {
+                        new AxParameter("Index", AxType.Long),
+                    }),
+                new AxProperty("WriteOnlySecret", 33, AxType.Long,
+                    CanGet: false),
+                new AxProperty("ReadOnlyInfo", 34, AxType.String,
+                    CanPut: false),
+                new AxProperty("volatile", 35, AxType.Long),
+                new AxProperty("Font", -512,
+                    new AxType(AxVarType.Dispatch, "IFontDisp"),
+                    CanPut: false, CanPutRef: true),
+                new AxProperty("Picture", -513,
+                    new AxType(AxVarType.Dispatch, "IPictureDisp"),
+                    CanPut: true, CanPutRef: true),
+                // Extender members: never in the interop contract.
+                new AxProperty("BackColor", -501,
+                    new AxType(AxVarType.UInt32, "OLE_COLOR")),
+                new AxProperty("Height", -1, AxType.Long),
+                new AxProperty("Names", 64,
+                    new AxType(AxVarType.String, IsArray: true,
+                        ElementType: AxType.String)),
+                new AxProperty("Scores", 65,
+                    new AxType(AxVarType.Long, IsArray: true,
+                        ElementType: AxType.Long)),
+                new AxProperty("Price", 66,
+                    new AxType(AxVarType.Currency)),
+                new AxProperty("When", 67,
+                    new AxType(AxVarType.Date)),
+                new AxProperty("Ratio", 68,
+                    new AxType(AxVarType.Single)),
+                new AxProperty("SmallCount", 69,
+                    new AxType(AxVarType.Short)),
+                new AxProperty("BigCount", 70,
+                    new AxType(AxVarType.Int64)),
+                new AxProperty("ColorValue", 71,
+                    new AxType(AxVarType.UInt32, "OLE_COLOR")),
+                new AxProperty("Helper", 73,
+                    new AxType(AxVarType.Dispatch, "SpreadHelper"),
+                    CanPut: true, CanPutRef: true),
+                new AxProperty("SecretMode", 74, AxType.Long,
+                    Hidden: true),
+            },
+            Methods: new[]
+            {
+                new AxMethod("AddItem", 30, AxType.Void, new[]
+                {
+                    new AxParameter("Item", AxType.String),
+                    new AxParameter("Index", AxType.Variant,
+                        Optional: true),
+                }),
+                // Duplicate signature, different DispId: first wins.
+                new AxMethod("AddItem", 99, AxType.Void, new[]
+                {
+                    new AxParameter("Item", AxType.String),
+                    new AxParameter("Index", AxType.Variant,
+                        Optional: true),
+                }),
+                new AxMethod("Configure", 71, AxType.Void, new[]
+                {
+                    // Date default is not a C# constant: Missing
+                    // semantics. Typed defaults follow it.
+                    new AxParameter("When",
+                        new AxType(AxVarType.Date),
+                        Optional: true,
+                        DefaultValue: new DateTime(2020, 1, 2),
+                        HasDefault: true),
+                    new AxParameter("Mode",
+                        new AxType(AxVarType.Long,
+                            "ScrollBarsSettings",
+                            EnumName: "ScrollBarsSettings"),
+                        Optional: true, DefaultValue: 3,
+                        HasDefault: true),
+                    new AxParameter("Caption", AxType.String,
+                        Optional: true, DefaultValue: "hi",
+                        HasDefault: true),
+                    new AxParameter("Price",
+                        new AxType(AxVarType.Currency),
+                        Optional: true, DefaultValue: 1.5m,
+                        HasDefault: true),
+                    new AxParameter("Enabled", AxType.Boolean,
+                        Optional: true, DefaultValue: true,
+                        HasDefault: true),
+                }),
+                new AxMethod("SetText", 8, AxType.Boolean, new[]
+                {
+                    new AxParameter("Col", AxType.Long),
+                    new AxParameter("Row",
+                        new AxType(AxVarType.Long, ByRef: true)),
+                    new AxParameter("Value",
+                        new AxType(AxVarType.Variant, ByRef: true)),
+                }),
+                new AxMethod("LoadData", 70, AxType.Boolean, new[]
+                {
+                    new AxParameter("Names",
+                        new AxType(AxVarType.String, IsArray: true,
+                            ElementType: AxType.String)),
+                    new AxParameter("Scores",
+                        new AxType(AxVarType.Long, ByRef: true,
+                            IsArray: true,
+                            ElementType: AxType.Long)),
+                    new AxParameter("Mode",
+                        new AxType(AxVarType.Long,
+                            "ScrollBarsSettings",
+                            EnumName: "ScrollBarsSettings"),
+                        Optional: true, DefaultValue: 3,
+                        HasDefault: true),
+                }),
+                new AxMethod("SumAll", 72,
+                    new AxType(AxVarType.Double), new[]
+                    {
+                        new AxParameter("Values",
+                            new AxType(AxVarType.Variant,
+                                IsArray: true,
+                                ElementType: AxType.Variant),
+                            IsParamArray: true),
+                    }),
+                new AxMethod("Refresh", -550, AxType.Void),
+                // Method sharing a property name: renamed, DispId
+                // still drives dispatch.
+                new AxMethod("Rows", 80, AxType.Void),
+                // Plumbing: skipped.
+                new AxMethod("_NewEnum", -4,
+                    new AxType(AxVarType.Unknown), Hidden: true),
+                new AxMethod("QueryInterface", 0x60000000,
+                    AxType.Long),
+            },
+            Events: new[]
+            {
+                new AxEvent("Click", -600, IsDefault: true),
+                new AxEvent("BeforeEdit", 80, new[]
+                {
+                    new AxParameter("Row", AxType.Long),
+                    new AxParameter("Cancel",
+                        new AxType(AxVarType.Boolean, ByRef: true)),
+                    new AxParameter("Mode",
+                        new AxType(AxVarType.Long, "EditMode",
+                            EnumName: "EditMode")),
+                }),
+                new AxEvent("LeaveCell", 81, new[]
+                {
+                    new AxParameter("Col",
+                        new AxType(AxVarType.Short)),
+                    new AxParameter("Cancel",
+                        new AxType(AxVarType.Short, ByRef: true)),
+                    new AxParameter("NewValue",
+                        new AxType(AxVarType.String, ByRef: true)),
+                }),
+                new AxEvent("DataLoaded", 82, new[]
+                {
+                    new AxParameter("Names",
+                        new AxType(AxVarType.String, IsArray: true,
+                            ElementType: AxType.String)),
+                }),
+            },
+            DefaultInterfaceId:
+                Guid.Parse("{AAAAAAAA-0000-0000-0000-00000000000A}")),
+        new AxCoClass("SpreadHelper",
+            Guid.Parse("{CCCCCCCC-0000-0000-0000-000000000003}"),
+            ProgId: "InteropLib.SpreadHelper",
+            DefaultInterface: "_DSpreadHelper",
+            IsControl: false,
+            Properties: new[]
+            {
+                new AxProperty("Title", 1, AxType.String),
+                // Not a control: Height is a real member here.
+                new AxProperty("Height", 2, AxType.Long),
+            },
+            Methods: new[]
+            {
+                new AxMethod("Compute", 3, AxType.Long, new[]
+                {
+                    new AxParameter("Value", AxType.Long),
+                    new AxParameter("Scale", AxType.Long,
+                        Optional: true),
+                }),
+            },
+            DefaultInterfaceId:
+                Guid.Parse("{CCCCCCCC-0000-0000-0000-00000000000C}")),
+    },
+    Enums: new[]
+    {
+        new AxEnum("ScrollBarsSettings", new[]
+        {
+            new AxEnumMember("flexNone", 0),
+            new AxEnumMember("flexHorizontal", 1),
+            new AxEnumMember("flexVertical", 2),
+            new AxEnumMember("flexBoth", 3),
+        }),
+        new AxEnum("EditMode", new[]
+        {
+            new AxEnumMember("emNone", 0),
+            new AxEnumMember("emEdit", 1),
+        }),
+    });
+
+Check("interop: default+event interfaces, DispIds, MarshalAs", () =>
+{
+    var library = InteropLibrary();
+    var spread = library.Classes[0];
+    var interop = AxInteropGenerator.Generate(library, spread);
+    Assert(interop == AxInteropGenerator.Generate(library, spread),
+        "generation is deterministic");
+    Assert(AxInteropGenerator.InterfaceNameFor(library, spread) ==
+           "_DSpread" &&
+           AxInteropGenerator.EventInterfaceNameFor(
+               library, spread) == "_DSpreadEvents" &&
+           AxInteropGenerator.FullInterfaceNameFor(
+               library, spread) ==
+               "VB7.ActiveX.Generated.InteropLib.Interop._DSpread",
+        "interface names resolve through the generator");
+    foreach (var text in new[]
+    {
+        "namespace VB7.ActiveX.Generated.InteropLib.Interop",
+        "ComImport",
+        "Guid(\"AAAAAAAA-0000-0000-0000-00000000000A\")",
+        "Guid(\"BBBBBBBB-0000-0000-0000-000000000002\")",
+        "ComInterfaceType.InterfaceIsIDispatch",
+        "public interface _DSpread",
+        "public interface _DSpreadEvents",
+        // Stock Caption + BStr both directions.
+        "DispId(-518)",
+        "[return: System.Runtime.InteropServices.MarshalAs(" +
+            "System.Runtime.InteropServices.UnmanagedType.BStr)]",
+        "[param: System.Runtime.InteropServices.MarshalAs(" +
+            "System.Runtime.InteropServices.UnmanagedType.BStr)]",
+        // Enum-typed property uses the generated enum.
+        "VB7.ActiveX.Generated.InteropLib.ScrollBarsSettings " +
+            "ScrollBars",
+        // Indexed: get_/set_, optional index default on the
+        // getter only, put+putref indexed pair.
+        "string get_TextMatrix(int row, int col = 1);",
+        "void set_TextMatrix(int row, " +
+            "[System.Runtime.InteropServices.Optional] int col, " +
+            "[System.Runtime.InteropServices.MarshalAs(" +
+            "System.Runtime.InteropServices.UnmanagedType.BStr)] " +
+            "string value);",
+        "object get_CellValue(int index);",
+        "void set_CellValue(int index, ",
+        "void set_CellValueRef(int index, ",
+        // Write-only / read-only / keyword name.
+        "int WriteOnlySecret { set; }",
+        "string ReadOnlyInfo",
+        "int @volatile { get; set; }",
+        // Font putref-only setter; Picture put + putref method.
+        "// Font: type-library type IFontDisp",
+        "object Font",
+        "void set_PictureRef(",
+        "void set_HelperRef(",
+        // SAFEARRAY typed arrays + sub-types.
+        "string[] Names",
+        "int[] Scores",
+        "UnmanagedType.SafeArray, SafeArraySubType = " +
+            "System.Runtime.InteropServices.VarEnum.VT_BSTR",
+        "VarEnum.VT_I4",
+        // Currency/Date/exact widths/OLE_COLOR.
+        "decimal Price",
+        "UnmanagedType.Currency",
+        "System.DateTime When { get; set; }",
+        "// When: VT_DATE (OADate)",
+        "float Ratio { get; set; }",
+        "short SmallCount { get; set; }",
+        "long BigCount { get; set; }",
+        "uint ColorValue { get; set; }",
+        "// ColorValue: OLE_COLOR",
+        // Hidden member present, browsable-never.
+        "int SecretMode { get; set; }",
+        "EditorBrowsableState.Never",
+        // Optional: Missing object vs typed defaults.
+        "void AddItem(",
+        "UnmanagedType.Struct), " +
+            "System.Runtime.InteropServices.Optional] " +
+            "object index);",
+        "pass System.Type.Missing to omit it",
+        "ScrollBarsSettings.flexBoth",
+        "string caption = \"hi\"",
+        "decimal price = 1.5m",
+        "bool enabled = true",
+        // ByRef scalars/arrays, ParamArray SAFEARRAY.
+        "bool SetText(int col, ref int row, ",
+        "ref object value);",
+        "bool LoadData(",
+        "ref int[] scores",
+        "double SumAll(",
+        "object[] values);",
+        "VarEnum.VT_VARIANT",
+        "// ParamArray: pass one SAFEARRAY argument.",
+        "void Refresh();",
+        "DispId(-550)",
+        "void Rows_Method();",
+        // Events: DispId methods, ByRef cancel, enum, array.
+        "void Click();",
+        "DispId(-600)",
+        "void BeforeEdit(int row, ",
+        "ref bool cancel, " +
+            "VB7.ActiveX.Generated.InteropLib.EditMode mode);",
+        "void LeaveCell(short col, ref short cancel, " +
+            "[System.Runtime.InteropServices.MarshalAs(" +
+            "System.Runtime.InteropServices.UnmanagedType.BStr)] " +
+            "ref string newValue);",
+        "void DataLoaded(",
+        "string[] names);",
+        "// duplicate method AddItem skipped",
+    })
+        Assert(interop.Contains(text),
+            $"interop should contain: {text}");
+    foreach (var absent in new[]
+    {
+        "BackColor", // extender (host-forwarded), skipped
+        "Height",    // extender geometry, skipped
+        "_NewEnum",  // plumbing
+        "QueryInterface", // vtable-only plumbing
+        "DispId(99)",     // duplicate AddItem loses
+    })
+        Assert(!interop.Contains(absent),
+            $"interop should not contain: {absent}");
+    // ReadOnlyInfo has a getter and no setter.
+    var readOnly = interop.IndexOf("string ReadOnlyInfo",
+        StringComparison.Ordinal);
+    var nextMember = interop.IndexOf("int @volatile",
+        StringComparison.Ordinal);
+    var readOnlyBlock = interop[readOnly..nextMember];
+    Assert(readOnlyBlock.Contains("get;") &&
+           !readOnlyBlock.Contains("set;"),
+        "read-only property has no setter");
+
+    // Non-control coclass: Height is real, optional Scale is
+    // Missing-semantics, no event interface (no events/IID).
+    var helper = AxInteropGenerator.Generate(
+        library, library.Classes[1]);
+    Assert(helper.Contains("public interface _DSpreadHelper") &&
+           helper.Contains(
+               "Guid(\"CCCCCCCC-0000-0000-0000-00000000000C\")") &&
+           helper.Contains("int Height { get; set; }") &&
+           helper.Contains("int Compute(int value, ") &&
+           helper.Contains("object scale);"),
+        "helper interop: " + helper);
+});
+
+Check("interop: empty IID skipped; shared names uniquified", () =>
+{
+    var library = InteropLibrary();
+    var noIid = library.Classes[0] with
+    {
+        DefaultInterfaceId = Guid.Empty,
+    };
+    var interop = AxInteropGenerator.Generate(library, noIid);
+    Assert(interop.Contains("Default interface skipped") &&
+           !interop.Contains("public interface _DSpread\n") &&
+           !interop.Contains("00000000-0000-0000-0000-000000000000") &&
+           interop.Contains("public interface _DSpreadEvents"),
+        "empty default IID: event interface only, no Guid.Empty");
+    var neither = noIid with { EventInterfaceId = Guid.Empty };
+    var commentOnly = AxInteropGenerator.Generate(library, neither);
+    Assert(!commentOnly.Contains("namespace") &&
+           commentOnly.Contains("Event interface skipped"),
+        "both IIDs empty: comments only");
+
+    var shared = new AxTypeLibrary("SharedLib", CoClasses: new[]
+    {
+        new AxCoClass("First", Guid.NewGuid(),
+            DefaultInterface: "_DShared",
+            DefaultInterfaceId: Guid.NewGuid()),
+        new AxCoClass("Second", Guid.NewGuid(),
+            DefaultInterface: "_DShared",
+            DefaultInterfaceId: Guid.NewGuid()),
+    });
+    Assert(AxInteropGenerator.InterfaceNameFor(
+               shared, shared.Classes[0]) == "_DShared_First" &&
+           AxInteropGenerator.InterfaceNameFor(
+               shared, shared.Classes[1]) == "_DShared_Second",
+        "shared interface name gets per-coclass suffixes");
+});
+
+Check("interop: DefaultInterfaceId JSON round-trip + back-compat", () =>
+{
+    var library = InteropLibrary();
+    var json = AxTypeLibraryJson.SerializeResult(library);
+    Assert(json.Contains("\"defaultInterfaceId\""),
+        "wire format carries defaultInterfaceId");
+    Assert(AxTypeLibraryJson.TryParseResult(json,
+               out var parsed, out var error) && parsed is not null,
+        "round-trip parses: " + error);
+    Assert(parsed!.Classes[0].DefaultInterfaceId ==
+               library.Classes[0].DefaultInterfaceId &&
+           parsed.Classes[1].DefaultInterfaceId ==
+               library.Classes[1].DefaultInterfaceId &&
+           parsed.Classes[0].EventInterfaceId ==
+               library.Classes[0].EventInterfaceId,
+        "default/event interface IIDs survive JSON");
+
+    // Helper JSON from before DefaultInterfaceId existed: the key
+    // is absent and must parse as Guid.Empty, not an error.
+    var libObj = AxTypeLibraryJson.SerializeLibrary(library);
+    foreach (var node in (System.Text.Json.Nodes.JsonArray)
+                 libObj["classes"]!)
+        ((System.Text.Json.Nodes.JsonObject)node!)
+            .Remove("defaultInterfaceId");
+    var oldJson = new System.Text.Json.Nodes.JsonObject
+    {
+        ["ok"] = true,
+        ["library"] = libObj,
+    }.ToJsonString();
+    Assert(AxTypeLibraryJson.TryParseResult(oldJson,
+               out var old, out var oldError) && old is not null,
+        "old JSON parses: " + oldError);
+    Assert(old!.Classes.All(c =>
+               c.DefaultInterfaceId == Guid.Empty) &&
+           old.Classes[0].Props.Count ==
+               library.Classes[0].Props.Count,
+        "missing defaultInterfaceId -> Guid.Empty, model intact");
+});
+
+Check("interop: facade+types+interop+usage compiles (Roslyn)", () =>
+{
+    var library = InteropLibrary();
+    var usage = """
+        using VB7.ActiveX.Generated.InteropLib;
+        using VB7.ActiveX.Generated.InteropLib.Interop;
+        sealed class Sink : _DSpreadEvents
+        {
+            public void Click() { }
+            public void BeforeEdit(int row, ref bool cancel,
+                EditMode mode) { cancel = mode == EditMode.emEdit; }
+            public void LeaveCell(short col, ref short cancel,
+                ref string newValue) { }
+            public void DataLoaded(string[] names) { }
+        }
+        static class UseInterop
+        {
+            static void M(_DSpread grid, _DSpreadHelper helper)
+            {
+                grid.Rows = 5;
+                grid.ScrollBars = ScrollBarsSettings.flexBoth;
+                string cell = grid.get_TextMatrix(0);
+                grid.set_TextMatrix(0, 1, "x");
+                grid.AddItem("a", System.Type.Missing);
+                grid.Configure(System.Type.Missing);
+                grid.Configure(System.Type.Missing,
+                    ScrollBarsSettings.flexBoth, "cap", 2.5m, false);
+                int row = 1;
+                object value = null;
+                bool ok = grid.SetText(1, ref row, ref value);
+                int[] scores = new int[0];
+                grid.LoadData(new[] { "a" }, ref scores);
+                double total = grid.SumAll(new object[] { 1, 2 });
+                grid.Font = null;
+                grid.Picture = null;
+                grid.set_PictureRef(null);
+                grid.@volatile = 3;
+                grid.WriteOnlySecret = 1;
+                string info = grid.ReadOnlyInfo;
+                helper.Height = 10;
+                int computed = helper.Compute(21, System.Type.Missing);
+                var sink = new Sink();
+            }
+        }
+        """;
+    var code = usage +
+        AxWrapperGenerator.GenerateTypes(library) +
+        AxWrapperGenerator.Generate(library, library.Classes[0]) +
+        AxWrapperGenerator.Generate(library, library.Classes[1]);
+    Assert(code.Contains("public sealed class AxSpread") &&
+           code.Contains("public interface _DSpread"),
+        "Generate emits facade and interop together");
+    var refDir = VbCompiler.FindWindowsDesktopRefDir();
+    Assert(refDir is not null, "WindowsDesktop ref pack found");
+    var references = new List<Microsoft.CodeAnalysis.MetadataReference>();
+    foreach (var path in ((string)AppContext.GetData(
+                 "TRUSTED_PLATFORM_ASSEMBLIES")!)
+             .Split(Path.PathSeparator))
+        references.Add(Microsoft.CodeAnalysis.MetadataReference
+            .CreateFromFile(path));
+    foreach (var dll in Directory.GetFiles(refDir!, "*.dll"))
+        references.Add(Microsoft.CodeAnalysis.MetadataReference
+            .CreateFromFile(dll));
+    foreach (var name in new[] { "VB7.WinForms.dll",
+                                 "VB7.Runtime.dll" })
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, name);
+        Assert(File.Exists(path), name + " next to WinFormsCheck");
+        references.Add(Microsoft.CodeAnalysis.MetadataReference
+            .CreateFromFile(path));
+    }
+    var compilation = Microsoft.CodeAnalysis.CSharp
+        .CSharpCompilation.Create("InteropWrapper",
+            new[] { Microsoft.CodeAnalysis.CSharp
+                .CSharpSyntaxTree.ParseText(code) },
+            references,
+            new Microsoft.CodeAnalysis.CSharp
+                .CSharpCompilationOptions(
+                    Microsoft.CodeAnalysis.OutputKind
+                        .DynamicallyLinkedLibrary));
+    using var stream = new MemoryStream();
+    var result = compilation.Emit(stream);
+    var errors = result.Diagnostics
+        .Where(d => d.Severity ==
+            Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
+        .Select(d => d.ToString()).ToList();
+    Assert(result.Success && errors.Count == 0,
+        "interop compiles: " + string.Join(" | ", errors.Take(5)));
+});
+
+Check("interop: project compile emits interop in generated C#", () =>
+{
+    const string frm = """
+        VERSION 5.00
+        Begin VB.Form Form1
+           Caption = "Interop"
+           ClientHeight = 4000
+           ClientWidth = 6000
+           Begin InteropLib.Spread spr
+              Height = 2000
+              Left = 120
+              Top = 120
+              Width = 4000
+              Rows = 5
+           End
+        End
+        Option Explicit
+        Private Sub Form_Load()
+            spr.Rows = 6
+            spr.AddItem "x"
+            Dim helper As New InteropLib.SpreadHelper
+            Debug.Print helper.Compute(21)
+        End Sub
+        Private Sub spr_Click()
+            Debug.Print "clicked"
+        End Sub
+        """;
+    CompileResult result;
+    try
+    {
+        result = VbCompiler.CompileProject(
+        new[] { new ModuleInput(frm, "Form1", ModuleKind.Form) },
+        "InteropApp",
+        new CompileOptions(WinForms: true, StartupForm: "Form1",
+            ActiveXTypeLibraries: new[] { InteropLibrary() }));
+    }
+    catch (CompileException ex)
+    {
+        throw new InvalidOperationException(string.Join(" | ",
+            ex.Message.Split('\n').Take(4)));
+    }
+    var cs = result.GeneratedCSharp;
+    Assert(result.Dll.Length > 0, "dll produced");
+    foreach (var text in new[]
+    {
+        "public sealed class AxSpread",
+        "namespace VB7.ActiveX.Generated.InteropLib.Interop",
+        "public interface _DSpread",
+        "Guid(\"AAAAAAAA-0000-0000-0000-00000000000A\")",
+        "public interface _DSpreadEvents",
+    })
+        Assert(cs.Contains(text),
+            $"generated C# should contain: {text}");
+});
+
 Console.WriteLine(failures == 0
     ? $"WinFormsCheck: {checks}/{checks} passed"
     : $"WinFormsCheck: {checks - failures}/{checks} passed, {failures} failed");
