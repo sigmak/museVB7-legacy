@@ -18,7 +18,7 @@ VB6/VS/SharpDevelop가 OCX마다 따로 대응하지 않는 이유는 컨테이�
 | 6 | 동사/속성 페이지: EnumVerbs/DoVerb(실제 client site), ISpecifyPropertyPages, 디자인 중 이벤트 freeze | 🟡 동사 사이트 null, -7 동사 누락 | 🟡 실제 사이트+rect, -7 자체 디자이너 우선, freeze ref-count 스코프 | `VbAxHost.ExecuteOcxVerb`, `OcxVerbs` |
 | 7 | Site 인터페이스: IOleClientSite/IOleInPlaceSite/IOleControlSite/ISimpleFrameSite (AxHost 내부), IPropertyNotifySink, IAdviseSink | ❌ notify advise 없음, 이벤트 sink가 notify 포인트까지 advise | 🟡 전용 notify sink(OnChanged→dirty+인스펙터, OnRequestEdit 허용), IAdviseSink, 포인트 분리 | `VbAxHost`, `DesignerSession.ClassifyOcxNotify` |
 | 8 | 이벤트: connection point, 전 source 인터페이스, ByRef Cancel | ✅ | ✅ notify 포인트 제외로 안전화 | `VbAxHost.AxEventSink` |
-| 9 | 디자인 타임: 마우스 소유, 선택, 드래그/크기 조절, 우클릭 메뉴, 클립보드, 잠금 | ✅ | ✅ | `DesignCanvas`, `CanvasMouseRouting` |
+| 9 | 디자인 타임: 마우스+커서 소유(기하학적 영역, WM_SETCURSOR 포함), 선택/이동, 드래그/크기 조절, 우클릭 메뉴, 클립보드, 잠금. 내부 조작은 런타임 전용, 내부 디자이너는 동사/속성 페이지로만 진입 | 🟡 HWND 부모 관계만으로 소유자 판정, WM_SETCURSOR 미가로채기 → OCX마다 십자 커서/드래그 상이 | 🟡 영역 전체 디자이너 소유, 이동 십자 통일(선택 여부 무관), 헤드리스 행렬 검사 | `DesignCanvas`, `CanvasMouseRouting` |
 | 10 | 오류 격리: OCX 실패가 IDE를 죽이거나 조용히 플레이스홀더로 교체하지 않음, 구체 진단 | ✅ | ✅ notify/ambient 실패도 진단만 | `OcxDiagnostic`, `AxHosting.Decide` |
 
 ## 호출 방식 (2번) 상세

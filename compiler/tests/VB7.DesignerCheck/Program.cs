@@ -2667,12 +2667,59 @@ Check("mouse routing: foreign child intercepted, rest passes", () =>
     Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.Wheel,
         DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
         DesignerMouseAction.Swallow, "OCX wheel inert at design time");
+    // WM_SETCURSOR is designer-owned over designed controls:
+    // answering it is what stops an OCX restoring its own
+    // cursor over the move cross (per-OCX cross difference).
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.SetCursor,
+        DesignerMouseTarget.ForeignChildWindow, gestureActive: false) ==
+        DesignerMouseAction.DesignerCursor,
+        "OCX set-cursor answered by designer");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.SetCursor,
+        DesignerMouseTarget.DesignedVisual, gestureActive: false) ==
+        DesignerMouseAction.DesignerCursor,
+        "visual set-cursor answered by designer");
+    // Geometric area ownership: same decisions whatever window
+    // the message was aimed at (non-descendant OCX window,
+    // windowless site, transparent part).
+    foreach (var (message, expected) in new[]
+    {
+        (DesignerMouseMessage.LeftDown,
+            DesignerMouseAction.DesignerGesture),
+        (DesignerMouseMessage.Move,
+            DesignerMouseAction.DesignerGesture),
+        (DesignerMouseMessage.LeftUp,
+            DesignerMouseAction.Swallow),
+        (DesignerMouseMessage.LeftDoubleClick,
+            DesignerMouseAction.DesignerDoubleClick),
+        (DesignerMouseMessage.RightDown,
+            DesignerMouseAction.DesignerContextMenu),
+        (DesignerMouseMessage.ContextMenu,
+            DesignerMouseAction.DesignerContextMenu),
+        (DesignerMouseMessage.RightUp,
+            DesignerMouseAction.Swallow),
+        (DesignerMouseMessage.Wheel,
+            DesignerMouseAction.Swallow),
+        (DesignerMouseMessage.SetCursor,
+            DesignerMouseAction.DesignerCursor),
+    })
+        Assert(CanvasMouseRouting.Decide(message,
+            DesignerMouseTarget.DesignedControlArea,
+            gestureActive: false) == expected,
+            $"area {message} routed to designer");
     // Idle, everything else passes through: the designed visual
-    // itself (standard controls keep their handler path, no
-    // double-fire), designer surfaces/adornments, outside canvas.
+    // itself (mouse messages keep their handler path, no
+    // double-fire; only its cursor is designer-owned),
+    // designer surfaces/adornments, outside canvas.
+    foreach (var message in Enum.GetValues<DesignerMouseMessage>())
+        Assert(CanvasMouseRouting.Decide(message,
+            DesignerMouseTarget.DesignedVisual,
+            gestureActive: false) ==
+            (message == DesignerMouseMessage.SetCursor
+                ? DesignerMouseAction.DesignerCursor
+                : DesignerMouseAction.PassThrough),
+            $"idle {message} to designed visual");
     foreach (var target in new[]
     {
-        DesignerMouseTarget.DesignedVisual,
         DesignerMouseTarget.CanvasSurface,
         DesignerMouseTarget.Adornment,
         DesignerMouseTarget.OutsideCanvas,
@@ -2698,6 +2745,11 @@ Check("mouse routing: foreign child intercepted, rest passes", () =>
             target, gestureActive: true) ==
             DesignerMouseAction.DesignerGesture,
             $"gesture up to {target} finishes designer gesture");
+        Assert(CanvasMouseRouting.Decide(
+            DesignerMouseMessage.SetCursor, target,
+            gestureActive: true) ==
+            DesignerMouseAction.DesignerCursor,
+            $"gesture set-cursor to {target} stays designer-locked");
         foreach (var message in new[]
         {
             DesignerMouseMessage.LeftDown,
@@ -2932,6 +2984,109 @@ Check("gesture equivalence: standard vs OCX-hosted drag", () =>
     Assert(standardEsc == ocxEsc &&
            standardEsc.Left == 300 && standardEsc.Top == 240,
         "Esc restores both paths to the exact start");
+});
+
+Check("move affordance uniform: kind x shape x selection", () =>
+{
+    // 2026-12-14 Windows retest: some OCXs showed the move
+    // cross and dragged, others did neither. The affordance
+    // must depend only on movability + resize band — never on
+    // control kind, window shape, or selection state.
+    foreach (var kind in new[]
+    {
+        DesignerControlKind.Standard,
+        DesignerControlKind.Custom,
+        DesignerControlKind.Ocx,
+        DesignerControlKind.NonVisual,
+    })
+    foreach (var shape in Enum.GetValues<DesignerWindowShape>())
+    foreach (var selected in new[] { false, true })
+    {
+        Assert(CanvasMouseRouting.HoverCursor(kind, shape,
+            selected, movable: true, resizeHandle: null) ==
+            DesignerCursorKind.Move,
+            $"{kind}/{shape}/selected={selected} interior is move");
+        Assert(CanvasMouseRouting.HoverCursor(kind, shape,
+            selected, movable: false, resizeHandle: null) ==
+            DesignerCursorKind.Default,
+            $"{kind}/{shape} locked/docked interior is default");
+        Assert(CanvasMouseRouting.HoverCursor(kind, shape,
+            selected, movable: true, resizeHandle: "se") ==
+            DesignerCursorKind.ResizeNWSE,
+            $"{kind}/{shape} resize band wins over move");
+    }
+    // Form/menu/layout-owned interiors never promise a move,
+    // whatever the window shape.
+    foreach (var kind in new[]
+    {
+        DesignerControlKind.Form,
+        DesignerControlKind.Menu,
+        DesignerControlKind.LayoutOwned,
+    })
+    foreach (var shape in Enum.GetValues<DesignerWindowShape>())
+        Assert(CanvasMouseRouting.HoverCursor(kind, shape,
+            selected: true, movable: true, resizeHandle: null) ==
+            DesignerCursorKind.Default,
+            $"{kind}/{shape} interior is not a move affordance");
+    // Gesture cursor lock: move cross while moving, resize
+    // shape while resizing, default for rubber-band/idle.
+    Assert(CanvasMouseRouting.GestureCursor(
+        CanvasGestureKind.Move, null) == DesignerCursorKind.Move,
+        "move gesture locks the cross");
+    Assert(CanvasMouseRouting.GestureCursor(
+        CanvasGestureKind.Resize, "e") ==
+        DesignerCursorKind.ResizeWE, "resize gesture locks shape");
+    Assert(CanvasMouseRouting.GestureCursor(
+        CanvasGestureKind.RubberBand, null) ==
+        DesignerCursorKind.Default, "rubber-band cursor default");
+
+    // Geometric owner choice: deepest wins (child in a Frame /
+    // OCX in a container), then smallest, then front-most
+    // z-order among overlapping siblings — point decides, not
+    // HWND ancestry, so non-descendant/windowless OCX windows
+    // route to the same owner as a foreign child window.
+    Assert(CanvasMouseRouting.ChooseHitCandidate(
+        Array.Empty<DesignerHitCandidate>()) == -1,
+        "no hit candidate, no owner");
+    Assert(CanvasMouseRouting.ChooseHitCandidate(new[]
+    {
+        new DesignerHitCandidate(Depth: 1, Area: 10000, ZOrder: 0),
+        new DesignerHitCandidate(Depth: 2, Area: 4000, ZOrder: 5),
+    }) == 1, "nested control beats its container");
+    Assert(CanvasMouseRouting.ChooseHitCandidate(new[]
+    {
+        new DesignerHitCandidate(Depth: 1, Area: 10000, ZOrder: 0),
+        new DesignerHitCandidate(Depth: 1, Area: 4000, ZOrder: 5),
+    }) == 1, "smaller overlapping sibling wins");
+    Assert(CanvasMouseRouting.ChooseHitCandidate(new[]
+    {
+        new DesignerHitCandidate(Depth: 1, Area: 4000, ZOrder: 3),
+        new DesignerHitCandidate(Depth: 1, Area: 4000, ZOrder: 1),
+    }) == 1, "front-most overlapping sibling wins");
+
+    // Design-time vs run-time distinction, routing level:
+    // click/drag = select/move, double-click = handler,
+    // right-click = designer menu (verbs/property pages are
+    // the only internal-designer entry), wheel/internal
+    // interaction inert. Run time has no such routing: the
+    // made program's OCX is fully interactive.
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.LeftDown,
+        DesignerMouseTarget.DesignedControlArea, false) ==
+        DesignerMouseAction.DesignerGesture,
+        "design-time click selects/moves, never OCX-internal");
+    Assert(CanvasMouseRouting.Decide(
+        DesignerMouseMessage.LeftDoubleClick,
+        DesignerMouseTarget.DesignedControlArea, false) ==
+        DesignerMouseAction.DesignerDoubleClick,
+        "design-time double-click opens handler");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.RightDown,
+        DesignerMouseTarget.DesignedControlArea, false) ==
+        DesignerMouseAction.DesignerContextMenu,
+        "design-time right-click is designer menu + verbs");
+    Assert(CanvasMouseRouting.Decide(DesignerMouseMessage.Wheel,
+        DesignerMouseTarget.DesignedControlArea, false) ==
+        DesignerMouseAction.Swallow,
+        "design-time wheel does not reach OCX internals");
 });
 
 Check("context menu lifetime: click dispatch after close", () =>
