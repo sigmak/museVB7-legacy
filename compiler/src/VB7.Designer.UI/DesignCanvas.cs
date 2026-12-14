@@ -20,15 +20,25 @@ namespace VB7.Designer;
 // bitness matches this process; otherwise a labeled placeholder
 // with the reason plus a guidance banner (never a crash).
 //
-// Mouse ownership: a real OCX (and any designed visual with inner
-// windows) receives mouse messages on its own child window, never
-// on the wrapper the canvas wired handlers to — fpSpread displayed
-// and resized but could not be drag-moved (2026-12-14). Like the
-// VS/Delphi designers, the canvas owns the mouse at design time:
-// an Application message filter intercepts messages aimed at
-// foreign child windows of designed visuals and routes them to
-// the gesture handlers, swallowing the originals so the control
-// stays inert. Policy: CanvasMouseRouting (Designer.Core).
+// Mouse + cursor ownership: a real OCX (and any designed visual
+// with inner windows) receives mouse messages on its own child
+// window, never on the wrapper the canvas wired handlers to —
+// fpSpread displayed and resized but could not be drag-moved
+// (2026-12-14). Like the VS/Delphi designers, the canvas owns
+// the mouse AND the cursor at design time over the whole
+// designed-control area (geometric hit test, not HWND ancestry:
+// an OCX window parented to the site, a windowless OCX, or one
+// answering WM_SETCURSOR with its own cursor must not change
+// the move affordance — 2026-12-14 retest, some OCXs showed the
+// move cross and dragged, others did neither). An Application
+// message filter routes those messages to the gesture handlers
+// and swallows the originals, so the control stays inert:
+// design-time click/drag selects/moves, handles resize,
+// double-click opens the default handler, right-click shows
+// the designer menu (OCX verbs/property pages are the only
+// entry into the control's internal designer). Internal OCX
+// interaction happens only at run time (F5 / made exe).
+// Policy: CanvasMouseRouting (Designer.Core).
 // ---------------------------------------------------------------------
 
 public sealed class DesignCanvas : Panel, IMessageFilter
@@ -80,6 +90,9 @@ public sealed class DesignCanvas : Panel, IMessageFilter
     private readonly HashSet<(FrmControl Control, int DispId)>
         _pendingOcxNotify = new();
     private bool _ocxNotifyScheduled;
+    // OLE palette drag in progress: mouse messages belong to
+    // the drag-drop machinery, not the gesture filter.
+    private bool _paletteDragActive;
 
     /// <summary>Display DPI scale (1.0 = 96 DPI). Handle/band sizes
     /// are constant physical size: they scale with DPI, not zoom.</summary>
@@ -281,9 +294,25 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         MouseUp += OnMouseUp;
         _session.Changed += OnSessionChanged;
         DragEnter += (_, e) =>
-            e.Effect = e.Data?.GetDataPresent(typeof(PaletteItem)) == true
+        {
+            _paletteDragActive =
+                e.Data?.GetDataPresent(typeof(PaletteItem)) == true;
+            e.Effect = _paletteDragActive
                 ? DragDropEffects.Copy : DragDropEffects.None;
-        DragDrop += OnPaletteDrop;
+        };
+        DragOver += (_, e) =>
+        {
+            _paletteDragActive =
+                e.Data?.GetDataPresent(typeof(PaletteItem)) == true;
+            e.Effect = _paletteDragActive
+                ? DragDropEffects.Copy : DragDropEffects.None;
+        };
+        DragLeave += (_, _) => _paletteDragActive = false;
+        DragDrop += (_, e) =>
+        {
+            _paletteDragActive = false;
+            OnPaletteDrop(null, e);
+        };
         // Intercept mouse messages aimed at foreign child windows
         // of designed visuals (the real OCX window inside
         // VbAxHost, inner parts of custom/.NET controls): they
@@ -304,15 +333,28 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         base.Dispose(disposing);
     }
 
-    // ---- foreign-child mouse interception ------------------------------
+    // ---- designer mouse + cursor ownership ---------------------------
     //
-    // Routing policy (which messages, swallow or pass) is
-    // CanvasMouseRouting.Decide in Designer.Core; this is only the
-    // Win32 translation. Messages to a designed visual itself, to
-    // designer surfaces/adornments, or outside this canvas pass
-    // through untouched, so standard controls keep their existing
-    // handler path and nothing double-fires.
+    // Routing policy (which messages, swallow or pass, which
+    // cursor) is CanvasMouseRouting in Designer.Core; this is
+    // only the Win32 translation. The owner of a mouse point is
+    // decided GEOMETRICALLY (innermost/front-most shown visual
+    // containing the point), not by HWND ancestry: an OCX whose
+    // in-place window is parented to the site/client instead of
+    // the AxHost wrapper, a windowless OCX, or one covering only
+    // part of its host bounds routes exactly like a standard
+    // control. Ancestry is only a fallback for child windows
+    // extending outside the visual's bounds. WM_SETCURSOR is
+    // intercepted too — answering it is cursor ownership;
+    // setting Cursor.Current on mouse-move alone lets the OCX
+    // restore its own cursor right after (the per-OCX move-cross
+    // difference, 2026-12-14). Adornments (grips/frame) and
+    // designer surfaces outside any designed control keep their
+    // existing handler path; popups/dialogs (different root
+    // window, or a WinForms control outside this canvas) are
+    // never stolen.
 
+    private const int WmSetCursor = 0x0020;
     private const int WmMouseMove = 0x0200;
     private const int WmLButtonDown = 0x0201;
     private const int WmLButtonUp = 0x0202;
@@ -322,14 +364,19 @@ public sealed class DesignCanvas : Panel, IMessageFilter
     private const int WmMouseWheel = 0x020A;
     private const int WmContextMenu = 0x007B;
     private const int MkLButton = 0x0001;
+    private const int GaRoot = 2;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool IsChild(IntPtr parent, IntPtr child);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, int flags);
 
     bool IMessageFilter.PreFilterMessage(ref Message m)
     {
         var kind = m.Msg switch
         {
+            WmSetCursor => DesignerMouseMessage.SetCursor,
             WmMouseMove => DesignerMouseMessage.Move,
             WmLButtonDown => DesignerMouseMessage.LeftDown,
             WmLButtonUp => DesignerMouseMessage.LeftUp,
@@ -341,6 +388,9 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             _ => DesignerMouseMessage.Other,
         };
         if (kind == DesignerMouseMessage.Other) return false;
+        // Palette drag-drop owns the mouse until the drop.
+        if (_paletteDragActive && !_gesture.IsActive)
+            return false;
         if (_gesture.IsActive)
         {
             // Gesture running: the designer owns the mouse for
@@ -350,14 +400,20 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             // OCX child, adornment/guide panel, surface, outside
             // the canvas — so OCX drag tracking is identical to a
             // standard control's and never depends on capture
-            // sticking to the AxHost wrapper. Other buttons are
-            // swallowed: nothing else starts mid-gesture.
+            // sticking to the AxHost wrapper. The cursor stays
+            // locked to the gesture. Other buttons are swallowed:
+            // nothing else starts mid-gesture.
             var gestureAction = CanvasMouseRouting.Decide(kind,
                 DesignerMouseTarget.OutsideCanvas,
                 gestureActive: true);
             if (gestureAction == DesignerMouseAction.PassThrough)
                 return false;
-            if (gestureAction == DesignerMouseAction.DesignerGesture)
+            if (gestureAction == DesignerMouseAction.DesignerCursor)
+                Cursor.Current = MapCursor(
+                    CanvasMouseRouting.GestureCursor(
+                        _gesture.Kind, _gesture.ResizeHandle));
+            else if (gestureAction ==
+                     DesignerMouseAction.DesignerGesture)
             {
                 if (kind == DesignerMouseMessage.Move)
                 {
@@ -374,17 +430,42 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             }
             return true; // swallowed either way
         }
-        if (FindForeignChildOwner(m.HWnd) is not { } owner)
+        // Non-client cursor queries (scrollbars, borders) are
+        // not the designer's, even where a scrolled visual's
+        // rect extends underneath them.
+        if (kind == DesignerMouseMessage.SetCursor &&
+            (m.LParam.ToInt64() & 0xFFFF) != 1) // HTCLIENT
+            return false;
+        // Adornment windows (grips/frame edges) are front-most
+        // designer UI: their own handlers run, but the cursor
+        // over them is still designer-decided (resize shape).
+        if (FindAdornment(m.HWnd) is { } adornment)
+        {
+            if (kind == DesignerMouseMessage.SetCursor)
+            {
+                var adornPoint =
+                    adornment.PointToClient(MousePosition);
+                UpdateHover(adornment, new MouseEventArgs(
+                    MouseButtons.None, 0,
+                    adornPoint.X, adornPoint.Y, 0));
+                Cursor.Current = adornment.Cursor;
+                return true;
+            }
+            return false;
+        }
+        if (FindMouseOwner(m.HWnd, MousePosition) is not { } owner)
             return false; // not ours: normal delivery
-        var (control, visual) = owner;
-        var action = CanvasMouseRouting.Decide(kind,
-            DesignerMouseTarget.ForeignChildWindow,
+        var (control, visual, target) = owner;
+        var action = CanvasMouseRouting.Decide(kind, target,
             gestureActive: false);
         switch (action)
         {
             case DesignerMouseAction.PassThrough:
                 return false;
             case DesignerMouseAction.Swallow:
+                return true;
+            case DesignerMouseAction.DesignerCursor:
+                ApplyDesignerCursor(control, visual, MousePosition);
                 return true;
             case DesignerMouseAction.DesignerDoubleClick:
                 RequestDefaultHandler(control);
@@ -400,6 +481,10 @@ public sealed class DesignCanvas : Panel, IMessageFilter
                 switch (kind)
                 {
                     case DesignerMouseMessage.LeftDown:
+                        // Unselected or selected, one gesture:
+                        // OnControlMouseDown begins the move
+                        // before selecting, so click-select and
+                        // drag-move are the same motion (VS).
                         OnControlMouseDown(control,
                             new MouseEventArgs(MouseButtons.Left, 1,
                                 point.X, point.Y, 0), visual);
@@ -412,10 +497,8 @@ public sealed class DesignCanvas : Panel, IMessageFilter
                         OnMouseMove(visual,
                             new MouseEventArgs(buttons, 0,
                                 point.X, point.Y, 0));
-                        // The cursor belongs to the foreign window
-                        // under the mouse, not the visual: apply the
-                        // hover/resize cursor the gesture logic set.
-                        Cursor.Current = visual.Cursor;
+                        ApplyDesignerCursor(control, visual,
+                            MousePosition);
                         break;
                     case DesignerMouseMessage.LeftUp:
                         OnMouseUp(visual,
@@ -427,12 +510,162 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         }
     }
 
+    /// <summary>Cursor classification of a designed control.</summary>
+    private DesignerControlKind KindOf(FrmControl control) =>
+        control.IsForm ? DesignerControlKind.Form
+        : control.IsMenu ? DesignerControlKind.Menu
+        : CanvasOverlay.IsLayoutOwned(control.ShortType)
+            ? DesignerControlKind.LayoutOwned
+        : IsTray(control) ? DesignerControlKind.NonVisual
+        : CustomControlType.IsExternalOcxType(control.TypeName)
+            ? DesignerControlKind.Ocx
+        : CustomControlType.IsCustom(control.TypeName)
+            ? DesignerControlKind.Custom
+            : DesignerControlKind.Standard;
+
+    private static Cursor MapCursor(DesignerCursorKind kind) =>
+        kind switch
+        {
+            DesignerCursorKind.Move => Cursors.SizeAll,
+            DesignerCursorKind.ResizeNWSE => Cursors.SizeNWSE,
+            DesignerCursorKind.ResizeNESW => Cursors.SizeNESW,
+            DesignerCursorKind.ResizeWE => Cursors.SizeWE,
+            DesignerCursorKind.ResizeNS => Cursors.SizeNS,
+            _ => Cursors.Default,
+        };
+
+    /// <summary>Apply the designer cursor for a mouse point over
+    /// a designed control: resize shape on the primary
+    /// selection's handle band, move cross over every movable
+    /// interior (selected or not, every kind/window shape),
+    /// default over locked/docked/layout-owned/menu/form.
+    /// Sets both the current cursor and the visual's, so no
+    /// later WM_SETCURSOR answer from the control can undo it
+    /// (those are intercepted and re-decided here anyway).</summary>
+    private void ApplyDesignerCursor(FrmControl control,
+        Control visual, Point screenPoint)
+    {
+        var point = visual.PointToClient(screenPoint);
+        var handle = ResizeHitAt(visual, new MouseEventArgs(
+            MouseButtons.None, 0, point.X, point.Y, 0), out _);
+        if (handle != _hoverHandle)
+        {
+            _hoverHandle = handle;
+            InvalidateGrips();
+        }
+        var movable = !_session.IsLocked(control) &&
+            DockLayout.CanDragMove(DesignerSession.DockOf(control));
+        var cursor = MapCursor(CanvasMouseRouting.HoverCursor(
+            KindOf(control),
+            visual is VbAxHost
+                ? DesignerWindowShape.ForeignChild
+                : DesignerWindowShape.OwnWindow,
+            _session.IsSelected(control), movable, handle));
+        visual.Cursor = cursor;
+        Cursor.Current = cursor;
+    }
+
+    /// <summary>The adornment control owning this window
+    /// (grip/frame edge/guide/size chip), or null.</summary>
+    private Control? FindAdornment(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+        foreach (var adornment in _adornments)
+            if (adornment.IsHandleCreated &&
+                (adornment.Handle == hwnd ||
+                 IsChild(adornment.Handle, hwnd)))
+                return adornment;
+        if (_sizeIndicator is { IsHandleCreated: true } chip &&
+            chip.Handle == hwnd)
+            return chip;
+        return null;
+    }
+
+    /// <summary>Owner of a mouse message: the designed control
+    /// whose AREA contains the point (geometric, innermost /
+    /// front-most), falling back to HWND ancestry for foreign
+    /// child windows extending outside the visual's bounds.
+    /// Null when the message is not the designer's: outside
+    /// every designed control, aimed at a popup/dialog (other
+    /// root window), or at WinForms UI outside this canvas
+    /// (inspector/toolbox/menu strip) that happens to overlap
+    /// the point. A native window (no WinForms control) in the
+    /// same root over a designed control IS the designer's —
+    /// that is exactly the OCX window parented to the site
+    /// instead of the host wrapper.</summary>
+    private (FrmControl Control, Control Visual,
+        DesignerMouseTarget Target)? FindMouseOwner(
+        IntPtr hwnd, Point screenPoint)
+    {
+        if (hwnd == IntPtr.Zero || !IsHandleCreated) return null;
+        var geometric = FindGeometricOwner(screenPoint);
+        var ancestry = FindForeignChildOwner(hwnd);
+        if (geometric is { } hit)
+        {
+            // Only the visible client area is designer-owned:
+            // a scrolled visual extending under the canvas
+            // scrollbars must not steal their mouse/wheel.
+            var clientScreen = new Rectangle(
+                PointToScreen(Point.Empty), ClientSize);
+            if (!clientScreen.Contains(screenPoint) &&
+                ancestry is null)
+                return null;
+            var ours = hwnd == Handle || IsChild(Handle, hwnd) ||
+                ancestry is not null ||
+                (GetAncestor(hwnd, GaRoot) ==
+                     GetAncestor(Handle, GaRoot) &&
+                 Control.FromHandle(hwnd) is null);
+            if (!ours) return null;
+            return (hit.Control, hit.Visual,
+                ancestry is not null &&
+                ReferenceEquals(ancestry.Value.Control, hit.Control)
+                    ? DesignerMouseTarget.ForeignChildWindow
+                    : DesignerMouseTarget.DesignedControlArea);
+        }
+        return ancestry is { } foreign
+            ? (foreign.Control, foreign.Visual,
+               DesignerMouseTarget.ForeignChildWindow)
+            : null;
+    }
+
+    /// <summary>Innermost/front-most shown visual whose screen
+    /// rect contains the point (CanvasMouseRouting.
+    /// ChooseHitCandidate), or null.</summary>
+    private (FrmControl Control, Control Visual)?
+        FindGeometricOwner(Point screenPoint)
+    {
+        var hits = new List<(FrmControl, Control)>();
+        var candidates = new List<DesignerHitCandidate>();
+        foreach (var (control, visual) in _visuals)
+        {
+            if (!visual.IsHandleCreated || !IsShown(visual))
+                continue;
+            var rect = new Rectangle(
+                visual.PointToScreen(Point.Empty), visual.Size);
+            if (rect.Width <= 0 || rect.Height <= 0 ||
+                !rect.Contains(screenPoint))
+                continue;
+            var depth = 0;
+            for (var parent = control.Parent;
+                 parent is not null; parent = parent.Parent)
+                depth++;
+            var zOrder = visual.Parent?.Controls
+                .GetChildIndex(visual) ?? 0;
+            hits.Add((control, visual));
+            candidates.Add(new DesignerHitCandidate(depth,
+                (long)rect.Width * rect.Height, zOrder));
+        }
+        var winner = CanvasMouseRouting.ChooseHitCandidate(
+            candidates);
+        return winner >= 0 ? hits[winner] : null;
+    }
+
     /// <summary>The designed control owning the foreign child
-    /// window <paramref name="hwnd"/> (innermost visual containing
-    /// it), or null when the message is not aimed inside a designed
-    /// visual's foreign child — including when it is aimed at a
-    /// designed visual itself (nested designed controls included),
-    /// whose own handlers must get it.</summary>
+    /// window <paramref name="hwnd"/> (innermost visual
+    /// containing it), or null. A message aimed at a designed
+    /// visual itself is not foreign — geometric ownership
+    /// decides that case, so an ancestor visual under a nested
+    /// OCX point does not steal it.</summary>
     private (FrmControl Control, Control Visual)?
         FindForeignChildOwner(IntPtr hwnd)
     {
@@ -442,7 +675,7 @@ public sealed class DesignCanvas : Panel, IMessageFilter
         foreach (var (control, visual) in _visuals)
         {
             if (!visual.IsHandleCreated) continue;
-            if (visual.Handle == hwnd) return null; // designed visual
+            if (visual.Handle == hwnd) continue;
             if (!IsChild(visual.Handle, hwnd)) continue;
             // Innermost owner wins (OCX inside a Frame: the OCX,
             // not the frame). Area is a reliable depth proxy here:
@@ -2794,16 +3027,17 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             sender.Cursor = HandleCursor(handle);
         else if (sender.Tag is FrmControl control &&
                  !control.IsForm && !control.IsMenu &&
-                 _session.IsSelected(control) &&
+                 !CanvasOverlay.IsLayoutOwned(control.ShortType) &&
                  !_session.IsLocked(control) &&
                  DockLayout.CanDragMove(
                      DesignerSession.DockOf(control)))
-            // Selected control interior (resize handles shown):
-            // drag anywhere inside to move it — same affordance
-            // and cursor for standard, custom, and OCX controls.
-            // The foreign-child path passes the host visual as
-            // sender, so the OCX interior gets it too; the filter
-            // applies it as the current cursor over the OCX window.
+            // Movable control interior, selected or not: drag
+            // anywhere inside to move it (unselected: the same
+            // gesture selects first) — same affordance and move
+            // cross for standard, custom, and OCX controls,
+            // whatever their window shape. The message filter
+            // owns WM_SETCURSOR over the control area, so an
+            // OCX cannot replace this with its own cursor.
             sender.Cursor = Cursors.SizeAll;
         else if (IsResizeCursor(sender.Cursor) ||
                  sender.Cursor.Handle == Cursors.SizeAll.Handle)
@@ -2955,7 +3189,8 @@ public sealed class DesignCanvas : Panel, IMessageFilter
             // swallowed, so don't rely on the system dropping
             // capture for us.
             sender.Capture = false;
-            if (IsResizeCursor(sender.Cursor))
+            if (IsResizeCursor(sender.Cursor) ||
+                sender.Cursor.Handle == Cursors.SizeAll.Handle)
                 sender.Cursor = Cursors.Default;
         }
         _gestureSender = null;

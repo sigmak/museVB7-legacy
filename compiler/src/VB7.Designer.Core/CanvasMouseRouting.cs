@@ -28,6 +28,37 @@ namespace VB7.Designer;
 // The decision logic and the gesture state machine live here so
 // they are unit-tested headlessly; DesignCanvas only translates
 // Win32 messages to/from these types.
+//
+// 2026-12-14 Windows retest: some OCXs showed the move (cross)
+// cursor and dragged, others showed no cross and could not be
+// moved. Two gaps made the affordance depend on the OCX's window
+// structure instead of the designer:
+//   1. WM_SETCURSOR was not intercepted. Setting Cursor.Current
+//      on WM_MOUSEMOVE is not ownership: the OCX window then
+//      answers WM_SETCURSOR itself and restores its own cursor
+//      (arrow / I-beam / grid cursor). OCXs that do not handle
+//      WM_SETCURSOR kept the designer's SizeAll — hence the
+//      per-OCX difference.
+//   2. The owner was found by HWND ancestry only. An OCX whose
+//      in-place window is not a descendant of the AxHost wrapper
+//      (parented to the site/client instead), is windowless, or
+//      covers only part of the host bounds never routed its
+//      mouse-down to the designer at all.
+// The designer therefore owns BOTH the mouse and the cursor over
+// the whole designed-control AREA (geometric hit test, innermost
+// / front-most visual wins), whatever window the message was
+// aimed at. Ancestry remains a fallback for child windows that
+// extend outside the visual's bounds.
+//
+// Design time vs run time (VS-like, explicit): on the design
+// surface a click/drag SELECTS and MOVES the control, handles
+// resize, double-click opens the default event handler, and
+// right-click shows the designer menu whose OCX verbs /
+// property pages are the only entry into the control's own
+// internal designer. The OCX's internal interaction (cell
+// selection, editing, scrolling) never happens at design time;
+// it is full and unrestricted at run time (F5 / made exe),
+// where this routing does not exist.
 // ---------------------------------------------------------------------
 
 /// <summary>Mouse message kinds the designer cares about.</summary>
@@ -42,6 +73,12 @@ public enum DesignerMouseMessage
     Move,
     Wheel,
     ContextMenu,
+
+    /// <summary>WM_SETCURSOR: the window under the mouse is
+    /// being asked which cursor to show. If the designer does
+    /// not answer this itself, the OCX does — and the move
+    /// affordance becomes whatever that OCX feels like.</summary>
+    SetCursor,
 }
 
 /// <summary>Where a mouse message was aimed, relative to the
@@ -68,6 +105,16 @@ public enum DesignerMouseTarget
 
     /// <summary>Selection frame/grip/guide overlay panel.</summary>
     Adornment,
+
+    /// <summary>The mouse point is geometrically inside a
+    /// designed control's area, whatever window it was aimed
+    /// at: the visual itself, a foreign child, a window that is
+    /// not a descendant of the host wrapper, a windowless
+    /// control's site, or the designer surface showing through
+    /// a transparent part. The designer owns mouse + cursor
+    /// over the whole area, uniformly for every control kind
+    /// and window shape.</summary>
+    DesignedControlArea,
 }
 
 /// <summary>What the shell should do with the message.</summary>
@@ -92,7 +139,68 @@ public enum DesignerMouseAction
     /// <summary>Swallow without acting, so the designed control
     /// stays inert at design time (paired up, wheel).</summary>
     Swallow,
+
+    /// <summary>Set the designer cursor (move cross over a
+    /// movable interior, resize shape over the handle band,
+    /// default otherwise) and swallow, so neither the OCX nor
+    /// WinForms replaces it.</summary>
+    DesignerCursor,
 }
+
+/// <summary>Designed-control categories for cursor policy. The
+/// move affordance must not depend on which of these a control
+/// is.</summary>
+public enum DesignerControlKind
+{
+    Standard,
+    Custom,
+    Ocx,
+    NonVisual,
+    Form,
+    Menu,
+    LayoutOwned,
+}
+
+/// <summary>How the control's window(s) are shaped. The move
+/// affordance must not depend on this either: every shape is
+/// designer-owned at design time.</summary>
+public enum DesignerWindowShape
+{
+    /// <summary>Messages land on the visual's own window.</summary>
+    OwnWindow,
+
+    /// <summary>A foreign child window covers the host
+    /// (classic in-place OCX).</summary>
+    ForeignChild,
+
+    /// <summary>The control's window exists but is not a
+    /// descendant of the host wrapper (parented to the site /
+    /// client area instead).</summary>
+    NonDescendantChild,
+
+    /// <summary>Windowless activation: messages land on the
+    /// site/host, possibly only over part of the bounds.</summary>
+    Windowless,
+}
+
+/// <summary>Designer cursor shapes (shell maps to Cursors.*).</summary>
+public enum DesignerCursorKind
+{
+    Default,
+    Move,
+    ResizeNWSE,
+    ResizeNESW,
+    ResizeWE,
+    ResizeNS,
+}
+
+/// <summary>One geometric hit-test candidate: a shown visual
+/// containing the mouse point. Depth = designed-tree depth
+/// (nested controls win), Area = screen-pixel area (smaller
+/// wins), ZOrder = WinForms child index in its parent (lower
+/// is front-most and wins among overlapping siblings).</summary>
+public readonly record struct DesignerHitCandidate(
+    int Depth, long Area, int ZOrder);
 
 public static class CanvasMouseRouting
 {
@@ -125,14 +233,27 @@ public static class CanvasMouseRouting
                 DesignerMouseMessage.Move or
                 DesignerMouseMessage.LeftUp =>
                     DesignerMouseAction.DesignerGesture,
+                // Cursor stays locked to the gesture (move cross
+                // / resize shape) wherever the mouse wanders.
+                DesignerMouseMessage.SetCursor =>
+                    DesignerMouseAction.DesignerCursor,
                 DesignerMouseMessage.Other =>
                     DesignerMouseAction.PassThrough,
                 _ => DesignerMouseAction.Swallow,
             };
-        // Idle: only foreign child windows need interception:
-        // everything else already reaches the right handler (or
-        // is not ours).
-        if (target != DesignerMouseTarget.ForeignChildWindow)
+        // Idle: the designer owns mouse + cursor over the whole
+        // designed-control area and over foreign child windows,
+        // whatever the control kind or window shape. The
+        // visual's own window passes mouse messages to its
+        // handlers (same gesture code), but its cursor is still
+        // designer-owned: a standard/custom/OCX host must not
+        // replace the move cross with its MousePointer cursor.
+        if (target == DesignerMouseTarget.DesignedVisual)
+            return message == DesignerMouseMessage.SetCursor
+                ? DesignerMouseAction.DesignerCursor
+                : DesignerMouseAction.PassThrough;
+        if (target is not (DesignerMouseTarget.ForeignChildWindow
+                or DesignerMouseTarget.DesignedControlArea))
             return DesignerMouseAction.PassThrough;
         return message switch
         {
@@ -148,9 +269,10 @@ public static class CanvasMouseRouting
                 DesignerMouseAction.DesignerGesture,
             // Up finishes the gesture; without one it is the pair
             // of a swallowed down, still not the control's.
-            DesignerMouseMessage.LeftUp => gestureActive
-                ? DesignerMouseAction.DesignerGesture
-                : DesignerMouseAction.Swallow,
+            DesignerMouseMessage.LeftUp =>
+                DesignerMouseAction.Swallow,
+            DesignerMouseMessage.SetCursor =>
+                DesignerMouseAction.DesignerCursor,
             DesignerMouseMessage.LeftDoubleClick =>
                 DesignerMouseAction.DesignerDoubleClick,
             DesignerMouseMessage.RightDown or
@@ -162,6 +284,74 @@ public static class CanvasMouseRouting
                 DesignerMouseAction.Swallow,
             _ => DesignerMouseAction.PassThrough,
         };
+    }
+    /// <summary>Hover cursor over a designed control. Uniform
+    /// for every control kind and window shape, selected or
+    /// not: a movable interior always shows the move cross (so
+    /// an unselected control advertises the same click-select-
+    /// then-drag gesture VS gives), the primary selection's
+    /// resize band shows the resize shape, and form/menu/
+    /// layout-owned or non-movable (locked/docked) interiors
+    /// show the default cursor. Selection state deliberately
+    /// does not gate the move cross.</summary>
+    public static DesignerCursorKind HoverCursor(
+        DesignerControlKind kind, DesignerWindowShape shape,
+        bool selected, bool movable, string? resizeHandle)
+    {
+        _ = shape;     // window shape must not matter
+        _ = selected;  // affordance precedes selection
+        if (resizeHandle is not null)
+            return resizeHandle switch
+            {
+                "nw" or "se" => DesignerCursorKind.ResizeNWSE,
+                "ne" or "sw" => DesignerCursorKind.ResizeNESW,
+                "n" or "s" => DesignerCursorKind.ResizeNS,
+                _ => DesignerCursorKind.ResizeWE,
+            };
+        return movable && kind is DesignerControlKind.Standard
+                or DesignerControlKind.Custom
+                or DesignerControlKind.Ocx
+                or DesignerControlKind.NonVisual
+            ? DesignerCursorKind.Move
+            : DesignerCursorKind.Default;
+    }
+
+    /// <summary>Cursor locked for a running gesture.</summary>
+    public static DesignerCursorKind GestureCursor(
+        CanvasGestureKind gesture, string? resizeHandle) =>
+        gesture switch
+        {
+            CanvasGestureKind.Move => DesignerCursorKind.Move,
+            CanvasGestureKind.Resize => HoverCursor(
+                DesignerControlKind.Standard,
+                DesignerWindowShape.OwnWindow,
+                selected: true, movable: false, resizeHandle),
+            _ => DesignerCursorKind.Default,
+        };
+
+    /// <summary>Index of the winning geometric hit candidate,
+    /// or -1 for none: deepest designed control first (a child
+    /// inside a Frame/TabPage/OCX host beats its container),
+    /// then smallest area, then front-most z-order. This is
+    /// what makes the mouse owner independent of HWND ancestry:
+    /// the point decides, not the window tree.</summary>
+    public static int ChooseHitCandidate(
+        IReadOnlyList<DesignerHitCandidate> candidates)
+    {
+        var best = -1;
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            if (best < 0 || IsBetter(candidates[i],
+                    candidates[best]))
+                best = i;
+        }
+        return best;
+
+        static bool IsBetter(DesignerHitCandidate a,
+            DesignerHitCandidate b) =>
+            a.Depth != b.Depth ? a.Depth > b.Depth
+            : a.Area != b.Area ? a.Area < b.Area
+            : a.ZOrder < b.ZOrder;
     }
 }
 
