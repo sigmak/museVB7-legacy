@@ -590,7 +590,7 @@ VB6/델파이처럼 프로젝트에 외부 DLL/OCX를 참조로 추가하고,
   `VB7.TypeLibHelper` 자식 프로세스가 COM ITypeLib API로 읽어
   모델을 JSON으로 돌려준다. 헬퍼가 죽어도 IDE는 이유를 표시하고
   살아남는다(플레이스홀더). 인프로세스 폴백은 없다. 그 모델로
-  (AxImp/tlbimp 상호운용 어셈블리 없음) coclass/기본 인터페이스
+  (AxImp 호환 조기 바인딩 인터롭 인터페이스도 생성: `InteropGenerator`, 계약 전체는 `OCX-CONTAINER-CONTRACT.md`) coclass/기본 인터페이스
   속성·메서드/이벤트 인터페이스를 모델로 만들고, 컨트롤마다
   `Ax<이름>` 래퍼 C#를 생성해 obj/의 생성 코드에 함께 넣는다
   (publish 배포 형태도 같은 코드를 다시 컴파일한다). 래퍼는

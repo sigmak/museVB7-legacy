@@ -82,6 +82,16 @@ public sealed class DesignerSession
     // an explicit inspector edit of the property clears it.
     private readonly HashSet<string> _ocxUnappliable =
         new(StringComparer.OrdinalIgnoreCase);
+    // Live OCX state changed outside a property-page/verb dialog
+    // (IPropertyNotifySink OnChanged with an unknown/hidden
+    // dispid, IAdviseSink data change) in a way that cannot be
+    // read back into one .frm line: the document is dirty until
+    // saved (save persists the model + .frx; the next dialog
+    // sync captures the blob). Keyed by control name, IDE state
+    // only. Known eligible dispids sync into the model instead
+    // (SyncOcxPropertyByDispId) and dirty via serialization.
+    private readonly HashSet<string> _ocxLiveDirty =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private static string UnappliableKey(FrmControl control,
         string name) => control.Name + "\n" + name;
@@ -277,9 +287,12 @@ public sealed class DesignerSession
 
     // ---- dirty / save ---------------------------------------------------
 
-    /// <summary>Dirty = current serialization differs from last save.
-    /// Undoing back to the saved state clears the flag for free.</summary>
+    /// <summary>Dirty = current serialization differs from last
+    /// save, or live OCX state changed in a way not yet read
+    /// back into the model (NoteOcxLiveChange). Undoing back to
+    /// the saved state clears the serialization part for free.</summary>
     public bool IsDirty =>
+        _ocxLiveDirty.Count > 0 ||
         FrmSerializer.Serialize(Document) != _savedText ||
         Format != _savedFormat ||
         !FrxEqual(_frxBytes, _savedFrxBytes);
@@ -307,6 +320,7 @@ public sealed class DesignerSession
         _savedFrxBytes = _frxBytes;
         _savedText = SaveToString();
         _savedFormat = Format;
+        _ocxLiveDirty.Clear();
         RaiseChanged();
     }
 
@@ -1810,6 +1824,15 @@ public sealed class DesignerSession
             blobGetter, ReadFrxBlob, snapshot,
             OcxSyncExcluded(control));
         if (edits.Count == 0) return result;
+        ApplyOcxSyncEdits(control, edits);
+        // The live state is now in the model/.frx.
+        _ocxLiveDirty.Remove(control.Name);
+        return result;
+    }
+
+    private void ApplyOcxSyncEdits(FrmControl control,
+        IReadOnlyList<OcxSyncEdit> edits)
+    {
         BeforeEdit();
         foreach (var edit in edits)
         {
@@ -1845,8 +1868,121 @@ public sealed class DesignerSession
             }
         }
         RaiseChanged();
+    }
+
+    /// <summary>What a live OCX property-change notification
+    /// (IPropertyNotifySink.OnChanged dispid) means for the
+    /// document. Pure classification, headless-tested.</summary>
+    public enum OcxNotifyDisposition
+    {
+        /// <summary>Known sync-eligible property: read it back
+        /// into the model (SyncOcxPropertyByDispId).</summary>
+        SyncProperty,
+        /// <summary>Volatile/read-only/indexed/write-only/
+        /// extender state: not design state, never dirties.</summary>
+        Ignore,
+        /// <summary>Unknown dispid (incl. DISPID_UNKNOWN=-1),
+        /// hidden/non-browsable/restricted property, or no
+        /// type-library model: live state changed in a way with
+        /// no single .frm line — mark dirty (NoteOcxLiveChange),
+        /// the blob sync captures it at the next dialog.</summary>
+        MarkLiveDirty,
+    }
+
+    public OcxNotifyDisposition ClassifyOcxNotify(
+        FrmControl control, int dispid)
+    {
+        if (ActiveXInfoFor(control) is not { } model)
+            return OcxNotifyDisposition.MarkLiveDirty;
+        var property = model.CoClass.Props.FirstOrDefault(
+            p => p.DispId == dispid);
+        if (property is null)
+            return OcxNotifyDisposition.MarkLiveDirty;
+        if (OcxPropertySync.IsSyncEligible(property, out _))
+            return OcxNotifyDisposition.SyncProperty;
+        // Hidden/restricted/non-browsable state belongs to the
+        // OleObjectBlob: a change there is a document change.
+        // Everything else ineligible (volatile, read-only,
+        // indexed, write-only, extender) is runtime state.
+        return property.Hidden || property.Restricted ||
+               property.NonBrowsable
+            ? OcxNotifyDisposition.MarkLiveDirty
+            : OcxNotifyDisposition.Ignore;
+    }
+
+    /// <summary>Read back ONE property after its OnChanged
+    /// notification, outside any property-page/verb dialog.
+    /// Only that property is read (a sentinel snapshot makes
+    /// the shared Plan skip every other property without
+    /// calling its getter, and Convert still guards against
+    /// rewriting a value the model already has — no mass sync,
+    /// no defaults). Applies as one undo step and raises
+    /// Changed (canvas + inspector refresh) only when the model
+    /// actually changed. A failing get is a diagnostic in the
+    /// result, never an exception.</summary>
+    public OcxSyncResult SyncOcxPropertyByDispId(
+        FrmControl control, int dispid,
+        Func<AxProperty, object?> getter)
+    {
+        if (ActiveXInfoFor(control) is not { } model)
+            return new OcxSyncResult(
+                Array.Empty<string>(), 0,
+                Array.Empty<(string, string)>(),
+                new[]
+                {
+                    $"{control.Name}: no type-library model; " +
+                    $"property dispid {dispid} cannot be read back",
+                },
+                BlobChanged: false);
+        var property = model.CoClass.Props.FirstOrDefault(
+            p => p.DispId == dispid);
+        string? why = null;
+        if (property is null ||
+            !OcxPropertySync.IsSyncEligible(property, out why))
+            return new OcxSyncResult(
+                Array.Empty<string>(), 0,
+                new[]
+                {
+                    (property?.Name ?? $"dispid {dispid}",
+                     why ?? "unknown dispid"),
+                },
+                Array.Empty<string>(), BlobChanged: false);
+        var snapshot = new OcxPropertySnapshot(
+            new Dictionary<string, object?>
+            {
+                // Sentinel unequal to any live value: proves
+                // "changed" for this property only.
+                [property.Name] = new object(),
+            },
+            new Dictionary<string, string>());
+        var (edits, result) = OcxPropertySync.Plan(
+            control, model.Library, model.CoClass, getter,
+            blobGetter: null, ReadFrxBlob, snapshot,
+            OcxSyncExcluded(control));
+        if (edits.Count > 0)
+        {
+            ApplyOcxSyncEdits(control, edits);
+            _ocxLiveDirty.Remove(control.Name);
+        }
         return result;
     }
+
+    /// <summary>Record live OCX state changed outside a dialog
+    /// in a way that has no single .frm line (unknown dispid,
+    /// hidden property, IAdviseSink data change): document
+    /// dirty until save, Changed raised once so the inspector
+    /// refreshes and the dirty indicator updates. Returns true
+    /// when this newly dirtied the control (repeat
+    /// notifications do not re-raise).</summary>
+    public bool NoteOcxLiveChange(FrmControl control, int dispid)
+    {
+        if (!_ocxLiveDirty.Add(control.Name)) return false;
+        RaiseChanged();
+        return true;
+    }
+
+    public bool IsOcxLiveDirty(FrmControl control) =>
+        _ocxLiveDirty.Contains(control.Name);
 
     public void SetProperty(FrmControl control, string name, FrmValue value)
     {

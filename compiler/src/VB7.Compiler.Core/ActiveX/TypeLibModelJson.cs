@@ -183,6 +183,7 @@ public static class AxTypeLibraryJson
         ["defaultInterface"] = c.DefaultInterface,
         ["eventInterface"] = c.EventInterface,
         ["eventInterfaceId"] = c.EventInterfaceId.ToString("B"),
+        ["defaultInterfaceId"] = c.DefaultInterfaceId.ToString("B"),
         ["isControl"] = c.IsControl,
         ["hidden"] = c.Hidden,
         ["restricted"] = c.Restricted,
@@ -286,7 +287,9 @@ public static class AxTypeLibraryJson
         Bool(obj, "hidden"),
         Bool(obj, "restricted"),
         Bool(obj, "predeclaredId"),
-        Bool(obj, "licensed"));
+        Bool(obj, "licensed"),
+        Guid.TryParse(Str(obj, "defaultInterfaceId"),
+            out var defaultId) ? defaultId : Guid.Empty);
 
     private static JsonArray SerializeParams(
         IReadOnlyList<AxParameter> parameters) =>

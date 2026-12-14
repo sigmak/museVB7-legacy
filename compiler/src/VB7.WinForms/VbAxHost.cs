@@ -28,6 +28,67 @@ namespace VB7.WinForms;
 //     message naming the CLSID and the fix, never a bare COMException
 //     or a silent placeholder at run time. (The designer shows the
 //     labeled VbOcxPlaceholder instead; see DesignCanvas.)
+//
+// Container site contract audit (2026-12-14, part B). AxHost's
+// private OleInterfaces object is the IOleClientSite the control
+// is sited with; it also implements IOleInPlaceSite (+ IOleWindow),
+// IOleControlSite, ISimpleFrameSite, IGetVBAObject, IVBGetControl
+// and IPropertyNotifySink, and AxHost answers ambient properties
+// through that site's IDispatch ([DISPID=-7xx] InvokeMember):
+//   UserMode       Site == null || !Site.DesignMode
+//   Back/ForeColor Parent.BackColor / Parent.ForeColor (OLE color)
+//   Font           Parent.Font as IFont;  DisplayName via the
+//                  AxContainer name for the host;  LocaleId
+//                  Thread.CurrentCulture.LCID;  MessageReflect /
+//                  AutoClip true;  UIDead / ShowGrabHandles /
+//                  ShowHatching / DisplayAsDefault false;
+//                  RightToLeft from the parent chain. Everything
+//                  else (SupportsMnemonics, ScaleUnits, TextAlign,
+//                  Appearance, CodePage, ...) is NOT answered
+//                  (null -> member-not-found), although
+//                  IQuickActivate's QACONTAINER flags do claim
+//                  SUPPORTSMNEMONICS + MESSAGEREFLECT + AUTOCLIP.
+// AxHost also advises its OWN IPropertyNotifySink (descriptor
+// refresh + IComponentChangeService from Site.GetService) and
+// freezes events while depersisting. None of that surfaces to the
+// VB7 designer, and two answers were wrong for us until now:
+// Site was never set, so UserMode always answered TRUE in the
+// designer, and the immediate parent's ForeColor/Font were the
+// canvas theme, not the designed form's. What is OURS, below:
+//   * a design ISite (DesignMode=true, Name=control name,
+//     GetService -> null, deliberately: no IComponentChangeService,
+//     so AxHost's sink never reads property values back through
+//     descriptors — our sink + snapshot sync own that path),
+//     applied when AmbientUserMode=false once parented (setting
+//     Site makes AxHost create the OCX; unsited creation is what
+//     fpSpread refuses, so parenting must come first);
+//   * ambient mirror properties (UserMode/LocaleId/DisplayName/
+//     Back/ForeColor/Font/SupportsMnemonics/MessageReflect) with
+//     VB6 defaults, synced from the parent on siting and on
+//     parent color/font change, each change notified via
+//     IOleControl.OnAmbientPropertyChange with the CORRECT
+//     DISPID_AMBIENT_* (the old table had MessageReflect=-710,
+//     ScaleUnits=-706, TextAlign=-707, SupportsMnemonics=-712;
+//     olectl.h says -706/-707/-708/-714);
+//   * our own IPropertyNotifySink advise (a second sink on the
+//     same connection point; OnChanged -> OcxPropertyChanged,
+//     OnRequestEdit -> S_OK/allow) and an IOleObject IAdviseSink
+//     advise (AxHost passes pAdviseSink=null to QuickActivate and
+//     never advises one; OnDataChange/OnSave -> OcxPropertyChanged
+//     with DISPID_UNKNOWN, view/rename/close are diagnostics only
+//     — a view change is a repaint, not a document edit);
+//   * ref-counted FreezeOcxEvents + suppression of our notify
+//     dispatch while frozen / applying design-time state / inside
+//     a property-page or verb dialog, so a control that fires
+//     OnChanged from a property GET (the ASURT 20190 class) cannot
+//     recurse into the designer or rebuild the canvas under a
+//     modal dialog. The post-dialog snapshot sync persists edits.
+// Honest limits: the site ANSWERS above belong to AxHost and
+// cannot be overridden from a subclass; our ambient properties
+// mirror/notify them and the designer makes the parent (form
+// client area / container visual) carry the form's colors/font
+// so the answers are the form's. SupportsMnemonics is claimed
+// only via QuickActivate flags, not via the ambient dispid.
 // ---------------------------------------------------------------------
 
 /// <summary>Value conversions for generated OCX facades: IDispatch
@@ -187,6 +248,142 @@ public static class VbAxMissing
         value == System.Reflection.Missing.Value;
 }
 
+/// <summary>Pure container-site contract logic: ambient dispids
+/// and defaults, property-notify dispatch decision, freeze
+/// pairing. No WinForms/COM types in any signature, so the
+/// headless checks can load this one type from VB7.WinForms.dll
+/// on Linux and drive it directly (the COM half cannot run
+/// there). VbAxHost is the only caller; keep it that way.</summary>
+public static class VbAxSiteContract
+{
+    // DISPID_AMBIENT_* (olectl.h). The pre-2026-12-14 table in
+    // VbAxHost.AmbientDispId had MessageReflect/ScaleUnits/
+    // TextAlign/SupportsMnemonics shifted; these are the header
+    // values and AmbientDispId now aliases them.
+    public const int AmbientBackColor = -701;
+    public const int AmbientDisplayName = -702;
+    public const int AmbientFont = -703;
+    public const int AmbientForeColor = -704;
+    public const int AmbientLocaleId = -705;
+    public const int AmbientMessageReflect = -706;
+    public const int AmbientScaleUnits = -707;
+    public const int AmbientTextAlign = -708;
+    public const int AmbientUserMode = -709;
+    public const int AmbientUiDead = -710;
+    public const int AmbientShowGrabHandles = -711;
+    public const int AmbientShowHatching = -712;
+    public const int AmbientDisplayAsDefault = -713;
+    public const int AmbientSupportsMnemonics = -714;
+    public const int AmbientAutoClip = -715;
+    public const int AmbientAppearance = -716;
+    public const int AmbientCodePage = -725;
+    public const int AmbientPalette = -726;
+    public const int AmbientCharset = -727;
+    public const int AmbientRightToLeft = -732;
+
+    /// <summary>DISPID_UNKNOWN: OnChanged/OnAmbientPropertyChange
+    /// with this id means "an unspecified set changed".</summary>
+    public const int DispIdUnknown = -1;
+
+    // Container ambient defaults (VB6 container / AxHost site +
+    // QuickActivate flags; see the audit at the top of the file).
+    public const bool DefaultUserMode = true;
+    public const bool DefaultSupportsMnemonics = true;
+    public const bool DefaultMessageReflect = true;
+    public const bool DefaultAutoClip = true;
+    public const bool DefaultUiDead = false;
+    public const bool DefaultShowGrabHandles = false;
+    public const bool DefaultShowHatching = false;
+    public const bool DefaultDisplayAsDefault = false;
+
+    /// <summary>Effective ambient LocaleId: an explicitly set
+    /// value wins; 0 (unset) means the current culture, which is
+    /// also what AxHost's site answers.</summary>
+    public static int ResolveLocaleId(int storedLocaleId,
+        int currentCultureLocaleId) =>
+        storedLocaleId != 0 ? storedLocaleId
+                            : currentCultureLocaleId;
+
+    /// <summary>What the host does with one IPropertyNotifySink
+    /// OnChanged (or IAdviseSink data/save) notification.</summary>
+    public enum NotifyAction
+    {
+        /// <summary>Raise OcxPropertyChanged(dispid).</summary>
+        Raise,
+        /// <summary>Events frozen (property page / verb /
+        /// design-time apply): the snapshot sync owns edits.</summary>
+        SuppressFrozen,
+        /// <summary>Inside our own notify dispatch or design-time
+        /// state application: a control firing OnChanged from a
+        /// property get must not recurse into the designer.</summary>
+        SuppressReentrant,
+    }
+
+    public static NotifyAction DecideNotify(int freezeDepth,
+        int suppressDepth, bool inNotifyDispatch) =>
+        inNotifyDispatch || suppressDepth > 0
+            ? NotifyAction.SuppressReentrant
+            : freezeDepth > 0
+                ? NotifyAction.SuppressFrozen
+                : NotifyAction.Raise;
+
+    /// <summary>IAdviseSink callbacks: only data/save mean the
+    /// persisted state changed. View change is a repaint, rename
+    /// and close are lifecycle — none may dirty the document.</summary>
+    public enum AdviseKind
+    {
+        DataChange, ViewChange, Rename, Save, Close,
+    }
+
+    public static bool AdviseMeansPropertyChanged(
+        AdviseKind kind) =>
+        kind is AdviseKind.DataChange or AdviseKind.Save;
+
+    /// <summary>Ref-counted IOleControl.FreezeEvents pairing.
+    /// FreezeEvents is a boolean on the control, but our callers
+    /// nest (canvas dialog scope around host property-page scope
+    /// around snapshot reads), so only the 0->1 and 1->0
+    /// transitions may call COM. Unfreezing at depth 0 is an
+    /// underflow: reported, never a COM call, depth stays 0.</summary>
+    public struct FreezeCounter
+    {
+        public int Depth { get; private set; }
+        public bool IsFrozen => Depth > 0;
+
+        /// <summary>Enter a freeze scope; true when the caller
+        /// must call FreezeEvents(true) on the control.</summary>
+        public bool Freeze() => Depth++ == 0;
+
+        /// <summary>Leave a freeze scope; true when the caller
+        /// must call FreezeEvents(false). False also on
+        /// underflow — check <see cref="Depth"/> via
+        /// <see cref="TryUnfreeze"/> when it matters.</summary>
+        public bool Unfreeze() => TryUnfreeze(out var callCom) &&
+                                  callCom;
+
+        public bool TryUnfreeze(out bool callCom)
+        {
+            callCom = false;
+            if (Depth == 0) return false; // underflow
+            callCom = --Depth == 0;
+            return true;
+        }
+    }
+
+    /// <summary>Ambient dispids to notify when the parent form's
+    /// colors/font change (parent sync on siting passes all
+    /// three true). Order is Back, Fore, Font.</summary>
+    public static int[] ParentAmbientDispIds(bool backColorChanged,
+        bool foreColorChanged, bool fontChanged)
+    {
+        var result = new List<int>(3);
+        if (backColorChanged) result.Add(AmbientBackColor);
+        if (foreColorChanged) result.Add(AmbientForeColor);
+        if (fontChanged) result.Add(AmbientFont);
+        return result.ToArray();
+    }
+}
+
 /// <summary>StdFont values read back from an OCX Font property.</summary>
 public sealed record VbAxFontInfo(
     string Name, double Size, bool Bold, bool Italic,
@@ -213,6 +410,18 @@ public class VbAxHost : AxHost, IVbControl
     private bool _ocxCreated;
     private bool _flushingQueue;
     private readonly List<QueuedOcxAction> _queue = new();
+    // Site contract state (see audit at top): our property-notify
+    // + advise sinks, freeze/suppress pairing, design site.
+    private PropertyNotifySink? _notifySink;
+    private IConnectionPoint? _notifyPoint;
+    private int _notifyCookie;
+    private AdviseSink? _adviseSink;
+    private uint _adviseCookie;
+    private VbAxSiteContract.FreezeCounter _freeze;
+    private int _suppressNotifyDepth;
+    private bool _inNotifyDispatch;
+    private bool _designSitePending;
+    private Control? _ambientParent;
 
     private sealed record QueuedOcxAction(
         string Kind, string Name, int DispId, object? Value,
@@ -253,6 +462,19 @@ public class VbAxHost : AxHost, IVbControl
     /// Output log; Diagnostics keeps every line for inspection.</summary>
     public event Action<string>? OcxDiagnostic;
 
+    /// <summary>A bindable property changed on the live control
+    /// (IPropertyNotifySink.OnChanged), or its persisted data
+    /// changed (IAdviseSink OnDataChange/OnSave, reported as
+    /// DISPID_UNKNOWN=-1). The designer marks the document dirty
+    /// and refreshes the inspector; generated runtime wrappers
+    /// may subscribe too. Never raised while events are frozen
+    /// (property page / verb dialog — the snapshot sync owns
+    /// those edits), while design-time state is being applied,
+    /// or reentrantly from inside this event. Subscriber
+    /// exceptions are isolated into OcxDiagnostic: a sink
+    /// callback must never unwind into the OCX.</summary>
+    public event Action<int>? OcxPropertyChanged;
+
     /// <summary>A queued design-time property set failed when
     /// applied to the live control (property name + message).
     /// The designer remembers it so read-back sync does not
@@ -266,7 +488,16 @@ public class VbAxHost : AxHost, IVbControl
     internal void ReportDiagnostic(string line)
     {
         _diagnostics.Add(line);
-        OcxDiagnostic?.Invoke(line);
+        try { OcxDiagnostic?.Invoke(line); }
+        catch (Exception ex)
+            when (ex is not OutOfMemoryException)
+        {
+            // A diagnostic subscriber must never take the host
+            // (or, via a COM sink callback, the OCX) down with it.
+            _diagnostics.Add(
+                "ActiveX: diagnostic subscriber failed: " +
+                ex.Message.Split('\n')[0]);
+        }
     }
 
     // ---- VB6 extender surface (twips / OLE colors) --------------------
@@ -402,8 +633,85 @@ public class VbAxHost : AxHost, IVbControl
     {
         base.AttachInterfaces();
         _ocxCreated = true;
+        // Our sinks advise as soon as the object exists, before
+        // queued design-time state is applied (FlushQueue
+        // suppresses notify dispatch while applying it).
+        AttachPropertyNotify();
+        AttachAdviseSink();
+        // A freeze taken before creation (dialog scope around
+        // EnsureOcx) tracked depth only; apply it to the real
+        // control now so event firing is actually frozen.
+        if (_freeze.IsFrozen) CallFreezeEvents(true);
         FlushQueue();
     }
+
+    protected override void OnParentChanged(EventArgs e)
+    {
+        base.OnParentChanged(e);
+        // Ambient Back/ForeColor/Font are answered by AxHost's
+        // site from the immediate parent, so siting is when the
+        // mirror syncs from the parent form/container and the
+        // control is told. Parent changes after siting notify
+        // through the parent's Changed events (subscribed here,
+        // unsubscribed from the previous parent).
+        if (_ambientParent is not null)
+            SubscribeAmbientParent(_ambientParent, subscribe: false);
+        _ambientParent = Parent;
+        if (_ambientParent is not null)
+        {
+            SubscribeAmbientParent(_ambientParent, subscribe: true);
+            SyncAmbientFromParent(notify: true);
+            // AmbientUserMode=false was set before parenting
+            // (designer order): now that a parent exists, the
+            // design site can be applied without forcing unsited
+            // OCX creation.
+            if (_designSitePending) ApplyDesignSite();
+        }
+    }
+
+    private void SubscribeAmbientParent(Control parent,
+        bool subscribe)
+    {
+        // AxHost hides BackColorChanged/FontChanged/etc. with
+        // add-accessors that throw NotSupportedException, so a
+        // host nested inside another OCX host cannot subscribe;
+        // the siting sync still ran, later parent changes then
+        // reach the control only via AxHost's own ambient notify.
+        try
+        {
+            if (subscribe)
+            {
+                parent.BackColorChanged +=
+                    OnAmbientParentBackColorChanged;
+                parent.ForeColorChanged +=
+                    OnAmbientParentForeColorChanged;
+                parent.FontChanged +=
+                    OnAmbientParentFontChanged;
+            }
+            else
+            {
+                parent.BackColorChanged -=
+                    OnAmbientParentBackColorChanged;
+                parent.ForeColorChanged -=
+                    OnAmbientParentForeColorChanged;
+                parent.FontChanged -=
+                    OnAmbientParentFontChanged;
+            }
+        }
+        catch (NotSupportedException) { /* AxHost parent: above */ }
+    }
+
+    private void OnAmbientParentBackColorChanged(
+        object? sender, EventArgs e) =>
+        SyncAmbientFromParent(back: true);
+
+    private void OnAmbientParentForeColorChanged(
+        object? sender, EventArgs e) =>
+        SyncAmbientFromParent(fore: true);
+
+    private void OnAmbientParentFontChanged(
+        object? sender, EventArgs e) =>
+        SyncAmbientFromParent(font: true);
 
     protected override void OnHandleCreated(EventArgs e)
     {
@@ -422,6 +730,10 @@ public class VbAxHost : AxHost, IVbControl
     {
         if (_flushingQueue || _queue.Count == 0) return;
         _flushingQueue = true;
+        // Applying stored design-time state is not a user edit:
+        // OnChanged fired by these sets must not dirty the
+        // document or recurse into the designer.
+        _suppressNotifyDepth++;
         try
         {
             var queued = _queue.ToList();
@@ -508,6 +820,7 @@ public class VbAxHost : AxHost, IVbControl
         }
         finally
         {
+            _suppressNotifyDepth--;
             _flushingQueue = false;
         }
     }
@@ -1091,12 +1404,16 @@ public class VbAxHost : AxHost, IVbControl
     /// Returns false when the control offers no pages; the
     /// designer then falls back to the Object Inspector. Edits
     /// apply to the live control; the designer re-reads property
-    /// values afterwards.</summary>
+    /// values afterwards. Events are frozen for the dialog:
+    /// edits inside it are persisted by the designer's
+    /// post-dialog snapshot sync, not by notify dispatch (which
+    /// would rebuild the canvas under the modal frame).</summary>
     public bool ShowPropertyPages(IWin32Window? owner = null,
         string? caption = null)
     {
         var pages = GetPropertyPageClsids();
         if (pages.Length == 0) return false;
+        using var frozen = FreezeOcxEventScope();
         var ocx = EnsureOcx();
         var unknown = Marshal.GetIUnknownForObject(ocx);
         var objects = Marshal.AllocHGlobal(IntPtr.Size);
@@ -1199,6 +1516,9 @@ public class VbAxHost : AxHost, IVbControl
     /// the designer logs it and stays up.</summary>
     public void ExecuteOcxVerb(int verbId, IWin32Window? owner = null)
     {
+        // Frozen like property pages: a verb dialog's edits are
+        // persisted by the post-dialog snapshot sync.
+        using var frozen = FreezeOcxEventScope();
         if (EnsureOcx() is not IOleObject oleObject)
             throw new InvalidOperationException(
                 $"{DisplayName()}: control does not implement " +
@@ -1330,36 +1650,82 @@ public class VbAxHost : AxHost, IVbControl
     }
 
     // ---- ambient properties ---------------------------------------------
-    // AxHost's internal IOleControlSite answers GetAmbientProperty
-    // from the host control (BackColor/ForeColor/Font/UserMode...).
-    // These setters update the host side and notify the control via
-    // IOleControl.OnAmbientPropertyChange, which is how VB6's
-    // container ambient changes reach the OCX. Honest limit: the
-    // site answers themselves belong to AxHost and cannot be
-    // overridden from here.
+    // AxHost's site answers ambient queries (audit at top of
+    // file): UserMode from Site.DesignMode, Back/ForeColor/Font
+    // from the immediate parent, LocaleId from the current
+    // culture, DisplayName from the container name. The
+    // properties below mirror those answers with VB6 defaults,
+    // keep them in sync (design site for UserMode, parent sync
+    // for colors/font), and notify the control via
+    // IOleControl.OnAmbientPropertyChange on every change.
+    // Honest limit: the answers themselves belong to AxHost and
+    // cannot be overridden from here; SupportsMnemonics is
+    // claimed only through QuickActivate flags, not the ambient
+    // dispid, so its mirror is container state + notification.
 
-    /// <summary>DISPID_AMBIENT_* constants.</summary>
+    /// <summary>DISPID_AMBIENT_* constants (olectl.h; aliases of
+    /// VbAxSiteContract, which the headless checks drive).</summary>
     public static class AmbientDispId
     {
-        public const int BackColor = -701;
-        public const int DisplayName = -702;
-        public const int Font = -703;
-        public const int ForeColor = -704;
-        public const int LocaleId = -705;
-        public const int ScaleUnits = -706;
-        public const int TextAlign = -707;
-        public const int UserMode = -709;
-        public const int MessageReflect = -710;
-        public const int SupportsMnemonics = -712;
-        public const int Appearance = -716;
+        public const int BackColor =
+            VbAxSiteContract.AmbientBackColor;
+        public const int DisplayName =
+            VbAxSiteContract.AmbientDisplayName;
+        public const int Font = VbAxSiteContract.AmbientFont;
+        public const int ForeColor =
+            VbAxSiteContract.AmbientForeColor;
+        public const int LocaleId =
+            VbAxSiteContract.AmbientLocaleId;
+        public const int MessageReflect =
+            VbAxSiteContract.AmbientMessageReflect;
+        public const int ScaleUnits =
+            VbAxSiteContract.AmbientScaleUnits;
+        public const int TextAlign =
+            VbAxSiteContract.AmbientTextAlign;
+        public const int UserMode =
+            VbAxSiteContract.AmbientUserMode;
+        public const int UiDead = VbAxSiteContract.AmbientUiDead;
+        public const int ShowGrabHandles =
+            VbAxSiteContract.AmbientShowGrabHandles;
+        public const int ShowHatching =
+            VbAxSiteContract.AmbientShowHatching;
+        public const int DisplayAsDefault =
+            VbAxSiteContract.AmbientDisplayAsDefault;
+        public const int SupportsMnemonics =
+            VbAxSiteContract.AmbientSupportsMnemonics;
+        public const int AutoClip =
+            VbAxSiteContract.AmbientAutoClip;
+        public const int Appearance =
+            VbAxSiteContract.AmbientAppearance;
+        public const int CodePage =
+            VbAxSiteContract.AmbientCodePage;
+        public const int Palette =
+            VbAxSiteContract.AmbientPalette;
+        public const int Charset =
+            VbAxSiteContract.AmbientCharset;
+        public const int RightToLeft =
+            VbAxSiteContract.AmbientRightToLeft;
     }
 
-    private bool _ambientUserMode = true;
-    private int _ambientLocaleId;
+    private bool _ambientUserMode =
+        VbAxSiteContract.DefaultUserMode;
+    private int _ambientLocaleId; // 0 = current culture
     private string _ambientDisplayName = "";
+    private int? _ambientBackColor;
+    private int? _ambientForeColor;
+    private Font? _ambientFont;
+    private bool _ambientSupportsMnemonics =
+        VbAxSiteContract.DefaultSupportsMnemonics;
+    private bool _ambientMessageReflect =
+        VbAxSiteContract.DefaultMessageReflect;
 
     /// <summary>Ambient UserMode: false in the designer, true at
-    /// run time. Changing it notifies the control (-709).</summary>
+    /// run time. AxHost's site answers this from
+    /// Site.DesignMode, so false also installs our design site
+    /// (deferred until parented — setting Site makes AxHost
+    /// create the OCX, and unsited creation is what fpSpread
+    /// refuses) and true removes it again. Changing it notifies
+    /// the control (-709).</summary>
     public bool AmbientUserMode
     {
         get => _ambientUserMode;
@@ -1367,13 +1733,26 @@ public class VbAxHost : AxHost, IVbControl
         {
             if (_ambientUserMode == value) return;
             _ambientUserMode = value;
+            if (value)
+            {
+                _designSitePending = false;
+                if (Site is VbAxDesignSite) Site = null;
+            }
+            else if (Parent is not null)
+                ApplyDesignSite();
+            else
+                _designSitePending = true;
             NotifyAmbientPropertyChange(AmbientDispId.UserMode);
         }
     }
 
+    /// <summary>Ambient LocaleId (-705): defaults to the current
+    /// culture's LCID, exactly what AxHost's site answers;
+    /// setting 0 restores that default.</summary>
     public int AmbientLocaleId
     {
-        get => _ambientLocaleId;
+        get => VbAxSiteContract.ResolveLocaleId(_ambientLocaleId,
+            System.Globalization.CultureInfo.CurrentCulture.LCID);
         set
         {
             if (_ambientLocaleId == value) return;
@@ -1382,51 +1761,233 @@ public class VbAxHost : AxHost, IVbControl
         }
     }
 
+    /// <summary>Ambient DisplayName (-702): the control's design
+    /// name. Also carried by the design site's Name (AxHost
+    /// answers DisplayName from the container name, which falls
+    /// back to Site.Name / host Name).</summary>
     public string AmbientDisplayName
     {
         get => _ambientDisplayName;
         set
         {
+            value ??= "";
+            if (_ambientDisplayName == value) return;
             _ambientDisplayName = value;
+            if (Site is VbAxDesignSite site) site.Name = value;
             NotifyAmbientPropertyChange(AmbientDispId.DisplayName);
         }
     }
 
-    /// <summary>Ambient BackColor (OLE color): sets the host
-    /// background the site reports and notifies the control,
-    /// without forcing the OCX's own BackColor property.</summary>
-    public int AmbientBackColor
+    /// <summary>Ambient SupportsMnemonics (-714): the VB6/VB7
+    /// container processes mnemonics, so true. AxHost claims
+    /// this only via QuickActivate flags and does not answer
+    /// the ambient dispid (audit at top); this mirror + change
+    /// notification is the part that is ours.</summary>
+    public bool AmbientSupportsMnemonics
     {
-        get => VbConvert.ToOle(base.BackColor);
+        get => _ambientSupportsMnemonics;
         set
         {
-            base.BackColor = VbConvert.FromOle(value);
-            NotifyAmbientPropertyChange(AmbientDispId.BackColor);
+            if (_ambientSupportsMnemonics == value) return;
+            _ambientSupportsMnemonics = value;
+            NotifyAmbientPropertyChange(
+                AmbientDispId.SupportsMnemonics);
         }
     }
 
-    public int AmbientForeColor
+    /// <summary>Ambient MessageReflect (-706): reflected
+    /// WM_CTLCOLOR/WM_DRAWITEM-style messages reach the control,
+    /// as in VB6; AxHost's site answers true and its
+    /// QuickActivate flags claim it too.</summary>
+    public bool AmbientMessageReflect
     {
-        get => VbConvert.ToOle(base.ForeColor);
+        get => _ambientMessageReflect;
         set
         {
-            base.ForeColor = VbConvert.FromOle(value);
-            NotifyAmbientPropertyChange(AmbientDispId.ForeColor);
+            if (_ambientMessageReflect == value) return;
+            _ambientMessageReflect = value;
+            NotifyAmbientPropertyChange(
+                AmbientDispId.MessageReflect);
         }
+    }
+
+    /// <summary>Ambient BackColor (OLE color, -701): the
+    /// container/form background the control should blend with.
+    /// AxHost's site answers the immediate parent's BackColor;
+    /// this mirror syncs from the parent on siting and on parent
+    /// change, and an explicit set also paints the host
+    /// background. It never forces the OCX's own BackColor
+    /// property (that is the BackColor extender above).</summary>
+    public int AmbientBackColor
+    {
+        get => _ambientBackColor ??
+               VbConvert.ToOle(Parent?.BackColor ?? base.BackColor);
+        set => SetAmbientColor(ref _ambientBackColor, value,
+            AmbientDispId.BackColor, applyToHost: true);
+    }
+
+    /// <summary>Ambient ForeColor (OLE color, -704): container
+    /// text color; same contract as AmbientBackColor.</summary>
+    public int AmbientForeColor
+    {
+        get => _ambientForeColor ??
+               VbConvert.ToOle(Parent?.ForeColor ?? base.ForeColor);
+        set => SetAmbientColor(ref _ambientForeColor, value,
+            AmbientDispId.ForeColor, applyToHost: true);
+    }
+
+    private void SetAmbientColor(ref int? stored, int value,
+        int dispid, bool applyToHost)
+    {
+        if (stored == value) return;
+        stored = value;
+        if (applyToHost)
+        {
+            // Host background/foreground: also fires AxHost's own
+            // AmbientChanged via OnBack/ForeColorChanged. The
+            // explicit notify below covers the same-color case
+            // where no Changed event fires; a duplicate ambient
+            // notification is harmless (control re-queries).
+            if (dispid == AmbientDispId.BackColor)
+                base.BackColor = VbConvert.FromOle(value);
+            else
+                base.ForeColor = VbConvert.FromOle(value);
+        }
+        NotifyAmbientPropertyChange(dispid);
+    }
+
+    /// <summary>Ambient Font (-703): the container/form font.
+    /// AxHost's site answers the immediate parent's Font as
+    /// IFont; this mirror syncs from the parent on siting and on
+    /// parent change, and an explicit set also sets the host
+    /// Font (firing AxHost's ambient notify). The OCX's own Font
+    /// property is separate (SetOcxFont).</summary>
+    public Font AmbientFont
+    {
+        get => _ambientFont ?? Parent?.Font ?? base.Font;
+        set
+        {
+            if (value is null ||
+                Equals(_ambientFont, value)) return;
+            _ambientFont = value;
+            base.Font = value;
+            NotifyAmbientPropertyChange(AmbientDispId.Font);
+        }
+    }
+
+    /// <summary>Sync the ambient color/font mirrors from the
+    /// immediate parent (the designed form's client area or
+    /// container visual in the designer; the form/container at
+    /// run time) and notify the control for each value that
+    /// actually changed. Mirror-only: the host's own
+    /// Back/ForeColor/Font (the control's design properties)
+    /// are not overwritten.</summary>
+    private void SyncAmbientFromParent(bool notify = false,
+        bool back = false, bool fore = false, bool font = false)
+    {
+        if (Parent is not { } parent) return;
+        if (notify) back = fore = font = true;
+        if (back)
+            SetAmbientColor(ref _ambientBackColor,
+                VbConvert.ToOle(parent.BackColor),
+                AmbientDispId.BackColor, applyToHost: false);
+        if (fore)
+            SetAmbientColor(ref _ambientForeColor,
+                VbConvert.ToOle(parent.ForeColor),
+                AmbientDispId.ForeColor, applyToHost: false);
+        if (font && !Equals(_ambientFont, parent.Font))
+        {
+            _ambientFont = parent.Font;
+            NotifyAmbientPropertyChange(AmbientDispId.Font);
+        }
+    }
+
+    /// <summary>Install the design site (DesignMode=true) so
+    /// AxHost's site answers UserMode=false and DisplayName
+    /// correctly. Isolated: a siting failure is a diagnostic,
+    /// never a designer crash — the control then simply keeps
+    /// AxHost's runtime-mode answers, as before this fix.</summary>
+    private void ApplyDesignSite()
+    {
+        _designSitePending = false;
+        // Never overwrite a foreign site (a real WinForms
+        // designer sited us already; its DesignMode answer is
+        // authoritative).
+        if (Site is not null) return;
+        try
+        {
+            Site = new VbAxDesignSite(this,
+                _ambientDisplayName.Length > 0
+                    ? _ambientDisplayName : Name);
+        }
+        catch (Exception ex)
+            when (ex is not OutOfMemoryException)
+        {
+            // Setting Site makes AxHost create the OCX, so this
+            // can also be a creation failure; EndInitOcx /
+            // EnsureOcx then produce the specific placeholder
+            // reason. Either way the designer stays up.
+            ReportDiagnostic(
+                $"ActiveX: {DisplayName()} design site/creation " +
+                $"failed: {ex.Message.Split('\n')[0]} " +
+                "(ambient UserMode may answer True)");
+        }
+    }
+
+    /// <summary>Minimal design-time ISite: DesignMode drives
+    /// AxHost's ambient UserMode answer, Name its DisplayName.
+    /// GetService returns null for everything — deliberately no
+    /// IComponentChangeService/ISelectionService, so AxHost's
+    /// own property-notify sink only refreshes descriptors and
+    /// never reads values back or drives selection; our sink
+    /// and the designer's snapshot sync own those paths.</summary>
+    private sealed class VbAxDesignSite : System.ComponentModel.ISite
+    {
+        public VbAxDesignSite(System.ComponentModel.IComponent component,
+            string name)
+        {
+            Component = component;
+            Name = name;
+        }
+
+        public System.ComponentModel.IComponent Component { get; }
+        public System.ComponentModel.IContainer? Container => null;
+        public bool DesignMode => true;
+        public string? Name { get; set; }
+        public object? GetService(Type serviceType) => null;
     }
 
     /// <summary>Notify the control that an ambient property
-    /// changed (0 = all). No-op before creation or when the
-    /// control does not implement IOleControl.</summary>
-    public void NotifyAmbientPropertyChange(int dispid = 0)
+    /// changed (DISPID_UNKNOWN=-1, the default here, = an
+    /// unspecified set; the old default 0 was not a valid
+    /// ambient dispid). No-op before creation or when the
+    /// control does not implement IOleControl. A failing
+    /// control is a diagnostic, never an exception into the
+    /// designer.</summary>
+    public void NotifyAmbientPropertyChange(
+        int dispid = VbAxSiteContract.DispIdUnknown)
     {
         if (!_ocxCreated) return;
         try
         {
             if (GetOcx() is IOleControl oleControl)
-                oleControl.OnAmbientPropertyChange(dispid);
+            {
+                var hr = oleControl.OnAmbientPropertyChange(dispid);
+                if (hr < 0)
+                    ReportDiagnostic(
+                        $"ActiveX: {DisplayName()} " +
+                        "OnAmbientPropertyChange(" +
+                        $"{dispid}) failed " +
+                        $"(HRESULT 0x{hr:X8})");
+            }
         }
-        catch (COMException) { /* control gone: nothing to notify */ }
+        catch (Exception ex)
+            when (ex is COMException or InvalidOperationException)
+        {
+            ReportDiagnostic(
+                $"ActiveX: {DisplayName()} ambient notify " +
+                $"failed: {ex.Message.Split('\n')[0]}");
+        }
     }
 
     [ComImport]
@@ -1442,12 +2003,315 @@ public class VbAxHost : AxHost, IVbControl
     }
 
     /// <summary>Freeze/unfreeze the control's event firing
-    /// (IOleControl.FreezeEvents); false when unsupported.</summary>
+    /// (IOleControl.FreezeEvents), ref-counted: nested freezes
+    /// (canvas dialog scope around host property-page scope)
+    /// call COM only on the 0->1 / 1->0 transitions, and our
+    /// property-notify dispatch is suppressed while frozen.
+    /// Returns false when the control does not implement
+    /// IOleControl, the COM call fails (diagnostic logged), or
+    /// an unfreeze underflows (diagnostic logged, no COM call).
+    /// Before creation the depth is still tracked, so a freeze
+    /// taken pre-creation pairs with its unfreeze; the COM call
+    /// itself is skipped until the object exists.</summary>
     public bool FreezeOcxEvents(bool freeze)
     {
-        if (!_ocxCreated) return false;
-        return GetOcx() is IOleControl oleControl &&
-               oleControl.FreezeEvents(freeze) >= 0;
+        if (freeze)
+        {
+            return !_freeze.Freeze() || CallFreezeEvents(true);
+        }
+        if (!_freeze.TryUnfreeze(out var callCom))
+        {
+            ReportDiagnostic(
+                $"ActiveX: {DisplayName()} FreezeOcxEvents(false) " +
+                "without a matching freeze (ignored)");
+            return false;
+        }
+        return !callCom || CallFreezeEvents(false);
+    }
+
+    private bool CallFreezeEvents(bool freeze)
+    {
+        if (!_ocxCreated) return true; // depth tracked; see above
+        try
+        {
+            if (GetOcx() is not IOleControl oleControl)
+                return false;
+            var hr = oleControl.FreezeEvents(freeze);
+            if (hr >= 0) return true;
+            ReportDiagnostic(
+                $"ActiveX: {DisplayName()} FreezeEvents({freeze}) " +
+                $"failed (HRESULT 0x{hr:X8})");
+            return false;
+        }
+        catch (Exception ex)
+            when (ex is COMException or InvalidOperationException)
+        {
+            ReportDiagnostic(
+                $"ActiveX: {DisplayName()} FreezeEvents({freeze}) " +
+                $"failed: {ex.Message.Split('\n')[0]}");
+            return false;
+        }
+    }
+
+    /// <summary>Current freeze nesting depth (0 = events live).</summary>
+    public int OcxFreezeDepth => _freeze.Depth;
+
+    /// <summary>Freeze scope: freeze on entry, unfreeze on
+    /// Dispose, pairing guaranteed even when the dialog throws.
+    /// Used around property pages / verbs here and around the
+    /// whole snapshot+dialog+sync in the designer.</summary>
+    public IDisposable FreezeOcxEventScope()
+    {
+        FreezeOcxEvents(true);
+        return new FreezeScope(this);
+    }
+
+    private sealed class FreezeScope(VbAxHost host) : IDisposable
+    {
+        private VbAxHost? _host = host;
+        public void Dispose()
+        {
+            _host?.FreezeOcxEvents(false);
+            _host = null;
+        }
+    }
+
+    /// <summary>Suppress our property-notify dispatch without
+    /// freezing the control's events (design-time state
+    /// application in the designer). Ref-counted scope.</summary>
+    public IDisposable SuppressOcxPropertyNotify()
+    {
+        _suppressNotifyDepth++;
+        return new SuppressScope(this);
+    }
+
+    private sealed class SuppressScope(VbAxHost host) : IDisposable
+    {
+        private VbAxHost? _host = host;
+        public void Dispose()
+        {
+            if (_host is not null) _host._suppressNotifyDepth--;
+            _host = null;
+        }
+    }
+
+    // ---- property-notify + advise sinks ---------------------------------
+    //
+    // Our own IPropertyNotifySink advise, in addition to AxHost's
+    // (connection points take multiple sinks; AxHost's only
+    // refreshes descriptors). OnChanged -> OcxPropertyChanged
+    // with freeze/reentrancy suppression; OnRequestEdit -> S_OK
+    // (allow: the designer has no read-only lock on bindable
+    // properties, and refusing would silently break edits).
+    // IAdviseSink via IOleObject.Advise covers controls whose
+    // persisted state changes without a bindable-property
+    // notification. Every failure here is a diagnostic: a
+    // control without these connection points is normal, not a
+    // placeholder reason.
+
+    private void AttachPropertyNotify()
+    {
+        if (_notifySink is not null) return;
+        try
+        {
+            if (GetOcx() is not IConnectionPointContainer container)
+                return;
+            var iid = typeof(IPropertyNotifySink).GUID;
+            if (container.FindConnectionPoint(ref iid,
+                    out var point) < 0 || point is null)
+                return; // no bindable properties: normal
+            _notifySink = new PropertyNotifySink(this);
+            var sinkPtr = Marshal.GetComInterfaceForObject(
+                _notifySink, typeof(IPropertyNotifySink));
+            try
+            {
+                var hr = point.Advise(sinkPtr, out var cookie);
+                if (hr < 0)
+                {
+                    ReportDiagnostic(
+                        $"ActiveX: {DisplayName()} " +
+                        "IPropertyNotifySink advise failed " +
+                        $"(HRESULT 0x{hr:X8}); property-change " +
+                        "notifications unavailable");
+                    _notifySink = null;
+                    Marshal.ReleaseComObject(point);
+                    return;
+                }
+                _notifyPoint = point;
+                _notifyCookie = cookie;
+            }
+            finally { Marshal.Release(sinkPtr); }
+        }
+        catch (Exception ex)
+            when (ex is COMException or InvalidOperationException)
+        {
+            _notifySink = null;
+            ReportDiagnostic(
+                $"ActiveX: {DisplayName()} IPropertyNotifySink " +
+                $"advise failed: {ex.Message.Split('\n')[0]}");
+        }
+    }
+
+    private void DetachPropertyNotify()
+    {
+        if (_notifyPoint is not null)
+        {
+            try { _notifyPoint.Unadvise(_notifyCookie); }
+            catch (COMException) { /* control already gone */ }
+            Marshal.ReleaseComObject(_notifyPoint);
+            _notifyPoint = null;
+        }
+        _notifySink = null;
+    }
+
+    private void AttachAdviseSink()
+    {
+        if (_adviseSink is not null) return;
+        try
+        {
+            if (GetOcx() is not IOleObject oleObject) return;
+            _adviseSink = new AdviseSink(this);
+            var sinkPtr = Marshal.GetComInterfaceForObject(
+                _adviseSink, typeof(IAdviseSink));
+            try
+            {
+                var hr = oleObject.Advise(sinkPtr,
+                    out _adviseCookie);
+                if (hr < 0)
+                {
+                    // E_NOTIMPL-class answers are common for
+                    // controls with no advise support; only a
+                    // diagnostic, hosting continues.
+                    ReportDiagnostic(
+                        $"ActiveX: {DisplayName()} IAdviseSink " +
+                        $"advise failed (HRESULT 0x{hr:X8}); " +
+                        "data-change notifications unavailable");
+                    _adviseSink = null;
+                    _adviseCookie = 0;
+                }
+            }
+            finally { Marshal.Release(sinkPtr); }
+        }
+        catch (Exception ex)
+            when (ex is COMException or InvalidOperationException)
+        {
+            _adviseSink = null;
+            ReportDiagnostic(
+                $"ActiveX: {DisplayName()} IAdviseSink advise " +
+                $"failed: {ex.Message.Split('\n')[0]}");
+        }
+    }
+
+    private void DetachAdviseSink()
+    {
+        if (_adviseSink is not null && _adviseCookie != 0)
+        {
+            try
+            {
+                if (GetOcx() is IOleObject oleObject)
+                    oleObject.Unadvise(_adviseCookie);
+            }
+            catch (Exception ex)
+                when (ex is COMException
+                           or InvalidOperationException)
+            { /* control already gone */ }
+        }
+        _adviseSink = null;
+        _adviseCookie = 0;
+    }
+
+    /// <summary>Dispatch one property-change notification to
+    /// subscribers with freeze/reentrancy suppression and
+    /// exception isolation. Returns the HRESULT for the sink:
+    /// always S_OK — a container must not fail the control's
+    /// property set because its own handler misbehaved.</summary>
+    internal int RaiseOcxPropertyChanged(int dispid)
+    {
+        switch (VbAxSiteContract.DecideNotify(_freeze.Depth,
+                    _suppressNotifyDepth, _inNotifyDispatch))
+        {
+            case VbAxSiteContract.NotifyAction.SuppressFrozen:
+            case VbAxSiteContract.NotifyAction.SuppressReentrant:
+                return 0;
+        }
+        _inNotifyDispatch = true;
+        try
+        {
+            OcxPropertyChanged?.Invoke(dispid);
+        }
+        catch (Exception ex)
+            when (ex is not OutOfMemoryException)
+        {
+            ReportDiagnostic(
+                $"ActiveX: {DisplayName()} property-change " +
+                $"handler failed (dispid {dispid}): " +
+                ex.Message.Split('\n')[0]);
+        }
+        finally { _inNotifyDispatch = false; }
+        return 0;
+    }
+
+    internal void RaiseAdvise(
+        VbAxSiteContract.AdviseKind kind)
+    {
+        if (VbAxSiteContract.AdviseMeansPropertyChanged(kind))
+            RaiseOcxPropertyChanged(
+                VbAxSiteContract.DispIdUnknown);
+        // View/rename/close: no document consequence (see
+        // VbAxSiteContract.AdviseMeansPropertyChanged).
+    }
+
+    [ComImport]
+    [Guid("9BFBBC02-EFF1-101A-84ED-00AA00341D07")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyNotifySink
+    {
+        [PreserveSig] int OnChanged(int dispid);
+        [PreserveSig] int OnRequestEdit(int dispid);
+    }
+
+    [ComVisible(true)]
+    private sealed class PropertyNotifySink(VbAxHost host)
+        : IPropertyNotifySink
+    {
+        public int OnChanged(int dispid) =>
+            host.RaiseOcxPropertyChanged(dispid);
+
+        // Allow the edit (S_OK): see section comment.
+        public int OnRequestEdit(int dispid) => 0;
+    }
+
+    [ComImport]
+    [Guid("0000010F-0000-0000-C000-000000000046")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAdviseSink
+    {
+        // FORMATETC*/STGMEDIUM* and IMoniker* are opaque here:
+        // bare IntPtr, never marshaled structs/arrays.
+        void OnDataChange(IntPtr formatEtc, IntPtr stgMedium);
+        void OnViewChange(uint aspect, int index);
+        void OnRename(IntPtr moniker);
+        void OnSave();
+        void OnClose();
+    }
+
+    [ComVisible(true)]
+    private sealed class AdviseSink(VbAxHost host) : IAdviseSink
+    {
+        public void OnDataChange(IntPtr formatEtc,
+            IntPtr stgMedium) =>
+            host.RaiseAdvise(
+                VbAxSiteContract.AdviseKind.DataChange);
+        public void OnViewChange(uint aspect, int index) =>
+            host.RaiseAdvise(
+                VbAxSiteContract.AdviseKind.ViewChange);
+        public void OnRename(IntPtr moniker) =>
+            host.RaiseAdvise(
+                VbAxSiteContract.AdviseKind.Rename);
+        public void OnSave() =>
+            host.RaiseAdvise(VbAxSiteContract.AdviseKind.Save);
+        public void OnClose() =>
+            host.RaiseAdvise(VbAxSiteContract.AdviseKind.Close);
     }
 
     // ---- license ---------------------------------------------------------
@@ -2094,6 +2958,8 @@ public class VbAxHost : AxHost, IVbControl
 
     protected override void DetachSink()
     {
+        DetachPropertyNotify();
+        DetachAdviseSink();
         DetachEventSink();
         base.DetachSink();
     }
@@ -2105,12 +2971,27 @@ public class VbAxHost : AxHost, IVbControl
         try { ocx = GetOcx(); }
         catch { return; } // creation failure surfaces via EnsureOcx
         if (ocx is not IConnectionPointContainer container) return;
-        // Advise EVERY connection point, not just the default
-        // source interface: controls with secondary source
-        // interfaces (data-binding notifications etc.) fire those
-        // events too, and VB6 sinks the default one — advising all
-        // exposes strictly more, dispatched by dispid.
-        var points = EnumConnectionPoints(container);
+        // Advise EVERY event connection point, not just the
+        // default source interface: controls with secondary
+        // source interfaces fire those events too, and VB6 sinks
+        // the default one — advising all exposes strictly more,
+        // dispatched by dispid. EXCEPT IPropertyNotifySink: it
+        // is not a dispinterface, and AxEventSink answers every
+        // IID with IDispatch, so advising it here would hand the
+        // control an IDispatch vtable to call OnChanged(dispid)
+        // through (slot 3 = GetTypeInfoCount writing through a
+        // dispid-as-pointer). That point gets our real
+        // PropertyNotifySink in AttachPropertyNotify instead.
+        var points = EnumConnectionPoints(container)
+            .Where(point =>
+            {
+                var isNotify = point.GetConnectionInterface(
+                        out var iid) >= 0 &&
+                    iid == typeof(IPropertyNotifySink).GUID;
+                if (isNotify) Marshal.ReleaseComObject(point);
+                return !isNotify;
+            })
+            .ToList();
         if (points.Count == 0 && _eventInterfaceId is not null &&
             Guid.TryParse(_eventInterfaceId, out var eventIid) &&
             container.FindConnectionPoint(ref eventIid,
@@ -2154,7 +3035,16 @@ public class VbAxHost : AxHost, IVbControl
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) DetachEventSink();
+        if (disposing)
+        {
+            DetachPropertyNotify();
+            DetachAdviseSink();
+            DetachEventSink();
+            if (_ambientParent is not null)
+                SubscribeAmbientParent(_ambientParent,
+                    subscribe: false);
+            _ambientParent = null;
+        }
         base.Dispose(disposing);
     }
 

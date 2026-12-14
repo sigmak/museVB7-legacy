@@ -42,6 +42,11 @@ namespace VB7.Compiler.ActiveX;
 // Parent wiring: call GenerateTypes(library) ONCE per library used
 // (or GenerateLibrary), then Generate(library, coclass) per used
 // coclass. Enum-typed members reference the GenerateTypes enums.
+// Generate() also appends the coclass's early-bound interop
+// interfaces (AxInteropGenerator: [ComImport] default + event
+// IDispatch interfaces, AxImp pattern) after the facade, so the
+// generated file a project compiles always carries both the
+// late-binding facade and the early-bound contract.
 // ---------------------------------------------------------------------
 
 public static class AxWrapperGenerator
@@ -307,13 +312,16 @@ public static class AxWrapperGenerator
 
     // ---- coclass facade --------------------------------------------------
 
-    /// <summary>Facade for one coclass: AxHost wrapper for
-    /// controls, VbComObject wrapper for non-control coclasses.</summary>
+    /// <summary>Facade for one coclass (AxHost wrapper for
+    /// controls, VbComObject wrapper for non-control coclasses)
+    /// plus its early-bound interop interfaces
+    /// (AxInteropGenerator), in one generated chunk.</summary>
     public static string Generate(AxTypeLibrary library,
         AxCoClass coclass) =>
-        coclass.IsControl
+        (coclass.IsControl
             ? GenerateControl(library, coclass)
-            : GenerateComClass(library, coclass);
+            : GenerateComClass(library, coclass)) +
+        AxInteropGenerator.Generate(library, coclass);
 
     public static string GenerateControl(AxTypeLibrary library,
         AxCoClass coclass) =>
@@ -906,7 +914,11 @@ public static class AxWrapperGenerator
             "Index", "OcxTypeName", "Clsid", "OcxLicenseKey",
             "AmbientUserMode", "AmbientLocaleId",
             "AmbientDisplayName", "AmbientBackColor",
-            "AmbientForeColor", "HasOcxPropertyPages",
+            "AmbientForeColor", "AmbientFont",
+            "AmbientSupportsMnemonics", "AmbientMessageReflect",
+            "OcxPropertyChanged", "OcxDiagnostic", "OcxApplyFailed",
+            "FreezeOcxEventScope", "SuppressOcxPropertyNotify",
+            "OcxFreezeDepth", "HasOcxPropertyPages",
             "ShowPropertyPages", "GetPropertyPageClsids",
             "GetOcxProperty", "SetOcxProperty", "SetOcxPropertyRef",
             "InvokeOcxMethod", "TryGetOcxProperty",
